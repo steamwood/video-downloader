@@ -475,11 +475,25 @@ class RuntimeEnv:
 ENV = RuntimeEnv()
 
 
-def find_ytdlp() -> Optional[str]:
+def find_ytdlp(prefer_managed_only: bool = False) -> Optional[str]:
     local_bin = BIN_DIR / "yt-dlp"
     if local_bin.exists() and os.access(local_bin, os.X_OK):
         return str(local_bin)
+    if prefer_managed_only:
+        return None
     return shutil.which("yt-dlp")
+
+
+def is_ytdlp_version_outdated(ver: str, max_age_days: int = 90) -> bool:
+    """Detect ancient Debian/Ubuntu apt yt-dlp versions (e.g. 2023.03.04 / 2024.04.09)."""
+    m = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})", (ver or "").strip())
+    if not m:
+        return True
+    try:
+        v_date = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return (datetime.date.today() - v_date).days > max_age_days
+    except ValueError:
+        return True
 
 
 def find_tool(name: str) -> Optional[str]:
@@ -544,17 +558,25 @@ def download_file_curl(url: str, dest: Path, proxy: str = "") -> bool:
 
 
 def install_or_update_ytdlp(state: Dict[str, Any], label: str = "更新") -> bool:
-    cprint(f"\n[{label}] 正在从 GitHub 官方源下载最新 yt-dlp (Linux)...", C.YELLOW)
+    import platform
+
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        asset = "yt-dlp_linux"
+    elif arch in ("aarch64", "arm64"):
+        asset = "yt-dlp_linux_aarch64"
+    else:
+        asset = "yt-dlp"
+    cprint(f"\n[{label}] 正在从 GitHub 官方源下载最新独立版 yt-dlp ({asset})...", C.YELLOW)
     tmp = BIN_DIR / "yt-dlp.new"
     target = BIN_DIR / "yt-dlp"
-    # Official standalone zipimport binary works on every Python 3.9+ Linux arch (x86_64/arm64)
-    url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    url = f"https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"
     if not download_file_curl(url, tmp, state.get("Proxy", "")):
         tmp.unlink(missing_ok=True)
         cprint("[失败] yt-dlp 下载失败，请检查网络或按 [P] 设置代理。", C.RED)
         return False
     tmp.chmod(tmp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    rc, out = run_capture([str(tmp), "--version"], 8)
+    rc, out = run_capture([str(tmp), "--version"], 10)
     if rc == 0 and out:
         ver = out.splitlines()[0].strip()
         tmp.replace(target)
@@ -611,18 +633,51 @@ def install_or_update_deno(state: Dict[str, Any], label: str = "安装") -> bool
 
 def ensure_core_dependencies(state: Dict[str, Any]) -> bool:
     bootstrapped = False
-    if not find_ytdlp():
-        cprint("=" * 60, C.CYAN)
-        cprint("  首次运行自动准备核心组件 (yt-dlp)", C.CYAN)
-        cprint("=" * 60, C.CYAN)
-        if install_or_update_ytdlp(state, "首次部署"):
-            bootstrapped = True
-        else:
-            cprint("请检查网络，或手动安装 yt-dlp 后重试。", C.RED)
-            sys.exit(1)
+    managed_yt = find_ytdlp(prefer_managed_only=True)
+    need_fetch = managed_yt is None
+    if need_fetch:
+        sys_yt = shutil.which("yt-dlp")
+        sys_ver = ""
+        if sys_yt:
+            rc, out = run_capture([sys_yt, "--version"], 5)
+            sys_ver = out.splitlines()[0].strip() if rc == 0 and out else ""
+        # Always pull official latest yt-dlp into user-managed bin dir if managed copy doesn't exist yet
+        # (Debian/Ubuntu apt yt-dlp is typically 1-3 years outdated and breaks Bilibili/YouTube!)
+        if not sys_yt or is_ytdlp_version_outdated(sys_ver, 60):
+            cprint("=" * 64, C.CYAN)
+            if sys_yt:
+                cprint(f"  检测到系统自带旧版 yt-dlp ({sys_ver or '未知'})，B站/YouTube 极易解析失败", C.YELLOW)
+                cprint("  正在自动部署官方最新版 yt-dlp 到用户目录（不影响系统包）...", C.CYAN)
+            else:
+                cprint("  首次运行自动准备核心组件 (官方最新版 yt-dlp)", C.CYAN)
+            cprint("=" * 64, C.CYAN)
+            if not state.get("Proxy") and not get_system_proxy() and sys.stdin.isatty():
+                cprint("提示：若国内直连 GitHub 较慢，可输入本地代理（如 http://127.0.0.1:7890），直接回车则直连。", C.GRAY)
+                p_in = input("代理地址（直接回车跳过）: ").strip()
+                if p_in:
+                    state["Proxy"] = p_in
+                    save_state(state)
+            if install_or_update_ytdlp(state, "首次部署"):
+                bootstrapped = True
+            elif not sys_yt:
+                cprint("请检查网络或代理后重新运行 video-downloader。", C.RED)
+                sys.exit(1)
+            else:
+                cprint(f"[警告] 官方最新版下载失败，暂回退到系统旧版 ({sys_ver})，稍后请按 [U]->[1] 更新！", C.YELLOW)
     if not find_tool("ffmpeg"):
         cprint("[警告] 未检测到 ffmpeg，请运行: sudo apt install ffmpeg", C.YELLOW)
     return bootstrapped
+
+
+def show_failure_hint(site: str, state: Dict[str, Any]) -> None:
+    if is_ytdlp_version_outdated(ENV.ytdlp_ver, 90):
+        cprint(f"提示：当前 yt-dlp 版本过旧 ({ENV.ytdlp_ver})，极易导致 B站/YouTube 报 unable to extract play info！请返回主界面按 [U] -> [1] 升级最新版。", C.YELLOW)
+    elif site == "Bilibili":
+        cprint("提示：B站若报 unable to extract play info / 412，常见原因：", C.YELLOW)
+        cprint("  1) 未登录 Cookie 或 Cookie 已失效 -> 按 [K] 导入最新 bilibili_cookies.txt 或开启浏览器直读；", C.GRAY)
+        cprint("  2) 开了海外全局代理把 B 站流量代理出去了 -> 建议将 bilibili.com 设为直连，或检查代理设置 [P]。", C.GRAY)
+    elif site == "YouTube" and not state.get("Proxy") and not get_system_proxy():
+        cprint("提示：YouTube 网络超时可按 [P] 配置本地代理（如 http://127.0.0.1:7890）。", C.YELLOW)
 
 
 # ============================================================================
@@ -1898,6 +1953,7 @@ def invoke_download(url: str, state: Dict[str, Any]) -> None:
                         return
                     if rc != 0:
                         cprint("[失败] 下载未成功完成。", C.RED)
+                        show_failure_hint(site, state)
                         return
                     dl_entries = read_downloaded_entries(rec_file, url)
                     if is_vid_only:
@@ -1940,6 +1996,7 @@ def invoke_download(url: str, state: Dict[str, Any]) -> None:
                     cprint(f"[完成] 已保存到: {ctx['out_dir']}", C.GREEN)
                 else:
                     cprint("[失败] 下载未成功完成。", C.RED)
+                    show_failure_hint(site, state)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
     finally:
@@ -1993,6 +2050,9 @@ def invoke_batch_download(urls: List[str], state: Dict[str, Any], dup_count: int
                 for fp, su in entries:
                     write_url_shortcut_for_media(fp, su, state)
                 ok_cnt += 1
+            else:
+                cprint(f"[失败] 批量第 {i} 项下载失败。", C.RED)
+                show_failure_hint(site, state)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
             dispose_context(ctx)
