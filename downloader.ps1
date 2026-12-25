@@ -228,9 +228,56 @@ function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') 
 }
 
 function Write-UrlShortcutsFromRecord([string]$recordFile, [string]$fallbackUrl, $state) {
-    foreach ($entry in (Read-DownloadedEntries $recordFile $fallbackUrl)) {
+    foreach ($entry in @(Read-DownloadedEntries $recordFile $fallbackUrl)) {
         Write-UrlShortcutForMedia -mediaPath $entry.FilePath -sourceUrl $entry.SourceUrl -state $state
     }
+}
+
+function Strip-AudioTrackIfPresent([string]$mediaPath) {
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-Path -LiteralPath $mediaPath)) { return }
+    if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return }
+    $aud = Get-AudioCodecName $mediaPath
+    if ([string]::IsNullOrEmpty($aud)) { return }
+    $dir = Split-Path -Parent $mediaPath
+    $ext = [System.IO.Path]::GetExtension($mediaPath)
+    $tmpOut = Join-Path $dir ("_noaud_{0}_{1}{2}" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 6), $ext)
+    Write-Host "  [纯视频处理] 检测到原流含音轨 ($aud)，正在无损剥离音轨..." -ForegroundColor DarkCyan
+    $ffArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-i', $mediaPath, '-map', '0:v:0', '-c:v', 'copy', '-an', '-map_metadata', '0')
+    if ($ext -ieq '.mp4') { $ffArgs += @('-movflags', '+faststart') }
+    $ffArgs += $tmpOut
+    & $FfmpegExe @ffArgs 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 4096) {
+        Move-Item -LiteralPath $tmpOut -Destination $mediaPath -Force
+        Write-Host "  [纯视频完成] 已无损剥离音轨（仅保留视频画面）。" -ForegroundColor Green
+    } else {
+        if (Test-Path -LiteralPath $tmpOut) { Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Strip-AudioTracksFromRecord([string]$recordFile, [string]$fallbackUrl = '') {
+    foreach ($entry in @(Read-DownloadedEntries $recordFile $fallbackUrl)) {
+        Strip-AudioTrackIfPresent $entry.FilePath
+    }
+}
+
+function Test-RemoteVersionNewer([string]$remoteVer, [string]$localVer) {
+    if ([string]::IsNullOrWhiteSpace($remoteVer) -or [string]::IsNullOrWhiteSpace($localVer)) { return $false }
+    $r = $remoteVer.Trim().TrimStart('v', 'V')
+    $l = $localVer.Trim().TrimStart('v', 'V')
+    if ($r -eq $l) { return $false }
+    $rp = @($r -split '[^0-9]+' | Where-Object { $_ -ne '' } | ForEach-Object { [long]$_ })
+    $lp = @($l -split '[^0-9]+' | Where-Object { $_ -ne '' } | ForEach-Object { [long]$_ })
+    if ($rp.Count -gt 0 -and $lp.Count -gt 0) {
+        $max = [Math]::Max($rp.Count, $lp.Count)
+        for ($i = 0; $i -lt $max; $i++) {
+            $rv = if ($i -lt $rp.Count) { $rp[$i] } else { 0L }
+            $lv = if ($i -lt $lp.Count) { $lp[$i] } else { 0L }
+            if ($rv -gt $lv) { return $true }
+            if ($rv -lt $lv) { return $false }
+        }
+        return $false
+    }
+    return ($r -ne $l)
 }
 
 function Get-FfmpegMetadataArgs([string]$sourceUrl, [int]$metaInputIndex = 0) {
@@ -416,7 +463,7 @@ function Invoke-YtDlpUpdate($state, [switch]$OnStartup) {
         return
     }
     $remoteVer = $Matches[1].Trim()
-    if ($remoteVer -eq $localVer) {
+    if (-not (Test-RemoteVersionNewer $remoteVer $localVer)) {
         $script:YtDlpLocalVer = $localVer
         $script:VersionStatus = "$localVer (最新)"
         if ($state.YtDlpAvailableVersion) { $state.YtDlpAvailableVersion = ''; Save-LauncherState $state }
@@ -442,7 +489,7 @@ function Check-DenoUpdate($state, [switch]$VerboseOutput) {
     if ($effectiveUrl -match '/releases/tag/v?([^/\s]+)$') {
         $remoteVer = $Matches[1].Trim()
         $state.DenoLastCheck = [DateTimeOffset]::Now.ToString('o')
-        $state.DenoAvailableVersion = if ($remoteVer -ne $script:DenoLocalVer) { $remoteVer } else { '' }
+        $state.DenoAvailableVersion = if (Test-RemoteVersionNewer $remoteVer $script:DenoLocalVer) { $remoteVer } else { '' }
         Save-LauncherState $state
         if ($VerboseOutput) {
             if ($state.DenoAvailableVersion) { Write-Host "[Deno] 发现新版本: $remoteVer（可在 [U] 中预约下次启动更新）。" -ForegroundColor Yellow }
@@ -489,7 +536,7 @@ function Check-Aria2Update($state, [switch]$VerboseOutput) {
     if ($effectiveUrl -match '/releases/tag/release-([0-9\.]+)$') {
         $remoteVer = $Matches[1].Trim()
         $state.Aria2LastCheck = [DateTimeOffset]::Now.ToString('o')
-        $state.Aria2AvailableVersion = if ($remoteVer -ne $script:Aria2LocalVer) { $remoteVer } else { '' }
+        $state.Aria2AvailableVersion = if (Test-RemoteVersionNewer $remoteVer $script:Aria2LocalVer) { $remoteVer } else { '' }
         Save-LauncherState $state
         if ($VerboseOutput) {
             if ($state.Aria2AvailableVersion) { Write-Host "[aria2c] 发现新版本: $remoteVer（可在 [U] 中预约下次启动更新）。" -ForegroundColor Yellow }
@@ -805,7 +852,7 @@ function Sync-BackgroundMaintenance($state, [int]$WaitMs = 0) {
 
     if ($job.CheckedYtDlp) {
         if (-not [string]::IsNullOrWhiteSpace($res.YtDlpRemoteVer)) {
-            if ($res.YtDlpRemoteVer -eq $script:YtDlpLocalVer) {
+            if (-not (Test-RemoteVersionNewer $res.YtDlpRemoteVer $script:YtDlpLocalVer)) {
                 $script:VersionStatus = "$($script:YtDlpLocalVer) (最新)"
                 if ($state.YtDlpAvailableVersion) { $state.YtDlpAvailableVersion = ''; $dirty = $true }
             } else {
@@ -818,7 +865,7 @@ function Sync-BackgroundMaintenance($state, [int]$WaitMs = 0) {
     }
     if (-not [string]::IsNullOrWhiteSpace($res.DenoRemoteVer)) {
         $state.DenoLastCheck = $nowIso
-        $state.DenoAvailableVersion = if ($res.DenoRemoteVer -ne $script:DenoLocalVer) { $res.DenoRemoteVer } else { '' }
+        $state.DenoAvailableVersion = if (Test-RemoteVersionNewer $res.DenoRemoteVer $script:DenoLocalVer) { $res.DenoRemoteVer } else { '' }
         $dirty = $true
     }
     if (-not [string]::IsNullOrWhiteSpace($res.FfmpegRemoteDate)) {
@@ -828,12 +875,12 @@ function Sync-BackgroundMaintenance($state, [int]$WaitMs = 0) {
     }
     if (-not [string]::IsNullOrWhiteSpace($res.Aria2RemoteVer)) {
         $state.Aria2LastCheck = $nowIso
-        $state.Aria2AvailableVersion = if ($res.Aria2RemoteVer -ne $script:Aria2LocalVer) { $res.Aria2RemoteVer } else { '' }
+        $state.Aria2AvailableVersion = if (Test-RemoteVersionNewer $res.Aria2RemoteVer $script:Aria2LocalVer) { $res.Aria2RemoteVer } else { '' }
         $dirty = $true
     }
     if (-not [string]::IsNullOrWhiteSpace($res.LauncherRemoteTag)) {
         $state.LauncherLastCheck = $nowIso
-        $state.LauncherAvailableVersion = if ($res.LauncherRemoteTag -ne $AppVersion) { $res.LauncherRemoteTag } else { '' }
+        $state.LauncherAvailableVersion = if (Test-RemoteVersionNewer $res.LauncherRemoteTag $AppVersion) { $res.LauncherRemoteTag } else { '' }
         $dirty = $true
     }
     if ($res.BiliChecked -and $state.CookieMode -eq 'file' -and $job.BiliCookie -and (Test-Path -LiteralPath $job.BiliCookie)) {
@@ -1077,7 +1124,7 @@ function Import-CookieContent([string]$rawText, [string]$sourceLabel, $state) {
 
 function Import-LatestCookieFromDownloads($state) {
     $dlFolder = Join-Path $env:USERPROFILE 'Downloads'
-    if (-not (Test-Path $dlFolder)) {
+    if (-not (Test-Path -LiteralPath $dlFolder)) {
         Write-Host "[提示] 未找到系统下载目录: $dlFolder" -ForegroundColor Yellow
         return
     }
@@ -2028,10 +2075,11 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
     $btnH264  = New-Object System.Windows.Forms.Button; $btnH264.Text = '一键选最佳 H.264'; $btnH264.AutoSize = $true; $btnH264.Padding = $bPad
     $btnH265  = New-Object System.Windows.Forms.Button; $btnH265.Text = '一键选最佳 H.265/AV1'; $btnH265.AutoSize = $true; $btnH265.Padding = $bPad
+    $btnVidOnly = New-Object System.Windows.Forms.Button; $btnVidOnly.Text = '仅选纯视频(无声)'; $btnVidOnly.AutoSize = $true; $btnVidOnly.Padding = $bPad
     $btnAudio = New-Object System.Windows.Forms.Button; $btnAudio.Text = '仅选最高音轨'; $btnAudio.AutoSize = $true; $btnAudio.Padding = $bPad
     $btnClear = New-Object System.Windows.Forms.Button; $btnClear.Text = '清空勾选'; $btnClear.AutoSize = $true; $btnClear.Padding = $bPad
     $chkAudioMp3 = New-Object System.Windows.Forms.CheckBox; $chkAudioMp3.Text = '纯音频模式转为 MP3'; $chkAudioMp3.AutoSize = $true; $chkAudioMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 6), 0, 0)
-    $fmtTools.Controls.AddRange(@($btnH264, $btnH265, $btnAudio, $btnClear, $chkAudioMp3))
+    $fmtTools.Controls.AddRange(@($btnH264, $btnH265, $btnVidOnly, $btnAudio, $btnClear, $chkAudioMp3))
     $fmtLayout.Controls.Add($fmtTools, 0, 2)
 
     $lblGuide = New-Object System.Windows.Forms.Label
@@ -2252,7 +2300,7 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $cmbHwAccel.Enabled = ($subOn -and $cmbBurnMode.SelectedIndex -eq 0)
 
         $fmtPart = if ($vc -gt 0 -and $ac -gt 0) { "$vc 视频 + $ac 音频" }
-            elseif ($vc -gt 0) { "$vc 个视频" }
+            elseif ($vc -gt 0) { "$vc 个纯视频(无音频)" }
             elseif ($ac -gt 0) { "$ac 个纯音频" }
             else { "未选格式" }
 
@@ -2295,6 +2343,13 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         foreach ($r in $gridVideo.Rows) { $m = (-not $picked -and ($r.Tag.CodecFamily -in @('H265', 'AV1'))); $r.Cells[0].Value = $m; if ($m) { $picked = $true } }
         if (-not $picked -and $gridVideo.Rows.Count -gt 0) { $gridVideo.Rows[0].Cells[0].Value = $true }
         for ($i = 0; $i -lt $gridAudio.Rows.Count; $i++) { $gridAudio.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $refreshAll
+    })
+    $btnVidOnly.Add_Click({
+        $anyV = $false
+        foreach ($r in $gridVideo.Rows) { if ([bool]$r.Cells[0].Value) { $anyV = $true; break } }
+        if (-not $anyV -and $gridVideo.Rows.Count -gt 0) { $gridVideo.Rows[0].Cells[0].Value = $true }
+        foreach ($r in $gridAudio.Rows) { $r.Cells[0].Value = $false }
         & $refreshAll
     })
     $btnAudio.Add_Click({
@@ -3251,7 +3306,10 @@ function Read-YesNoPrompt([string]$promptText, [bool]$defaultYes = $true) {
 
 function Get-AudioArgsForVideo([string]$videoPath) {
     $audioCodec = Get-AudioCodecName $videoPath
-    if ($audioCodec -in @('aac', 'mp3', 'ac3', 'eac3', 'opus', '')) {
+    if ([string]::IsNullOrEmpty($audioCodec)) {
+        return [PSCustomObject]@{ Args = @('-an'); Note = '纯视频无音轨' }
+    }
+    if ($audioCodec -in @('aac', 'mp3', 'ac3', 'eac3', 'opus')) {
         return [PSCustomObject]@{ Args = @('-c:a', 'copy'); Note = '音轨无损直拷' }
     }
     return [PSCustomObject]@{ Args = @('-c:a', 'aac', '-b:a', '192k'); Note = '音轨转 AAC 192k' }
@@ -3905,6 +3963,9 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     $ok = ($w.Proc.ExitCode -eq 0)
                     Dispose-YtDlpContext $w.Ctx
                     if ($ok) {
+                        if ($null -ne $w.Task.PSObject.Properties['IsVideoOnly'] -and [bool]$w.Task.IsVideoOnly) {
+                            Strip-AudioTracksFromRecord -recordFile $w.RecFile -fallbackUrl $w.Task.Url
+                        }
                         Write-UrlShortcutsFromRecord -recordFile $w.RecFile -fallbackUrl $w.Task.Url -state $state
                         $okCount++
                         Write-Host "[下载完成] $($w.Task.Label)" -ForegroundColor Green
@@ -4014,21 +4075,24 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
     if ($choice.Videos.Count -gt 0) {
         $pa = if ($choice.Audios.Count -gt 0) { $choice.Audios[0] } else { $null }
         foreach ($v in $choice.Videos) {
-            $baseSpec = if ($v.HasAudio -or $null -eq $pa) { $v.FormatId } else { "$($v.FormatId)+$($pa.FormatId)" }
-            # On multi-P videos, append fallback so episodes lacking a specific bitrate still download cleanly
-            $spec = if ($choice.IsMultiP) { "$baseSpec/bv*+ba/b" } else { $baseSpec }
-            $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($pa -and -not $v.HasAudio) { " + $($pa.CodecShort)" })"
-            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = $lbl; IsAudioOnly = $false })
+            $isVidOnly = ($null -eq $pa)
+            $baseSpec = if ($v.HasAudio -or $isVidOnly) { $v.FormatId } else { "$($v.FormatId)+$($pa.FormatId)" }
+            # On multi-P videos, append fallback matching video-only vs video+audio intent
+            $spec = if ($choice.IsMultiP) {
+                if ($isVidOnly) { "$baseSpec/bv*[acodec=none]/bv*" } else { "$baseSpec/bv*+ba/b" }
+            } else { $baseSpec }
+            $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($pa -and -not $v.HasAudio) { " + $($pa.CodecShort)" } elseif ($isVidOnly) { ' [纯视频·无音频]' })"
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = $lbl; IsAudioOnly = $false; IsVideoOnly = $isVidOnly })
         }
         for ($i = 1; $i -lt $choice.Audios.Count; $i++) {
             $a = $choice.Audios[$i]
             $spec = if ($choice.IsMultiP) { "$($a.FormatId)/ba/b" } else { $a.FormatId }
-            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true })
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true; IsVideoOnly = $false })
         }
     } else {
         foreach ($a in $choice.Audios) {
             $spec = if ($choice.IsMultiP) { "$($a.FormatId)/ba/b" } else { $a.FormatId }
-            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true })
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true; IsVideoOnly = $false })
         }
     }
 
@@ -4052,12 +4116,13 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 if ($job.IsAudioOnly -and $choice.AudioMp3) { $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
                 if ($choice.UseSubfolder) { $extra.AddRange([string[]]@('-o', "%(playlist_title)s/P%(playlist_index)$pad - %(title)s [%(id)s].%(ext)s")) }
                 $poolTasks.Add([PSCustomObject]@{
-                    Label     = "P$epIdx ($($job.Label))"
-                    ShortTag  = "P$epIdx"
-                    FailKey   = "P$epIdx"
-                    Site      = $site
-                    Url       = $url
-                    ExtraArgs = $extra.ToArray()
+                    Label       = "P$epIdx ($($job.Label))"
+                    ShortTag    = "P$epIdx"
+                    FailKey     = "P$epIdx"
+                    Site        = $site
+                    Url         = $url
+                    IsVideoOnly = [bool]$job.IsVideoOnly
+                    ExtraArgs   = $extra.ToArray()
                 })
             }
             $poolRes = Invoke-ParallelDownloadPool -tasks $poolTasks.ToArray() -state $state -maxWorkers 2 -stopOnError $false
@@ -4177,6 +4242,9 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     if (-not $job.IsAudioOnly) { $doneBurnOps++ }
                     continue
                 }
+                if ($job.IsVideoOnly) {
+                    Strip-AudioTracksFromRecord -recordFile $pathRecord -fallbackUrl $url
+                }
                 if ($willBurn) {
                     $entriesDl = @(Read-DownloadedEntries $pathRecord $url)
                     $lastEnt   = if ($entriesDl.Count -gt 0) { $entriesDl[$entriesDl.Count - 1] } else { $null }
@@ -4238,6 +4306,7 @@ function Invoke-Download([string]$url, $state) {
         Write-Host "  [3] 省空间：最高 1080P MP4"
         Write-Host "  [4] 仅提取音频：MP3 最高音质"
         Write-Host "  [5] 仅下载当前单 P / 单集（不下载合集/列表）"
+        Write-Host "  [6] 仅下载纯视频（无音频，最高画质画面）"
         Write-Host "  [0] 取消返回"
         Write-Host ""
 
@@ -4259,6 +4328,7 @@ function Invoke-Download([string]$url, $state) {
                     '3' { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
                     '4' { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
                     '5' { $dl.Add('--no-playlist') }
+                    '6' { $dl.AddRange([string[]]@('-f', 'bv*[acodec=none]/bv*')) }
                     default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
                 }
                 $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
@@ -4267,7 +4337,10 @@ function Invoke-Download([string]$url, $state) {
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
                 $result = if ($dlExit -eq -99 -or $script:CancelRequested) { $null } else { ($dlExit -eq 0) }
-                if ($result -eq $true) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
+                if ($result -eq $true) {
+                    if ($mode -eq '6') { Strip-AudioTracksFromRecord -recordFile $recFile -fallbackUrl $url }
+                    Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state
+                }
             } finally {
                 if (Test-Path -LiteralPath $recFile) { Remove-Item -LiteralPath $recFile -Force -ErrorAction SilentlyContinue }
             }
@@ -4331,18 +4404,22 @@ function Build-BatchFormatSpec([int]$resIdx, [int]$vCodecIdx, [int]$aCodecIdx) {
         4 { '[height<=720]' }
         default { '' }
     }
-    $vCandidates = switch ($vCodecIdx) {
+    $vCandidates = @(switch ($vCodecIdx) {
         1 { @("bv*$hCap[vcodec^=avc1]", "bv*$hCap[vcodec^=h264]", "bv*$hCap") }
         2 { @("bv*$hCap[vcodec^=hev1]", "bv*$hCap[vcodec^=hvc1]", "bv*$hCap[vcodec^=hevc]", "bv*$hCap") }
         3 { @("bv*$hCap[vcodec^=av01]", "bv*$hCap[vcodec^=av1]", "bv*$hCap") }
         4 { @("bv*$hCap[vcodec^=vp9]",  "bv*$hCap[vcodec^=vp09]", "bv*$hCap") }
         default { @("bv*$hCap") }
-    }
+    })
 
     if ($aCodecIdx -eq 4) {
         $seenV = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $uniqV = [System.Collections.Generic.List[string]]::new()
-        foreach ($x in ($vCandidates + @('bv*'))) { if ($seenV.Add($x)) { $uniqV.Add($x) } }
+        foreach ($x in $vCandidates) {
+            $noAud = "${x}[acodec=none]"
+            if ($seenV.Add($noAud)) { $uniqV.Add($noAud) }
+        }
+        foreach ($x in (@($vCandidates) + @('bv*[acodec=none]', 'bv*'))) { if ($seenV.Add($x)) { $uniqV.Add($x) } }
         return ($uniqV -join '/')
     }
 
@@ -4442,9 +4519,10 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     $qBar = New-Object System.Windows.Forms.FlowLayoutPanel; $qBar.Dock = 'Fill'; $qBar.AutoSize = $true; $qBar.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, (Scale-Px 4))
     $btnBestH264 = New-Object System.Windows.Forms.Button; $btnBestH264.Text = '选最佳 H.264'; $btnBestH264.AutoSize = $true; $btnBestH264.Padding = $bPad
     $btnBestH265 = New-Object System.Windows.Forms.Button; $btnBestH265.Text = '选最佳 H.265/AV1'; $btnBestH265.AutoSize = $true; $btnBestH265.Padding = $bPad
+    $btnOnlyVid  = New-Object System.Windows.Forms.Button; $btnOnlyVid.Text  = '仅下纯视频(无声)'; $btnOnlyVid.AutoSize = $true; $btnOnlyVid.Padding = $bPad
     $btnOnlyAud  = New-Object System.Windows.Forms.Button; $btnOnlyAud.Text  = '仅下纯音频'; $btnOnlyAud.AutoSize = $true; $btnOnlyAud.Padding = $bPad
     $chkMp3      = New-Object System.Windows.Forms.CheckBox; $chkMp3.Text = '纯音频模式转为 MP3'; $chkMp3.AutoSize = $true; $chkMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 6), 0, 0)
-    $qBar.Controls.AddRange(@($btnBestH264, $btnBestH265, $btnOnlyAud, $chkMp3))
+    $qBar.Controls.AddRange(@($btnBestH264, $btnBestH265, $btnOnlyVid, $btnOnlyAud, $chkMp3))
     $root.Controls.Add($qBar, 0, 2)
 
     # Bottom Bar
@@ -4526,6 +4604,13 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
         & $syncPick
     })
+    $btnOnlyVid.Add_Click({
+        $anyV = $false
+        foreach ($r in $gridV.Rows) { if ([bool]$r.Cells[0].Value) { $anyV = $true; break } }
+        if (-not $anyV -and $gridV.Rows.Count -gt 0) { $gridV.Rows[0].Cells[0].Value = $true }
+        foreach ($r in $gridA.Rows) { $r.Cells[0].Value = $false }
+        & $syncPick
+    })
     $btnOnlyAud.Add_Click({
         foreach ($r in $gridV.Rows) { $r.Cells[0].Value = $false }
         for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
@@ -4545,12 +4630,14 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     $spec = ''
     $sum  = ''
     $isAudOnly = $false
+    $isVidOnly = $false
     if ($vObj -and $aObj -and -not $vObj.HasAudio) {
         $spec = "$($vObj.FormatId)+$($aObj.FormatId)"
         $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] + $($aObj.CodecShort) ($spec)"
     } elseif ($vObj) {
         $spec = $vObj.FormatId
-        $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] ($spec)"
+        $isVidOnly = ($null -eq $aObj)
+        $sum  = "[手动$(if ($isVidOnly) { '纯视频' })] $($vObj.DisplayQuality) [$($vObj.CodecShort)] ($spec)"
     } elseif ($aObj) {
         $spec = $aObj.FormatId
         $isAudOnly = $true
@@ -4560,6 +4647,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         FormatSpec  = $spec
         Summary     = $sum
         IsAudioOnly = $isAudOnly
+        IsVideoOnly = $isVidOnly
         AudioMp3    = ($isAudOnly -and $chkMp3.Checked)
     }
     $form.Dispose()
@@ -4665,8 +4753,9 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $btnPreH264  = New-Object System.Windows.Forms.Button; $btnPreH264.Text  = '最兼容 H.264 + AAC'; $btnPreH264.AutoSize = $true; $btnPreH264.Padding = $bPad
     $btnPreH265  = New-Object System.Windows.Forms.Button; $btnPreH265.Text  = '省空间 H.265'; $btnPreH265.AutoSize = $true; $btnPreH265.Padding = $bPad
     $btnPre1080  = New-Object System.Windows.Forms.Button; $btnPre1080.Text  = '最高 1080P'; $btnPre1080.AutoSize = $true; $btnPre1080.Padding = $bPad
+    $btnPreVid   = New-Object System.Windows.Forms.Button; $btnPreVid.Text   = '仅下纯视频(无声)'; $btnPreVid.AutoSize = $true; $btnPreVid.Padding = $bPad
     $btnPreAudio = New-Object System.Windows.Forms.Button; $btnPreAudio.Text = '仅提取纯音频 MP3'; $btnPreAudio.AutoSize = $true; $btnPreAudio.Padding = $bPad
-    $qQuick.Controls.AddRange(@($lblQQ, $btnPreBest, $btnPreH264, $btnPreH265, $btnPre1080, $btnPreAudio))
+    $qQuick.Controls.AddRange(@($lblQQ, $btnPreBest, $btnPreH264, $btnPreH265, $btnPre1080, $btnPreVid, $btnPreAudio))
     $qLayout.Controls.Add($qQuick, 0, 0)
 
     $grpQual = New-Object System.Windows.Forms.GroupBox
@@ -4851,6 +4940,8 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
             }
         }
         $isAudioOnly = ($cmbRes.SelectedIndex -eq 5)
+        if ($isAudioOnly -and $cmbACodec.SelectedIndex -eq 4) { $cmbACodec.SelectedIndex = 0 }
+        $isVideoOnly = (-not $isAudioOnly -and $cmbACodec.SelectedIndex -eq 4)
         $cmbVCodec.Enabled    = (-not $isAudioOnly) -and (-not $chkCustomFmt.Checked)
         $cmbRes.Enabled       = (-not $chkCustomFmt.Checked)
         $cmbACodec.Enabled    = (-not $chkCustomFmt.Checked)
@@ -4870,6 +4961,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
 
         $qWord = if ($chkCustomFmt.Checked) { '自定义 -f 规则' }
                  elseif ($isAudioOnly)      { "纯音频($($acShortNames[$cmbACodec.SelectedIndex]))$(if ($chkBatchMp3.Checked) { '->MP3' })" }
+                 elseif ($isVideoOnly)      { "纯视频无声($($resShortNames[$cmbRes.SelectedIndex])/$($vcShortNames[$cmbVCodec.SelectedIndex]))" }
                  else                       { "$($resShortNames[$cmbRes.SelectedIndex])/$($vcShortNames[$cmbVCodec.SelectedIndex])+$($acShortNames[$cmbACodec.SelectedIndex])" }
         if ($customCnt -gt 0) { $qWord = "$qWord (含 $customCnt 项手动选轨)" }
 
@@ -4980,6 +5072,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $btnPreH264.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 0; $cmbVCodec.SelectedIndex = 1; $cmbACodec.SelectedIndex = 1; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
     $btnPreH265.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 0; $cmbVCodec.SelectedIndex = 2; $cmbACodec.SelectedIndex = 0; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
     $btnPre1080.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 3; $cmbVCodec.SelectedIndex = 0; $cmbACodec.SelectedIndex = 0; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
+    $btnPreVid.Add_Click({   $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 0; $cmbVCodec.SelectedIndex = 0; $cmbACodec.SelectedIndex = 4; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
     $btnPreAudio.Add_Click({ $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 5; $cmbACodec.SelectedIndex = 0; $chkBatchMp3.Checked = $true; & $refreshBatch })
 
     $btnBZhEn.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 2; $chkSubEnable.Checked = $true; & $refreshBatch })
@@ -5015,6 +5108,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $uniFmt   = if ($chkCustomFmt.Checked -and -not [string]::IsNullOrWhiteSpace($txtCustomFmt.Text)) { $txtCustomFmt.Text.Trim() }
                 else { Build-BatchFormatSpec $cmbRes.SelectedIndex $cmbVCodec.SelectedIndex $cmbACodec.SelectedIndex }
     $uniAudioOnly = ($cmbRes.SelectedIndex -eq 5 -and -not $chkCustomFmt.Checked)
+    $uniVideoOnly = (-not $uniAudioOnly -and $cmbACodec.SelectedIndex -eq 4 -and -not $chkCustomFmt.Checked)
 
     $selectedItems = [System.Collections.Generic.List[object]]::new()
     foreach ($r in $gridUrls.Rows) {
@@ -5026,6 +5120,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
             Site        = $it.Site
             FormatSpec  = if ($ct) { $ct.FormatSpec }  else { $uniFmt }
             IsAudioOnly = if ($ct) { $ct.IsAudioOnly } else { $uniAudioOnly }
+            IsVideoOnly = if ($ct) { [bool]$ct.IsVideoOnly } else { $uniVideoOnly }
             AudioMp3    = if ($ct) { $ct.AudioMp3 }    else { ($uniAudioOnly -and $chkBatchMp3.Checked) }
             TrackLabel  = if ($ct) { $ct.Summary }     else { '' }
         })
@@ -5038,7 +5133,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
         NoPlaylist    = $chkNoPlaylist.Checked
         SkipOnError   = $chkSkipErr.Checked
         SiteSubfolder = $chkSiteFolder.Checked
-        SubEnabled    = ($chkSubEnable.Checked -and ($selectedItems | Where-Object { -not $_.IsAudioOnly }).Count -gt 0)
+        SubEnabled    = ($chkSubEnable.Checked -and @($selectedItems | Where-Object { -not $_.IsAudioOnly }).Count -gt 0)
         PrimaryLang   = $priLang
         SecondaryLang = $secLang
         HardBurn      = ($cmbBBurn.SelectedIndex -eq 0)
@@ -5072,6 +5167,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
     Write-Host "  [3] 逐个打开完整单视频工作台（每个链接独立选画质、多 P 选集与字幕）" -ForegroundColor Cyan
     Write-Host "  [4] 批量省空间：全部按最高 1080P MP4 下载"
     Write-Host "  [5] 批量仅提取音频：全部转为 MP3 最高音质"
+    Write-Host "  [6] 批量仅下载纯视频：全部无音频，仅保留最高画质画面"
     Write-Host "  [0] 取消返回"
     Write-Host ""
 
@@ -5109,12 +5205,14 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             Start-Sleep -Milliseconds 700
             return
         }
-    } elseif ($mode -in @('1', '4', '5')) {
-        $resIdx = switch ($mode) { '1' { 0 } '4' { 3 } '5' { 5 } }
-        $fSpec  = Build-BatchFormatSpec $resIdx 0 0
+    } elseif ($mode -in @('1', '4', '5', '6')) {
+        $resIdx = switch ($mode) { '1' { 0 } '4' { 3 } '5' { 5 } '6' { 0 } }
+        $audIdx = if ($mode -eq '6') { 4 } else { 0 }
+        $fSpec  = Build-BatchFormatSpec $resIdx 0 $audIdx
         $isAud  = ($mode -eq '5')
+        $isVid  = ($mode -eq '6')
         $items  = @($urls | ForEach-Object {
-            [PSCustomObject]@{ Url = $_; Site = (Detect-Site $_); FormatSpec = $fSpec; IsAudioOnly = $isAud; AudioMp3 = $isAud; TrackLabel = '' }
+            [PSCustomObject]@{ Url = $_; Site = (Detect-Site $_); FormatSpec = $fSpec; IsAudioOnly = $isAud; IsVideoOnly = $isVid; AudioMp3 = $isAud; TrackLabel = '' }
         })
         $cfg = [PSCustomObject]@{
             SelectedItems = $items
@@ -5169,6 +5267,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                     Site          = $s
                     Url           = $u
                     SiteSubfolder = $cfg.SiteSubfolder
+                    IsVideoOnly   = [bool]$it.IsVideoOnly
                     ExtraArgs     = $extra.ToArray()
                 })
             }
@@ -5279,6 +5378,9 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $itemOk = ($rc -eq 0)
                 $submittedToPipe = $false
                 if ($itemOk) {
+                    if ($it.IsVideoOnly) {
+                        Strip-AudioTracksFromRecord -recordFile $pathRecord -fallbackUrl $u
+                    }
                     if ($doSubHere -and $priSrt) {
                         $ents    = @(Read-DownloadedEntries $pathRecord $u)
                         $lastEnt = if ($ents.Count -gt 0) { $ents[$ents.Count - 1] } else { $null }
@@ -5356,7 +5458,7 @@ function Invoke-LauncherSelfUpdate($state) {
     }
     $remoteTag = $Matches[1].Trim()
     $state.LauncherLastCheck = [DateTimeOffset]::Now.ToString('o')
-    if ($remoteTag -eq $AppVersion) {
+    if (-not (Test-RemoteVersionNewer $remoteTag $AppVersion)) {
         $state.LauncherAvailableVersion = ''; Save-LauncherState $state
         Write-Host "[最新] 启动器已是最新版本 ($AppVersion)。" -ForegroundColor Green
         return

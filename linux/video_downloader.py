@@ -1,0 +1,2249 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+yt-dlp 视频下载启动器 (Linux Edition) — B站 / YouTube / 全站
+Feature parity with Windows v1.5.0:
+  - Instant zero-wait startup + background async update & Bilibili live verify
+  - Smart per-site engine routing (YouTube native 10M chunks; Bilibili aria2c 4-conn; others 8-conn)
+  - Full-pipeline Pure Video-Only mode (no audio; lossless ffmpeg -an strip fallback on muxed sites)
+  - Unified O((N+M)log(N+M)) sweep-line bilingual ASS subtitle merger (mathematically zero overlap)
+  - Hardware GPU auto-detect (NVENC / VAAPI / QSV / CPU libx264)
+  - Visual Studio GUI (Tkinter 3-Tab) + full interactive TUI fallback for headless SSH servers
+  - Non-blocking Esc / Ctrl+C emergency stop with process-group kill & smart partial cleanup
+  - Auto platform subfolders + XDG .desktop URL link shortcuts + embedded MP4/MKV metadata
+"""
+
+import argparse
+import dataclasses
+import datetime
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import termios
+    import tty
+    HAS_TERMIOS = True
+except ImportError:
+    HAS_TERMIOS = False
+
+APP_VERSION = "v1.5.0"
+APP_REPO = "steamwood/video-downloader"
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "video-downloader"
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "video-downloader"
+BIN_DIR = DATA_DIR / "bin"
+STATE_FILE = CONFIG_DIR / "launcher.json"
+SYSTEM_CONF = Path("/usr/share/video-downloader/yt-dlp.conf")
+LOCAL_CONF = CONFIG_DIR / "yt-dlp.conf"
+
+# Prepend user-managed bin dir so freshly updated yt-dlp / deno override outdated distro packages
+os.environ["PATH"] = f"{BIN_DIR}{os.pathsep}{os.environ.get('PATH', '')}"
+os.environ["PYTHONUNBUFFERED"] = "1"
+
+
+# ============================================================================
+# 1. ANSI Colors & Console Display Helpers
+# ============================================================================
+class C:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    CYAN = "\033[36m"
+    WHITE = "\033[97m"
+    GRAY = "\033[90m"
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def cprint(text: str, color: str = "", end: str = "\n") -> None:
+    if color and use_color():
+        sys.stdout.write(f"{color}{text}{C.RESET}{end}")
+    else:
+        sys.stdout.write(f"{text}{end}")
+    sys.stdout.flush()
+
+
+def clear_screen() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def display_width(text: str) -> int:
+    w = 0
+    for ch in text:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def limit_display_text(text: str, max_cols: int) -> str:
+    if max_cols <= 0:
+        return ""
+    if display_width(text) <= max_cols:
+        return text
+    out = []
+    w = 0
+    lim = max(1, max_cols - 3)
+    for ch in text:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > lim:
+            break
+        out.append(ch)
+        w += cw
+    if max_cols >= 4:
+        out.append("...")
+    return "".join(out)
+
+
+def render_progress_bar(label: str, pct: float, detail: str, completed: bool = False) -> None:
+    pct = max(0.0, min(100.0, pct))
+    if not sys.stdout.isatty():
+        cprint(f"[{label}] {pct:5.1f}% | {detail}")
+        return
+    cols = shutil.get_terminal_size((100, 24)).columns
+    bar_len = 20 if cols >= 96 else (14 if cols >= 76 else 10)
+    filled = max(0, min(bar_len, round((pct / 100.0) * bar_len)))
+    empty = bar_len - filled
+    pct_str = f"{pct:5.1f}%"
+    prefix_cols = display_width(f"[{label}] ") + bar_len + 3 + len(pct_str) + 3
+    detail_out = limit_display_text(detail, max(8, cols - 1 - prefix_cols))
+    bar_col = C.GREEN if (completed or pct >= 100.0) else C.CYAN
+    line = (
+        f"\r{C.CYAN}[{label}] {C.GRAY}[{bar_col}{'█' * filled}{C.GRAY}{'░' * empty}] "
+        f"{C.WHITE}{pct_str}{C.RESET}{C.GRAY} | {detail_out}{C.RESET}\033[K"
+    )
+    sys.stdout.write(line)
+    if completed:
+        sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def clear_progress_line() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\r\033[K")
+        sys.stdout.flush()
+
+
+# ============================================================================
+# 2. Persistent State & Default Paths
+# ============================================================================
+def default_download_dir() -> str:
+    xdg_videos = Path.home() / "Videos"
+    user_dirs = Path.home() / ".config" / "user-dirs.dirs"
+    if user_dirs.exists():
+        try:
+            for line in user_dirs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r'^XDG_VIDEOS_DIR="(.+)"$', line.strip())
+                if m:
+                    p = m.group(1).replace("$HOME", str(Path.home()))
+                    if p:
+                        xdg_videos = Path(p)
+                        break
+        except OSError:
+            pass
+    return str(xdg_videos / "VideoDownloader")
+
+
+def default_state() -> Dict[str, Any]:
+    return {
+        "Proxy": "",
+        "DownloadDir": default_download_dir(),
+        "AutoUpdate": True,
+        "CookieMode": "file",
+        "CookieBrowser": "firefox",
+        "PreferredEncoder": "",
+        "SiteSubfolder": True,
+        "SaveUrlShortcut": True,
+        "UseAria2": True,
+        "GuideShown": False,
+        "YtDlpAvailableVersion": "",
+        "DenoLastCheck": "",
+        "DenoAvailableVersion": "",
+        "DenoPendingUpdate": False,
+        "FfmpegLastCheck": "",
+        "FfmpegAvailableVersion": "",
+        "Aria2LastCheck": "",
+        "Aria2AvailableVersion": "",
+        "LauncherLastCheck": "",
+        "LauncherAvailableVersion": "",
+    }
+
+
+def load_state() -> Dict[str, Any]:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    if not LOCAL_CONF.exists():
+        if SYSTEM_CONF.exists():
+            shutil.copy2(SYSTEM_CONF, LOCAL_CONF)
+        else:
+            LOCAL_CONF.write_text(
+                '-o "%(title)s [%(id)s].%(ext)s"\n--restrict-filenames\n--merge-output-format mp4\n--embed-metadata\n--embed-thumbnail\n',
+                encoding="utf-8",
+            )
+    st = default_state()
+    if STATE_FILE.exists():
+        try:
+            loaded = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            for k in st:
+                if k in loaded and loaded[k] is not None:
+                    if k == "DownloadDir" and not str(loaded[k]).strip():
+                        continue
+                    st[k] = loaded[k]
+        except Exception:
+            pass
+    if st["CookieMode"] not in ("file", "browser"):
+        st["CookieMode"] = "file"
+    return st
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+# ============================================================================
+# 3. Utility, SemVer, Site Detection, Shortcuts & Clipboard
+# ============================================================================
+def is_remote_newer(remote_ver: str, local_ver: str) -> bool:
+    if not remote_ver or not local_ver:
+        return False
+    r = remote_ver.strip().lstrip("vV")
+    l = local_ver.strip().lstrip("vV")
+    if r == l:
+        return False
+    rp = [int(x) for x in re.findall(r"\d+", r)]
+    lp = [int(x) for x in re.findall(r"\d+", l)]
+    if rp and lp:
+        mx = max(len(rp), len(lp))
+        rp += [0] * (mx - len(rp))
+        lp += [0] * (mx - len(lp))
+        return rp > lp
+    return r != l
+
+
+def check_interval_due(last_iso: str, days: int) -> bool:
+    if not last_iso:
+        return True
+    try:
+        dt = datetime.datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return (now - dt).total_seconds() >= days * 86400
+    except Exception:
+        return True
+
+
+def format_size(num_bytes: Optional[float]) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return "未知"
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GB"
+    if num_bytes >= 1024 ** 2:
+        return f"{num_bytes / (1024 ** 2):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{int(num_bytes)} B"
+
+
+def format_duration(sec: float) -> str:
+    sec = max(0, int(round(sec)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def extract_urls(text: str) -> Tuple[List[str], int, int]:
+    if not text:
+        return [], 0, 0
+    raw_matches = re.findall(r'https?://(?:(?!https?://)[^\s"\'<>])+', text)
+    seen = set()
+    urls: List[str] = []
+    dup = 0
+    for m in raw_matches:
+        u = m.rstrip(")]},.;。！，；")
+        if not u:
+            continue
+        if u in seen:
+            dup += 1
+        else:
+            seen.add(u)
+            urls.append(u)
+    return urls, len(raw_matches), dup
+
+
+def detect_site(url: str) -> str:
+    u = url.lower()
+    if any(k in u for k in ("bilibili.com", "b23.tv", "bili2233.cn")):
+        return "Bilibili"
+    if any(k in u for k in ("youtube.com", "youtu.be", "music.youtube.com")):
+        return "YouTube"
+    if any(k in u for k in ("douyin.com", "iesdouyin.com")):
+        return "Douyin"
+    if any(k in u for k in ("twitter.com", "x.com")):
+        return "X_Twitter"
+    if "tiktok.com" in u:
+        return "TikTok"
+    if "vimeo.com" in u:
+        return "Vimeo"
+    if "nicovideo.jp" in u:
+        return "Niconico"
+    if "twitch.tv" in u:
+        return "Twitch"
+    if "instagram.com" in u:
+        return "Instagram"
+    return "Other"
+
+
+def get_site_folder_name(site: str, url: str = "") -> str:
+    if site != "Other":
+        return site
+    try:
+        host = urllib.parse.urlparse(url).hostname or "Other"
+        host = re.sub(r"^www\.", "", host.lower())
+        name = re.sub(r"[^a-zA-Z0-9._-]+", "_", host).strip("_")
+        return name[:40] or "Other"
+    except Exception:
+        return "Other"
+
+
+def get_effective_download_dir(site: str, state: Dict[str, Any], url: str = "", override_sub: Optional[bool] = None) -> Path:
+    use_sub = state.get("SiteSubfolder", True) if override_sub is None else override_sub
+    base = Path(state.get("DownloadDir") or default_download_dir()).expanduser()
+    out = base / get_site_folder_name(site, url) if use_sub else base
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def get_system_proxy() -> str:
+    for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def get_clipboard_text() -> str:
+    cmds = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        cmds.append(["wl-paste", "--no-newline"])
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            cmds.append(["xclip", "-o", "-selection", "clipboard"])
+        if shutil.which("xsel"):
+            cmds.append(["xsel", "--clipboard", "--output"])
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=0.6)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        except Exception:
+            pass
+    return ""
+
+
+def write_url_shortcut_for_media(media_path: str, source_url: str, state: Dict[str, Any]) -> None:
+    if not state.get("SaveUrlShortcut", True):
+        return
+    if not media_path or not source_url or not os.path.isfile(media_path):
+        return
+    try:
+        p = Path(media_path)
+        desktop_file = p.with_suffix(".desktop")
+        safe_name = p.stem.replace("\n", " ").replace("\r", " ")
+        content = (
+            "[Desktop Entry]\n"
+            "Encoding=UTF-8\n"
+            "Type=Link\n"
+            f"Name={safe_name}\n"
+            f"URL={source_url.strip()}\n"
+            "Icon=text-html\n"
+        )
+        desktop_file.write_text(content, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_downloaded_entries(record_file: Path, fallback_url: str = "") -> List[Tuple[str, str]]:
+    if not record_file.exists():
+        return []
+    entries: List[Tuple[str, str]] = []
+    for line in record_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        fp, su = line, fallback_url
+        if "@@URL@@" in line:
+            fp_part, u_part = line.split("@@URL@@", 1)
+            fp = fp_part.strip()
+            if u_part.strip() and u_part.strip() != "NA":
+                su = u_part.strip()
+        if fp and os.path.isfile(fp):
+            entries.append((fp, su))
+    return entries
+
+
+def parse_range_expression(expr: str, max_idx: int) -> List[int]:
+    result = set()
+    for part in re.split(r"[,，\s]+", expr.strip()):
+        if not part:
+            continue
+        m = re.match(r"^(\d+)\s*[-~～]\s*(\d+)$", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            for k in range(max(1, a), min(max_idx, b) + 1):
+                result.add(k)
+        elif part.isdigit():
+            k = int(part)
+            if 1 <= k <= max_idx:
+                result.add(k)
+    return sorted(result)
+
+
+def format_compact_index_spec(indices: List[int]) -> str:
+    if not indices:
+        return ""
+    s = sorted(set(indices))
+    parts = []
+    start = prev = s[0]
+    for cur in s[1:]:
+        if cur == prev + 1:
+            prev = cur
+        else:
+            parts.append(str(start) if start == prev else f"{start}-{prev}")
+            start = prev = cur
+    parts.append(str(start) if start == prev else f"{start}-{prev}")
+    return ",".join(parts)
+
+
+def read_yes_no(prompt: str, default_yes: bool = True) -> bool:
+    suffix = "[Y/n]" if default_yes else "[y/N]"
+    if not sys.stdin.isatty():
+        return default_yes
+    try:
+        ans = input(f"{prompt} {suffix}: ").strip().lower()
+    except EOFError:
+        return default_yes
+    if not ans:
+        return default_yes
+    return ans in ("y", "yes", "1", "是")
+
+
+# ============================================================================
+# 4. Tool Paths, Updates & Non-Blocking Background Maintenance
+# ============================================================================
+class RuntimeEnv:
+    def __init__(self) -> None:
+        self.ytdlp_ver: str = ""
+        self.deno_ver: str = ""
+        self.ffmpeg_ver: str = ""
+        self.aria2_ver: str = ""
+        self.version_status: str = ""
+        self.bili_account: Dict[str, Any] = {}
+        self.yt_cookie: Dict[str, Any] = {}
+        self.encoders: Optional[List[Dict[str, Any]]] = None
+        self.cancel_requested: bool = False
+        self._bg_lock = threading.Lock()
+        self._bg_result: Optional[Dict[str, Any]] = None
+        self._bg_done = threading.Event()
+        self._bg_thread: Optional[threading.Thread] = None
+
+
+ENV = RuntimeEnv()
+
+
+def find_ytdlp() -> Optional[str]:
+    local_bin = BIN_DIR / "yt-dlp"
+    if local_bin.exists() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return shutil.which("yt-dlp")
+
+
+def find_tool(name: str) -> Optional[str]:
+    local_bin = BIN_DIR / name
+    if local_bin.exists() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return shutil.which(name)
+
+
+def run_capture(cmd: List[str], timeout: int = 8) -> Tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip()
+    except Exception:
+        return 1, ""
+
+
+def detect_local_versions() -> None:
+    yt = find_ytdlp()
+    if yt:
+        rc, out = run_capture([yt, "--version"], 5)
+        ENV.ytdlp_ver = out.splitlines()[0].strip() if rc == 0 and out else ""
+    dn = find_tool("deno")
+    if dn:
+        rc, out = run_capture([dn, "--version"], 5)
+        m = re.search(r"deno\s+([^\s]+)", out) if rc == 0 else None
+        ENV.deno_ver = m.group(1) if m else ""
+    ff = find_tool("ffmpeg")
+    if ff:
+        rc, out = run_capture([ff, "-version"], 5)
+        if rc == 0 and out:
+            first = out.splitlines()[0]
+            m = re.search(r"ffmpeg version\s+([^\s]+)", first)
+            ENV.ffmpeg_ver = m.group(1) if m else "installed"
+    a2 = find_tool("aria2c")
+    if a2:
+        rc, out = run_capture([a2, "--version"], 5)
+        m = re.search(r"aria2\s+version\s+([^\s]+)", out) if rc == 0 else None
+        ENV.aria2_ver = m.group(1) if m else ""
+
+
+def curl_effective_url(url: str, proxy: str = "", timeout: int = 6) -> str:
+    cmd = ["curl", "-sI", "-L", "--max-time", str(timeout), "-o", os.devnull, "-w", "%{url_effective}"]
+    if proxy:
+        cmd += ["-x", proxy]
+    cmd.append(url)
+    rc, out = run_capture(cmd, timeout + 2)
+    return out if rc == 0 else ""
+
+
+def download_file_curl(url: str, dest: Path, proxy: str = "") -> bool:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["curl", "-fL", "--retry", "2", "--connect-timeout", "10", "-#", "-o", str(dest)]
+    if proxy:
+        cmd += ["-x", proxy]
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd)
+        return r.returncode == 0 and dest.exists() and dest.stat().st_size > 10000
+    except Exception:
+        return False
+
+
+def install_or_update_ytdlp(state: Dict[str, Any], label: str = "更新") -> bool:
+    cprint(f"\n[{label}] 正在从 GitHub 官方源下载最新 yt-dlp (Linux)...", C.YELLOW)
+    tmp = BIN_DIR / "yt-dlp.new"
+    target = BIN_DIR / "yt-dlp"
+    # Official standalone zipimport binary works on every Python 3.9+ Linux arch (x86_64/arm64)
+    url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    if not download_file_curl(url, tmp, state.get("Proxy", "")):
+        tmp.unlink(missing_ok=True)
+        cprint("[失败] yt-dlp 下载失败，请检查网络或按 [P] 设置代理。", C.RED)
+        return False
+    tmp.chmod(tmp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    rc, out = run_capture([str(tmp), "--version"], 8)
+    if rc == 0 and out:
+        ver = out.splitlines()[0].strip()
+        tmp.replace(target)
+        ENV.ytdlp_ver = ver
+        ENV.version_status = f"{ver} (已{label})"
+        state["YtDlpAvailableVersion"] = ""
+        save_state(state)
+        cprint(f"[完成] yt-dlp {ver} 已就绪 ({target})！", C.GREEN)
+        return True
+    tmp.unlink(missing_ok=True)
+    cprint("[失败] 下载的 yt-dlp 校验未通过。", C.RED)
+    return False
+
+
+def install_or_update_deno(state: Dict[str, Any], label: str = "安装") -> bool:
+    import platform
+    import zipfile
+
+    arch = platform.machine().lower()
+    asset = "deno-aarch64-unknown-linux-gnu.zip" if arch in ("aarch64", "arm64") else "deno-x86_64-unknown-linux-gnu.zip"
+    cprint(f"\n[{label}] 正在下载 Deno ({asset})...", C.YELLOW)
+    tmp_zip = BIN_DIR / "_deno.zip"
+    url = f"https://github.com/denoland/deno/releases/latest/download/{asset}"
+    if not download_file_curl(url, tmp_zip, state.get("Proxy", "")):
+        tmp_zip.unlink(missing_ok=True)
+        cprint("[提示] Deno 下载失败（稍后可在 [U] 中重试）。", C.YELLOW)
+        return False
+    ok = False
+    try:
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            tmp_exe = BIN_DIR / "deno.new"
+            with zf.open("deno") as src, open(tmp_exe, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        tmp_exe.chmod(tmp_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        rc, out = run_capture([str(tmp_exe), "--version"], 6)
+        m = re.search(r"deno\s+([^\s]+)", out) if rc == 0 else None
+        if m:
+            tmp_exe.replace(BIN_DIR / "deno")
+            ENV.deno_ver = m.group(1)
+            state["DenoPendingUpdate"] = False
+            state["DenoAvailableVersion"] = ""
+            state["DenoLastCheck"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            save_state(state)
+            cprint(f"[完成] Deno {ENV.deno_ver} 已就绪！", C.GREEN)
+            ok = True
+        else:
+            tmp_exe.unlink(missing_ok=True)
+    except Exception as ex:
+        cprint(f"[失败] 解压 Deno 失败: {ex}", C.RED)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+    return ok
+
+
+def ensure_core_dependencies(state: Dict[str, Any]) -> bool:
+    bootstrapped = False
+    if not find_ytdlp():
+        cprint("=" * 60, C.CYAN)
+        cprint("  首次运行自动准备核心组件 (yt-dlp)", C.CYAN)
+        cprint("=" * 60, C.CYAN)
+        if install_or_update_ytdlp(state, "首次部署"):
+            bootstrapped = True
+        else:
+            cprint("请检查网络，或手动安装 yt-dlp 后重试。", C.RED)
+            sys.exit(1)
+    if not find_tool("ffmpeg"):
+        cprint("[警告] 未检测到 ffmpeg，请运行: sudo apt install ffmpeg", C.YELLOW)
+    return bootstrapped
+
+
+# ============================================================================
+# 5. Cookies & Account Verification
+# ============================================================================
+def resolve_cookie_file(site: str) -> Optional[Path]:
+    if site == "Bilibili":
+        p = CONFIG_DIR / "bilibili_cookies.txt"
+        if p.exists():
+            return p
+    elif site == "YouTube":
+        p = CONFIG_DIR / "youtube_cookies.txt"
+        if p.exists():
+            return p
+    common = CONFIG_DIR / "cookies.txt"
+    return common if common.exists() else None
+
+
+def inspect_cookie_auth(path: Path, keys: List[str]) -> Tuple[bool, bool, str]:
+    now = int(time.time())
+    has_auth = False
+    valid_auth = False
+    min_exp = 10 ** 18
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            clean = line[10:] if line.startswith("#HttpOnly_") else line
+            if not clean.strip() or clean.startswith("#"):
+                continue
+            cols = clean.split("\t")
+            if len(cols) >= 7 and cols[5] in keys:
+                has_auth = True
+                try:
+                    exp = int(cols[4])
+                except ValueError:
+                    exp = 0
+                if exp == 0 or exp > now:
+                    valid_auth = True
+                    if 0 < exp < min_exp:
+                        min_exp = exp
+    except OSError:
+        pass
+    exp_str = datetime.datetime.fromtimestamp(min_exp).strftime("%Y-%m-%d") if min_exp < 10 ** 18 else ""
+    return has_auth, valid_auth, exp_str
+
+
+def parse_bili_nav_json(raw: str, cookie_file: Path) -> Dict[str, Any]:
+    leaf = cookie_file.name
+    if raw:
+        try:
+            j = json.loads(raw)
+            if j.get("code") == 0 and j.get("data", {}).get("isLogin"):
+                data = j["data"]
+                uname = str(data.get("uname", ""))
+                is_vip = data.get("vipStatus") == 1
+                vip_lbl = ("年度大会员 · 可下4K/高码率" if data.get("vipType") == 2 else "大会员 · 可下4K/高码率") if is_vip else "普通账号 · 最高1080P"
+                return {"is_login": True, "summary": f"已登录 [{uname}] ({vip_lbl})  [{leaf}]", "color": C.GREEN, "short": f"已登录: {uname}"}
+            return {"is_login": False, "summary": f"Cookie 已失效或未登录！({leaf}) — 请按 K 重新导入", "color": C.RED, "short": "Cookie已失效!"}
+        except Exception:
+            pass
+    _, valid, exp = inspect_cookie_auth(cookie_file, ["SESSDATA"])
+    if valid:
+        return {"is_login": True, "summary": f"已加载 {leaf}（本地 SESSDATA 有效{f'至 {exp}' if exp else ''}）", "color": C.YELLOW, "short": leaf}
+    return {"is_login": False, "summary": f"{leaf} 缺少有效 SESSDATA（请按 K 更新）", "color": C.RED, "short": "Cookie无效!"}
+
+
+def fast_local_bili_status(state: Dict[str, Any]) -> Dict[str, Any]:
+    if state.get("CookieMode") == "browser":
+        b = state.get("CookieBrowser", "firefox")
+        return {"is_login": None, "summary": f"实时直读浏览器 ({b}) — 下载时自动读取", "color": C.CYAN, "short": f"浏览器直读({b})"}
+    cf = resolve_cookie_file("Bilibili")
+    if not cf:
+        return {"is_login": False, "summary": "未配置 Cookie（未登录常限 480P/720P，按 K 导入或开启浏览器直读）", "color": C.YELLOW, "short": "未登录"}
+    _, valid, exp = inspect_cookie_auth(cf, ["SESSDATA"])
+    if valid:
+        return {"is_login": True, "summary": f"已加载 {cf.name}（本地有效{f'至 {exp}' if exp else ''}，后台验活中...）", "color": C.CYAN, "short": cf.name}
+    return {"is_login": False, "summary": f"{cf.name} 缺少有效 SESSDATA（请按 K 更新）", "color": C.RED, "short": "Cookie无效!"}
+
+
+def yt_cookie_status(state: Dict[str, Any]) -> Dict[str, Any]:
+    if state.get("CookieMode") == "browser":
+        return {"summary": f"实时直读浏览器 ({state.get('CookieBrowser', 'firefox')})", "color": C.CYAN}
+    cf = resolve_cookie_file("YouTube")
+    if not cf:
+        return {"summary": "未配置（多数公开视频免登录可下；需登录视频按 K 导入）", "color": C.GRAY}
+    has_a, valid, exp = inspect_cookie_auth(cf, ["SAPISID", "__Secure-3PAPISID", "LOGIN_INFO", "SID"])
+    if valid:
+        return {"summary": f"已加载 {cf.name}（{'有效至 ' + exp if exp else '含有效登录态'}）", "color": C.GREEN}
+    if has_a:
+        return {"summary": f"{cf.name} 登录 Cookie 已过期，请按 K 重新导入", "color": C.RED}
+    return {"summary": f"{cf.name} 未含 YouTube 登录态", "color": C.YELLOW}
+
+
+def start_background_maintenance(state: Dict[str, Any], skip_ytdlp: bool = False, force_all: bool = False) -> None:
+    proxy = state.get("Proxy", "")
+    bili_cf = resolve_cookie_file("Bilibili") if state.get("CookieMode") == "file" else None
+    cfg = {
+        "proxy": proxy,
+        "bili_cf": str(bili_cf) if bili_cf else "",
+        "check_yt": bool((force_all or state.get("AutoUpdate", True)) and not skip_ytdlp and ENV.ytdlp_ver),
+        "check_deno": bool(ENV.deno_ver and (force_all or check_interval_due(state.get("DenoLastCheck", ""), 7))),
+        "check_aria2": bool(ENV.aria2_ver and (force_all or check_interval_due(state.get("Aria2LastCheck", ""), 30))),
+        "check_launcher": (force_all or check_interval_due(state.get("LauncherLastCheck", ""), 7)),
+    }
+    if not any([cfg["bili_cf"], cfg["check_yt"], cfg["check_deno"], cfg["check_aria2"], cfg["check_launcher"]]):
+        ENV._bg_done.set()
+        return
+
+    def worker() -> None:
+        res: Dict[str, Any] = {}
+        if cfg["bili_cf"]:
+            cmd = ["curl", "-s", "--max-time", "5", "-b", cfg["bili_cf"], "-A", "Mozilla/5.0", "https://api.bilibili.com/x/web-interface/nav"]
+            if proxy:
+                cmd[1:1] = ["-x", proxy]
+            _, out = run_capture(cmd, 7)
+            res["bili_raw"] = out
+            res["bili_cf"] = cfg["bili_cf"]
+        if cfg["check_yt"]:
+            u = curl_effective_url("https://github.com/yt-dlp/yt-dlp/releases/latest", proxy)
+            m = re.search(r"/releases/tag/([^/\s]+)$", u)
+            res["yt_remote"] = m.group(1) if m else ""
+            res["yt_checked"] = True
+        if cfg["check_deno"]:
+            u = curl_effective_url("https://github.com/denoland/deno/releases/latest", proxy)
+            m = re.search(r"/releases/tag/v?([^/\s]+)$", u)
+            if m:
+                res["deno_remote"] = m.group(1)
+        if cfg["check_aria2"]:
+            u = curl_effective_url("https://github.com/aria2/aria2/releases/latest", proxy)
+            m = re.search(r"/releases/tag/release-([0-9.]+)$", u)
+            if m:
+                res["aria2_remote"] = m.group(1)
+        if cfg["check_launcher"]:
+            u = curl_effective_url(f"https://github.com/{APP_REPO}/releases/latest", proxy)
+            m = re.search(r"/releases/tag/([^/\s]+)$", u)
+            if m:
+                res["launcher_remote"] = m.group(1)
+        with ENV._bg_lock:
+            ENV._bg_result = res
+        ENV._bg_done.set()
+
+    ENV._bg_done.clear()
+    ENV._bg_thread = threading.Thread(target=worker, daemon=True)
+    ENV._bg_thread.start()
+
+
+def sync_background_maintenance(state: Dict[str, Any], wait_sec: float = 0.0) -> None:
+    if wait_sec > 0:
+        ENV._bg_done.wait(timeout=wait_sec)
+    if not ENV._bg_done.is_set():
+        return
+    with ENV._bg_lock:
+        res = ENV._bg_result
+        ENV._bg_result = None
+    if not res:
+        return
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    dirty = False
+    if res.get("yt_checked"):
+        rv = res.get("yt_remote", "")
+        if rv:
+            if is_remote_newer(rv, ENV.ytdlp_ver):
+                state["YtDlpAvailableVersion"] = rv
+                ENV.version_status = f"{ENV.ytdlp_ver} [发现新版 {rv}，按 U 升级或下次启动自动升]"
+                dirty = True
+            else:
+                ENV.version_status = f"{ENV.ytdlp_ver} (最新)"
+                if state.get("YtDlpAvailableVersion"):
+                    state["YtDlpAvailableVersion"] = ""
+                    dirty = True
+        elif "后台" in ENV.version_status:
+            ENV.version_status = f"{ENV.ytdlp_ver} (后台检测超时，按 U 重试)"
+    if res.get("deno_remote"):
+        state["DenoLastCheck"] = now_iso
+        state["DenoAvailableVersion"] = res["deno_remote"] if is_remote_newer(res["deno_remote"], ENV.deno_ver) else ""
+        dirty = True
+    if res.get("aria2_remote"):
+        state["Aria2LastCheck"] = now_iso
+        state["Aria2AvailableVersion"] = res["aria2_remote"] if is_remote_newer(res["aria2_remote"], ENV.aria2_ver) else ""
+        dirty = True
+    if res.get("launcher_remote"):
+        state["LauncherLastCheck"] = now_iso
+        state["LauncherAvailableVersion"] = res["launcher_remote"] if is_remote_newer(res["launcher_remote"], APP_VERSION) else ""
+        dirty = True
+    if "bili_raw" in res and state.get("CookieMode") == "file" and os.path.isfile(res["bili_cf"]):
+        ENV.bili_account = parse_bili_nav_json(res["bili_raw"], Path(res["bili_cf"]))
+    if dirty:
+        save_state(state)
+
+
+# ============================================================================
+# 6. Unified Sweep-Line Bilingual ASS Subtitle Engine (Zero Overlap!)
+# ============================================================================
+def srt_time_to_ms(t: str) -> int:
+    m = re.match(r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})", t.strip())
+    if not m:
+        return 0
+    h, mn, s, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4).ljust(3, "0")[:3])
+    return ((h * 3600 + mn * 60 + s) * 1000) + ms
+
+
+def format_ass_time(ms: int) -> str:
+    ms = max(0, ms)
+    cs = (ms // 10) % 100
+    tot_s = ms // 1000
+    h, rem = divmod(tot_s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def parse_srt_file(srt_path: str) -> List[Tuple[int, int, List[str]]]:
+    raw = Path(srt_path).read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    raw_cues: List[Tuple[int, int, List[str]]] = []
+    for blk in re.split(r"\n\n+", raw):
+        lines = [ln.strip() for ln in blk.split("\n") if ln.strip()]
+        if len(lines) < 2:
+            continue
+        t_idx = -1
+        m_time = None
+        for i in range(min(2, len(lines))):
+            m = re.search(r"(\d+:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d+:\d{2}:\d{2}[,.]\d{1,3})", lines[i])
+            if m:
+                t_idx = i
+                m_time = m
+                break
+        if t_idx < 0 or m_time is None or t_idx + 1 >= len(lines):
+            continue
+        s_ms, e_ms = srt_time_to_ms(m_time.group(1)), srt_time_to_ms(m_time.group(2))
+        if e_ms <= s_ms:
+            continue
+        t_lines = []
+        for ln in lines[t_idx + 1 :]:
+            c = re.sub(r"<[^>]+>", "", ln)
+            for k, v in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'"), ("&nbsp;", " ")):
+                c = c.replace(k, v)
+            c = c.strip()
+            if c:
+                t_lines.append(c)
+        if t_lines:
+            raw_cues.append((s_ms, e_ms, t_lines))
+
+    # Deduplicate rolling YouTube captions & intra-track overlaps
+    cleaned: List[List[Any]] = []
+    for s_ms, e_ms, t_lines in sorted(raw_cues, key=lambda x: (x[0], x[1])):
+        cur = list(t_lines)
+        if cleaned:
+            ps, pe, pl = cleaned[-1]
+            if "\n".join(cur) == "\n".join(pl) and (s_ms - pe) <= 150:
+                cleaned[-1][1] = max(pe, e_ms)
+                continue
+            if (e_ms - s_ms) < 45 and len(cur) == 1 and cur[0] in pl:
+                continue
+            if len(cur) >= 2 and pl and cur[0] == pl[-1] and (s_ms - pe) <= 180:
+                cur.pop(0)
+            if not cur:
+                continue
+            if s_ms < pe:
+                if (s_ms - ps) >= 40:
+                    cleaned[-1][1] = s_ms
+                    if (cleaned[-1][1] - cleaned[-1][0]) < 40:
+                        cleaned.pop()
+                else:
+                    for ln in cur:
+                        if ln not in pl:
+                            pl.append(ln)
+                    cleaned[-1][1] = max(pe, e_ms)
+                    continue
+        cleaned.append([s_ms, e_ms, cur])
+    return [(int(x[0]), int(x[1]), list(x[2])) for x in cleaned]
+
+
+def detect_linux_cjk_font() -> str:
+    if shutil.which("fc-list"):
+        rc, out = run_capture(["fc-list", ":lang=zh", "family"], 4)
+        if rc == 0 and out:
+            fams = [x.split(",")[0].strip() for x in out.splitlines() if x.strip()]
+            for pref in ("Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", "Droid Sans Fallback"):
+                for f in fams:
+                    if pref.lower() in f.lower():
+                        return f
+            if fams:
+                return fams[0]
+    return "Noto Sans CJK SC"
+
+
+def build_merged_ass(primary_srt: str, secondary_srt: Optional[str], out_ass: str, video_w: int, video_h: int, font_scale: float = 1.0) -> None:
+    if video_h > video_w:
+        play_x, play_y = 1080, round(1080.0 * video_h / max(1, video_w))
+        pri_sz, sec_sz, margin_lr, margin_v = round(50 * font_scale), round(36 * font_scale), 54, 88
+    else:
+        play_y, play_x = 1080, round(1080.0 * video_w / max(1, video_h))
+        pri_sz, sec_sz, margin_lr, margin_v = round(54 * font_scale), round(38 * font_scale), 48, 34
+
+    font = detect_linux_cjk_font()
+    header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {play_x}",
+        f"PlayResY: {play_y}",
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "Collisions: Normal",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: SubPrimary,{font},{pri_sz},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,{margin_lr},{margin_lr},{margin_v},1",
+        f"Style: SubSecondary,{font},{sec_sz},&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1.2,2,{margin_lr},{margin_lr},{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    pri_cues = parse_srt_file(primary_srt)
+    sec_cues = parse_srt_file(secondary_srt) if (secondary_srt and os.path.isfile(secondary_srt)) else []
+
+    def esc(lines: List[str]) -> str:
+        return r"\N".join(lines).replace("{", r"\{").replace("}", r"\}")
+
+    dialogues: List[str] = []
+    if not sec_cues:
+        for s, e, lines in pri_cues:
+            dialogues.append(f"Dialogue: 0,{format_ass_time(s)},{format_ass_time(e)},SubPrimary,,0,0,0,,{esc(lines)}")
+    else:
+        # O((N+M) log(N+M)) sweep-line into ONE unified Layer-0 layout box -> mathematically zero overlap
+        events: List[Tuple[int, int, int, Tuple[int, int, List[str]]]] = []
+        for c in pri_cues:
+            events.append((c[0], 1, 1, c))
+            events.append((c[1], -1, 1, c))
+        for c in sec_cues:
+            events.append((c[0], 1, 2, c))
+            events.append((c[1], -1, 2, c))
+        events.sort(key=lambda x: (x[0], x[1]))
+
+        cur_pri = None
+        cur_sec = None
+        merged: List[List[Any]] = []
+        i, n = 0, len(events)
+        while i < n:
+            t = events[i][0]
+            while i < n and events[i][0] == t:
+                _, delta, track, cue = events[i]
+                if track == 1:
+                    if delta == -1:
+                        if cur_pri is cue:
+                            cur_pri = None
+                    else:
+                        cur_pri = cue
+                else:
+                    if delta == -1:
+                        if cur_sec is cue:
+                            cur_sec = None
+                    else:
+                        cur_sec = cue
+                i += 1
+            if i >= n:
+                break
+            t_next = events[i][0]
+            if (t_next - t) < 40 or (cur_pri is None and cur_sec is None):
+                continue
+            if cur_pri and cur_sec:
+                style = "SubPrimary"
+                txt = f"{esc(cur_pri[2])}\\N{{\\rSubSecondary}}{esc(cur_sec[2])}"
+            elif cur_pri:
+                style = "SubPrimary"
+                txt = esc(cur_pri[2])
+            else:
+                style = "SubSecondary"
+                txt = esc(cur_sec[2])
+            if merged and merged[-1][2] == style and merged[-1][3] == txt and (t - merged[-1][1]) <= 60:
+                merged[-1][1] = t_next
+            else:
+                merged.append([t, t_next, style, txt])
+        for s, e, style, txt in merged:
+            dialogues.append(f"Dialogue: 0,{format_ass_time(s)},{format_ass_time(e)},{style},,0,0,0,,{txt}")
+
+    Path(out_ass).write_text("\n".join(header + dialogues) + "\n", encoding="utf-8-sig")
+
+
+# ============================================================================
+# 7. Hardware GPU Auto-Detection & Audio Stripping / Subtitle Burning
+# ============================================================================
+def get_available_encoders() -> List[Dict[str, Any]]:
+    if ENV.encoders is not None:
+        return ENV.encoders
+    ff = find_tool("ffmpeg")
+    encs: List[Dict[str, Any]] = []
+    if ff:
+        base = [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "2"]
+        probes = [
+            ("hevc_nvenc", True, "NVIDIA GPU: HEVC (H.265 省空间高速)", "NVENC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "23", "-pix_fmt", "yuv420p"]),
+            ("h264_nvenc", True, "NVIDIA GPU: H.264 (极速高兼容)", "NVENC", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "21", "-pix_fmt", "yuv420p"]),
+        ]
+        has_nv = False
+        for eid, is_gpu, lbl, short, args in probes:
+            rc, _ = run_capture(base + args + ["-f", "null", "-"], 6)
+            if rc == 0:
+                has_nv = True
+                encs.append({"id": eid, "is_gpu": is_gpu, "label": lbl, "short": short})
+        if not has_nv and os.path.exists("/dev/dri/renderD128"):
+            for eid, lbl, codec in [
+                ("hevc_vaapi", "Linux VAAPI GPU: HEVC (Intel/AMD 硬件加速)", "hevc_vaapi"),
+                ("h264_vaapi", "Linux VAAPI GPU: H.264 (Intel/AMD 高兼容加速)", "h264_vaapi"),
+            ]:
+                rc, _ = run_capture(
+                    [ff, "-hide_banner", "-loglevel", "error", "-vaapi_device", "/dev/dri/renderD128", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "2", "-vf", "format=nv12,hwupload", "-c:v", codec, "-f", "null", "-"],
+                    6,
+                )
+                if rc == 0:
+                    encs.append({"id": eid, "is_gpu": True, "label": lbl, "short": "VAAPI"})
+    encs.append({"id": "libx264", "is_gpu": False, "label": "CPU 软件压制 (libx264，通用最稳)", "short": "CPU"})
+    ENV.encoders = encs
+    return encs
+
+
+def probe_video_info(media_path: str) -> Tuple[int, int, float, str]:
+    ffp = find_tool("ffprobe")
+    w, h, dur, acodec = 1920, 1080, 0.0, ""
+    if not ffp:
+        return w, h, dur, acodec
+    rc, out = run_capture([ffp, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", media_path], 6)
+    if rc == 0 and "x" in out:
+        try:
+            w, h = [int(x) for x in out.splitlines()[0].split("x")[:2]]
+        except ValueError:
+            pass
+    rc, out = run_capture([ffp, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", media_path], 6)
+    if rc == 0 and out:
+        try:
+            dur = float(out.splitlines()[0].strip())
+        except ValueError:
+            pass
+    rc, out = run_capture([ffp, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", media_path], 6)
+    if rc == 0 and out:
+        acodec = out.splitlines()[0].strip().lower()
+    return w, h, dur, acodec
+
+
+def strip_audio_if_present(media_path: str) -> None:
+    ff = find_tool("ffmpeg")
+    if not ff or not os.path.isfile(media_path):
+        return
+    _, _, _, acodec = probe_video_info(media_path)
+    if not acodec:
+        return  # Already pure video-only (e.g. YouTube/Bilibili DASH)
+    p = Path(media_path)
+    tmp = p.with_name(f"_noaud_{os.getpid()}_{p.name}")
+    cprint(f"  [纯视频处理] 检测到原流含音轨 ({acodec})，正在无损剥离音轨...", C.CYAN)
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", str(p), "-map", "0:v:0", "-c:v", "copy", "-an", "-map_metadata", "0"]
+    if p.suffix.lower() == ".mp4":
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(tmp))
+    r = subprocess.run(cmd)
+    if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 4096:
+        tmp.replace(p)
+        cprint("  [纯视频完成] 已无损剥离音轨（仅保留视频画面）。", C.GREEN)
+    else:
+        tmp.unlink(missing_ok=True)
+
+
+# ============================================================================
+# 8. Non-Blocking Esc / Ctrl+C Watcher & yt-dlp / FFmpeg Runners
+# ============================================================================
+class KeyCancelGuard:
+    def __init__(self) -> None:
+        self._old_settings = None
+        self._old_sigint = None
+
+    def __enter__(self) -> "KeyCancelGuard":
+        ENV.cancel_requested = False
+        self._old_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, self._on_sigint)
+        if HAS_TERMIOS and sys.stdin.isatty():
+            try:
+                self._old_settings = termios.tcgetattr(sys.stdin.fileno())
+                tty.setcbreak(sys.stdin.fileno())
+            except Exception:
+                self._old_settings = None
+        return self
+
+    def _on_sigint(self, _signum: int, _frame: Any) -> None:
+        ENV.cancel_requested = True
+
+    def poll_cancel(self) -> bool:
+        if ENV.cancel_requested:
+            return True
+        if HAS_TERMIOS and self._old_settings is not None and sys.stdin.isatty():
+            try:
+                while select.select([sys.stdin], [], [], 0)[0]:
+                    ch = os.read(sys.stdin.fileno(), 1)
+                    if ch in (b"\x1b", b"\x03"):  # Esc or Ctrl+C
+                        ENV.cancel_requested = True
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def __exit__(self, *_args: Any) -> None:
+        if HAS_TERMIOS and self._old_settings is not None and sys.stdin.isatty():
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._old_settings)
+            except Exception:
+                pass
+        if self._old_sigint is not None:
+            signal.signal(signal.SIGINT, self._old_sigint)
+
+
+def kill_process_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", override_sub: Optional[bool] = None, aria2_conn: int = 0) -> Dict[str, Any]:
+    out_dir = get_effective_download_dir(site, state, url, override_sub)
+    args = [
+        "--config-location", str(LOCAL_CONF),
+        "--encoding", "utf-8",
+        "--embed-metadata",
+        "--concurrent-fragments", "8",
+        "--http-chunk-size", "10M",
+        "-S", "res,fps,proto:https",
+        "-P", str(out_dir),
+    ]
+    manual_proxy = state.get("Proxy", "").strip()
+    if manual_proxy:
+        args += ["--proxy", manual_proxy]
+
+    aria2_exe = find_tool("aria2c")
+    aria2_active = False
+    aria2_note = "yt-dlp 原生 10M 分块"
+    if site == "YouTube":
+        aria2_note = "yt-dlp 原生 10M 分块（YouTube 自动规避 aria2c 限速）"
+    elif state.get("UseAria2", True) and aria2_exe:
+        eff_proxy = manual_proxy or get_system_proxy()
+        if eff_proxy.lower().startswith("socks"):
+            aria2_note = "yt-dlp 原生 10M 分块（SOCKS 代理自动回退）"
+        else:
+            conn = aria2_conn if aria2_conn > 0 else (4 if site == "Bilibili" else 8)
+            a_opts = f"-x {conn} -s {conn} -k 1M --min-split-size=1M --file-allocation=none --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            if not manual_proxy and eff_proxy:
+                a_opts += f" --all-proxy={eff_proxy}"
+            args += ["--downloader", "http:aria2c", "--downloader", "https:aria2c", "--downloader-args", f"aria2c:{a_opts}"]
+            aria2_active = True
+            aria2_note = f"aria2c 多线程加速 ({conn} 线程) + 10M 分块"
+
+    cookie_label = "无"
+    temp_cookie: Optional[Path] = None
+    if state.get("CookieMode") == "browser":
+        b = state.get("CookieBrowser", "firefox")
+        args += ["--cookies-from-browser", b]
+        cookie_label = f"浏览器直读 ({b})"
+    else:
+        cf = resolve_cookie_file(site)
+        if cf:
+            temp_cookie = Path(tempfile.gettempdir()) / f"vd_cookies_{os.getpid()}_{int(time.time() * 1000)}.txt"
+            shutil.copy2(cf, temp_cookie)
+            args += ["--cookies", str(temp_cookie)]
+            cookie_label = cf.name
+
+    return {
+        "args": args,
+        "out_dir": out_dir,
+        "temp_cookie": temp_cookie,
+        "cookie_label": cookie_label,
+        "aria2_active": aria2_active,
+        "aria2_note": aria2_note,
+    }
+
+
+def dispose_context(ctx: Dict[str, Any]) -> None:
+    tc = ctx.get("temp_cookie")
+    if tc and isinstance(tc, Path):
+        tc.unlink(missing_ok=True)
+
+
+def run_ytdlp_with_progress(yt_args: List[str], bar_label: str = "下载") -> int:
+    yt = find_ytdlp()
+    if not yt:
+        cprint("[失败] 未找到 yt-dlp。", C.RED)
+        return 1
+    cmd = [
+        yt, "--newline", "--color", "never", "--progress-delta", "0.25",
+        "--progress-template",
+        "download:@@PROG@@|%(progress._percent_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s",
+    ] + yt_args
+
+    bar_active = False
+    is_aria2 = False
+    stream_tag = ""
+    last_size = ""
+    last_speed = ""
+    last_eta = ""
+    last_spd_ts = 0.0
+
+    re_aria = re.compile(r"^\s*\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)(?:\((\d+)%\))?(?:\s+CN:(\d+))?(?:\s+DL:([0-9.]+[A-Za-z]+))?(?:\s+ETA:([^\s\]]+))?")
+    re_aria_noise = re.compile(r"^\s*(\*\*\* Download Progress Summary|={10,}|-{10,}|FILE:|Download Results:|gid\s+\|stat\||Status Legend:|\(OK\):download completed\.)")
+    re_done = re.compile(r"^\[download\]\s+100%\s+of\s+(\S+)\s+in\s+(\S+)\s+at\s+(\S+)")
+
+    with KeyCancelGuard() as guard:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = b""
+        try:
+            while True:
+                if guard.poll_cancel():
+                    if bar_active:
+                        clear_progress_line()
+                    cprint("[已急停] 收到急停指令，正在立即终止下载进程组...", C.YELLOW)
+                    kill_process_group(proc)
+                    return -99
+
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if ready:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    parts = re.split(rb"\r\n|\r|\n", buf)
+                    if buf.endswith((b"\n", b"\r")):
+                        lines_raw, buf = parts, b""
+                    else:
+                        lines_raw, buf = parts[:-1], parts[-1]
+                    for raw_l in lines_raw:
+                        line = raw_l.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if line.startswith("@@PROG@@|"):
+                            p = line.split("|")
+                            if len(p) >= 5:
+                                pct = float(re.sub(r"[^0-9.]", "", p[1]) or 0.0)
+                                sz, spd, eta = p[2].strip(), p[3].strip(), p[4].strip()
+                                vc = p[5].strip().lower() if len(p) >= 6 else ""
+                                ac = p[6].strip().lower() if len(p) >= 7 else ""
+                                if vc and vc not in ("none", "na") and ac in ("", "none", "na"):
+                                    stream_tag = "·视频"
+                                elif ac and ac not in ("none", "na") and vc in ("", "none", "na"):
+                                    stream_tag = "·音轨"
+                                is_aria2 = False
+                                now = time.monotonic()
+                                if spd and not re.search(r"unknown|na", spd, re.I):
+                                    last_speed, last_spd_ts = spd, now
+                                elif last_spd_ts and (now - last_spd_ts) > 3.0:
+                                    last_speed = "缓冲中..."
+                                if eta and not re.search(r"unknown|na", eta, re.I):
+                                    last_eta = eta
+                                if sz and not re.search(r"unknown|na", sz, re.I):
+                                    last_size = sz
+                                detail = f"{last_size or '计算中'} | {last_speed or '连接中...'} | {'完成' if pct >= 100 else '剩余 ' + (last_eta or '--:--')} | Esc急停"
+                                render_progress_bar(f"{bar_label}{stream_tag}", pct, detail)
+                                bar_active = True
+                            continue
+                        m_a = re_aria.match(line)
+                        if m_a:
+                            is_aria2 = True
+                            tot_s, pct_s, cn_s, dl_s, eta_s = m_a.group(2), m_a.group(3), m_a.group(4), m_a.group(5), m_a.group(6)
+                            pct = float(pct_s) if pct_s else 0.0
+                            now = time.monotonic()
+                            if dl_s and dl_s != "0B":
+                                last_speed, last_spd_ts = f"{dl_s}/s", now
+                            elif last_spd_ts and (now - last_spd_ts) > 3.0:
+                                last_speed = "缓冲中..."
+                            if eta_s:
+                                last_eta = eta_s
+                            elif pct >= 95:
+                                last_eta = ""
+                            if tot_s and tot_s != "0B":
+                                last_size = tot_s
+                            cn_tag = f" ({cn_s}连)" if cn_s and int(cn_s) > 1 else ""
+                            eta_disp = "完成" if pct >= 100 else (f"剩余 {last_eta}" if last_eta else ("即将完成" if pct >= 95 else "剩余 --:--"))
+                            detail = f"{last_size or '计算中'} | {(last_speed + cn_tag) if last_speed else '连接中...'} | {eta_disp} | Esc急停"
+                            render_progress_bar(f"{bar_label}{stream_tag}", pct, detail)
+                            bar_active = True
+                            continue
+                        if re_aria_noise.match(line):
+                            continue
+                        m_d = re_done.match(line)
+                        if m_d:
+                            render_progress_bar(f"{bar_label}{stream_tag}", 100.0, f"{m_d.group(1)} | 均速 {m_d.group(3)} | 用时 {m_d.group(2)}", completed=True)
+                            bar_active = is_aria2 = False
+                            last_size = last_speed = last_eta = ""
+                            last_spd_ts = 0.0
+                            continue
+                        if bar_active:
+                            if is_aria2 and re.match(r"^\[(Merger|ExtractAudio|Fixup|EmbedThumbnail|Metadata|download)\]", line):
+                                render_progress_bar(f"{bar_label}{stream_tag}", 100.0, f"{last_size + ' | ' if last_size else ''}下载完成", completed=True)
+                            elif sys.stdout.isatty():
+                                sys.stdout.write("\n")
+                            bar_active = is_aria2 = False
+                            last_size = last_speed = last_eta = ""
+                            last_spd_ts = 0.0
+                        if line.startswith("[download] Destination:"):
+                            dest_l = line.lower()
+                            stream_tag = "·音轨" if re.search(r"\.(m4a|opus|mp3|flac|aac|wav|ogg)$", dest_l) else "·视频"
+                            cprint(line, C.CYAN)
+                        elif line.startswith("ERROR:"):
+                            cprint(line, C.RED)
+                        elif line.startswith("WARNING:"):
+                            cprint(line, C.YELLOW)
+                        elif re.match(r"^\[(Merger|ExtractAudio|EmbedThumbnail|Metadata)\]", line):
+                            cprint(line, C.CYAN)
+                        else:
+                            cprint(line, C.GRAY)
+                elif proc.poll() is not None:
+                    break
+            rc = proc.wait()
+            if bar_active:
+                if rc == 0 and is_aria2:
+                    render_progress_bar(f"{bar_label}{stream_tag}", 100.0, f"{last_size + ' | ' if last_size else ''}下载完成", completed=True)
+                elif sys.stdout.isatty():
+                    sys.stdout.write("\n")
+            return rc
+        finally:
+            if proc.poll() is None:
+                kill_process_group(proc)
+
+
+def clear_partial_files(dirs: List[Path], since_ts: float) -> None:
+    cutoff = since_ts - 3.0
+    found: List[Path] = []
+    seen_dirs = set()
+    pat = re.compile(r"(\.part(-Frag\d+)?|\.aria2|\.ytdl|\.temp\.[a-z0-9]+|\.f\d+\.(mp4|m4a|webm|mkv|mp3|opus|ts))$", re.I)
+    for d in dirs:
+        if not d.exists() or str(d) in seen_dirs:
+            continue
+        seen_dirs.add(str(d))
+        for p in d.rglob("*"):
+            if p.is_file() and p.stat().st_mtime >= cutoff and pat.search(p.name):
+                found.append(p)
+    if not found:
+        return
+    tot = sum(p.stat().st_size for p in found)
+    cprint(f"\n检测到 {len(found)} 个未完成的半成品残留（共 {format_size(tot)}）：", C.YELLOW)
+    for p in found[:6]:
+        cprint(f"  - {p.name} ({format_size(p.stat().st_size)})", C.GRAY)
+    if read_yes_no("是否立即清理这些未完成的半成品？（选 n 可保留断点续传）", True):
+        for p in found:
+            p.unlink(missing_ok=True)
+        cprint(f"[已清理] 已删除 {len(found)} 个未完成半成品文件。", C.GREEN)
+    else:
+        cprint("[已保留] 已保留断点文件，下次粘贴相同链接将自动续传。", C.CYAN)
+
+
+def burn_subtitles_on_video(
+    video_path: str,
+    pri_srt: str,
+    sec_srt: Optional[str],
+    hard_burn: bool,
+    enc: Dict[str, Any],
+    quality_tier: int,
+    font_scale: float,
+    delete_raw: bool,
+    keep_ass: bool,
+    source_url: str,
+    state: Dict[str, Any],
+    work_dir: Path,
+) -> bool:
+    ff = find_tool("ffmpeg")
+    if not ff:
+        cprint("[失败] 未找到 ffmpeg，无法压制字幕。", C.RED)
+        write_url_shortcut_for_media(video_path, source_url, state)
+        return False
+
+    w, h, total_sec, acodec = probe_video_info(video_path)
+    p = Path(video_path)
+    tag = "双语字幕" if sec_srt else "字幕"
+    out_ext = ".mp4" if hard_burn else ".mkv"
+    out_file = p.with_name(f"{p.stem} [{tag}]{out_ext}")
+    ass_path = work_dir / "merged.ass"
+    build_merged_ass(pri_srt, sec_srt, str(ass_path), w, h, font_scale)
+
+    meta_args = ["-map_metadata", "0"]
+    if source_url:
+        meta_args += ["-metadata", f"comment={source_url}", "-metadata", f"purl={source_url}"]
+
+    if not hard_burn:
+        cprint("正在软封装双语字幕到 MKV（无损秒完成）...", C.CYAN)
+        cmd = [ff, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(p), "-i", str(ass_path), "-map", "0:v:0", "-map", "0:a?", "-map", "1:0"] + meta_args + ["-c", "copy", "-disposition:s:0", "default", str(out_file)]
+        r = subprocess.run(cmd)
+        if r.returncode != 0 or not out_file.exists():
+            write_url_shortcut_for_media(video_path, source_url, state)
+            cprint("[失败] MKV 封装失败，已保留原片。", C.RED)
+            return False
+    else:
+        aud_args = ["-an"] if not acodec else (["-c:a", "copy"] if acodec in ("aac", "mp3", "ac3", "eac3", "opus") else ["-c:a", "aac", "-b:a", "192k"])
+        aud_note = "纯视频无音轨" if not acodec else ("音轨无损直拷" if aud_args[1] == "copy" else "音轨转 AAC")
+        chain = [enc]
+        if enc["id"] != "libx264":
+            chain.append({"id": "libx264", "is_gpu": False, "label": "CPU 软件压制 (libx264)", "short": "CPU"})
+
+        ff_rc = 1
+        for k, cur in enumerate(chain):
+            if k > 0:
+                cprint(f"[提示] 硬件编码未通过，自动回退为 {cur['label']}...", C.YELLOW)
+            else:
+                cprint(f"正在使用 {cur['label']} 硬压字幕（{aud_note}），请稍候...", C.CYAN)
+            eid = cur["id"]
+            pre_in: List[str] = []
+            vf = "ass=merged.ass"
+            if eid == "hevc_nvenc":
+                cq = [23, 19, 27][quality_tier]
+                v_args = ["-c:v", "hevc_nvenc", "-preset", "p5" if quality_tier == 1 else "p2", "-rc", "vbr", "-cq", str(cq), "-b:v", "0", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+            elif eid == "h264_nvenc":
+                cq = [21, 17, 25][quality_tier]
+                v_args = ["-c:v", "h264_nvenc", "-preset", "p5" if quality_tier == 1 else "p2", "-rc", "vbr", "-cq", str(cq), "-b:v", "0", "-pix_fmt", "yuv420p"]
+            elif eid in ("hevc_vaapi", "h264_vaapi"):
+                pre_in = ["-vaapi_device", "/dev/dri/renderD128"]
+                vf = "ass=merged.ass,format=nv12,hwupload"
+                qp = [23, 19, 27][quality_tier] if eid == "hevc_vaapi" else [21, 17, 25][quality_tier]
+                v_args = ["-c:v", eid, "-qp", str(qp)]
+            else:
+                crf = [19, 16, 23][quality_tier]
+                preset = ["fast", "medium", "veryfast"][quality_tier]
+                v_args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
+
+            cmd = [ff, "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"] + pre_in + ["-i", str(p), "-map", "0:v:0", "-map", "0:a?", "-vf", vf] + v_args + aud_args + meta_args + ["-movflags", "+faststart", str(out_file)]
+            with KeyCancelGuard() as guard:
+                proc = subprocess.Popen(cmd, cwd=str(work_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                cur_sec, spd_num = 0.0, 0.0
+                buf = b""
+                while True:
+                    if guard.poll_cancel():
+                        clear_progress_line()
+                        cprint("[已急停] 已立即终止字幕压制（无字幕原片完好保留）...", C.YELLOW)
+                        kill_process_group(proc)
+                        out_file.unlink(missing_ok=True)
+                        write_url_shortcut_for_media(video_path, source_url, state)
+                        return False
+                    rdy, _, _ = select.select([fd], [], [], 0.1)
+                    if rdy:
+                        ch = os.read(fd, 4096)
+                        if not ch:
+                            break
+                        buf += ch
+                        while b"\n" in buf:
+                            raw_l, buf = buf.split(b"\n", 1)
+                            ln = raw_l.decode("utf-8", errors="ignore").strip()
+                            if ln.startswith("out_time_us="):
+                                try:
+                                    cur_sec = max(0.0, int(ln.split("=", 1)[1]) / 1e6)
+                                except ValueError:
+                                    pass
+                            elif ln.startswith("speed="):
+                                m_s = re.search(r"([0-9.]+)x", ln)
+                                if m_s:
+                                    spd_num = float(m_s.group(1))
+                            elif ln.startswith("progress="):
+                                pct = 100.0 if ln == "progress=end" else (min(99.9, (cur_sec / total_sec) * 100.0) if total_sec > 0 else 0.0)
+                                eta = format_duration((total_sec - cur_sec) / spd_num) if (spd_num > 0.01 and total_sec > cur_sec) else "--:--"
+                                spd_t = f"速度 {spd_num:.1f}x" if spd_num > 0.01 else "编码中"
+                                render_progress_bar(f"{cur['short']}压制", pct, f"{format_duration(cur_sec)}/{format_duration(total_sec)} | {spd_t} | 剩余 {eta} | Esc急停")
+                    elif proc.poll() is not None:
+                        break
+                ff_rc = proc.wait()
+            if ff_rc == 0:
+                render_progress_bar(f"{cur['short']}压制", 100.0, f"{format_duration(total_sec)}/{format_duration(total_sec)} | 完成", completed=True)
+                break
+            clear_progress_line()
+        if ff_rc != 0 or not out_file.exists():
+            write_url_shortcut_for_media(video_path, source_url, state)
+            cprint(f"[失败] 字幕压制失败（原片已保留: {video_path}）。", C.RED)
+            return False
+
+    if keep_ass and ass_path.exists():
+        shutil.copy2(ass_path, p.with_name(f"{p.stem} [{tag}].ass"))
+    write_url_shortcut_for_media(str(out_file), source_url, state)
+    if delete_raw and str(out_file) != video_path:
+        p.unlink(missing_ok=True)
+    elif not delete_raw:
+        write_url_shortcut_for_media(video_path, source_url, state)
+    cprint(f"[成片完成] {out_file}", C.GREEN)
+    return True
+
+
+# ============================================================================
+# 9. Format & Subtitle Parsing + Visual Studio (Tkinter GUI / TUI Fallback)
+# ============================================================================
+def fetch_ytdlp_json(ctx: Dict[str, Any], extra_args: List[str], url: str) -> Optional[Dict[str, Any]]:
+    yt = find_ytdlp()
+    if not yt:
+        return None
+    cmd = [yt] + ctx["args"] + extra_args + ["-J", url]
+    with KeyCancelGuard() as guard:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        chunks: List[bytes] = []
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            if guard.poll_cancel():
+                kill_process_group(proc)
+                cprint("\n[已急停] 已取消链接解析。", C.YELLOW)
+                return None
+            rdy, _, _ = select.select([fd], [], [], 0.1)
+            if rdy:
+                b = os.read(fd, 65536)
+                if not b:
+                    break
+                chunks.append(b)
+            elif proc.poll() is not None:
+                break
+        if proc.wait() != 0:
+            return None
+        try:
+            return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+
+
+def parse_media_formats(info: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    videos, audios = [], []
+    dur = float(info.get("duration") or 0)
+    for f in info.get("formats") or []:
+        fid = str(f.get("format_id", ""))
+        vc = str(f.get("vcodec") or "none").lower()
+        ac = str(f.get("acodec") or "none").lower()
+        proto = str(f.get("protocol") or "").lower()
+        if vc == "none" and ac == "none":
+            continue
+        sz = f.get("filesize") or f.get("filesize_approx") or (dur * float(f.get("tbr") or 0) * 125.0 if dur else 0)
+        is_hls = "m3u8" in proto
+        if vc != "none":
+            h = int(f.get("height") or 0)
+            w = int(f.get("width") or 0)
+            fps = int(round(float(f.get("fps") or 0)))
+            fam = "H.264" if vc.startswith(("avc1", "h264")) else ("H.265" if vc.startswith(("hev1", "hvc1", "hevc")) else ("AV1" if vc.startswith(("av01", "av1")) else ("VP9" if vc.startswith("vp9") else vc[:8])))
+            hls_tag = " [HLS分片·较慢]" if is_hls else ""
+            videos.append({
+                "id": fid,
+                "height": h,
+                "fps": fps,
+                "tbr": int(round(float(f.get("tbr") or f.get("vbr") or 0))),
+                "is_hls": is_hls,
+                "has_audio": ac != "none",
+                "codec": fam,
+                "ext": f.get("ext", "mp4"),
+                "size": format_size(sz),
+                "label": f"{h}P {f'{fps}fps ' if fps else ''}[{fam}] {format_size(sz)}{hls_tag} (ID:{fid})",
+            })
+        else:
+            abr = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+            ac_short = "AAC" if ac.startswith("mp4a") else ("Opus" if "opus" in ac else ("FLAC" if "flac" in ac else ac[:8]))
+            audios.append({
+                "id": fid,
+                "abr": abr,
+                "codec": ac_short,
+                "ext": f.get("ext", "m4a"),
+                "size": format_size(sz),
+                "label": f"{ac_short} {abr}k ({f.get('ext', '')}) {format_size(sz)} (ID:{fid})",
+            })
+    videos.sort(key=lambda x: (x["height"], 0 if x["is_hls"] else 1, x["fps"], x["tbr"]), reverse=True)
+    audios.sort(key=lambda x: x["abr"], reverse=True)
+    return videos, audios
+
+
+def parse_subtitle_tracks(info: Dict[str, Any]) -> List[Dict[str, str]]:
+    tracks: List[Dict[str, str]] = []
+    for key, src, tag in (("subtitles", "official", "官方/人工"), ("automatic_captions", "auto", "自动/机翻")):
+        d = info.get(key) or {}
+        for code, fmts in d.items():
+            if code.lower() in ("danmaku", "live_chat"):
+                continue
+            exts = [str(x.get("ext", "")) for x in (fmts or []) if isinstance(x, dict)]
+            if exts and all(e in ("xml", "live_chat") for e in exts):
+                continue
+            prio = 10 if code.lower().startswith(("zh-hans", "zh-cn", "ai-zh", "zh")) else (20 if code.lower().startswith(("en", "ai-en")) else (30 if code.lower().startswith(("ja", "ai-ja")) else 50))
+            if src == "auto":
+                prio += 100
+            tracks.append({"code": code, "source": src, "prio": str(prio).zfill(3), "label": f"{code} [{tag}]"})
+    tracks.sort(key=lambda x: (x["prio"], x["code"]))
+    return tracks
+
+
+def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dict[str, Any]], tracks: List[Dict[str, str]], ep_count: int) -> Optional[Dict[str, Any]]:
+    # Try Tkinter Visual Studio when a graphical display is available
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if has_display:
+        try:
+            import tkinter as tk
+            from tkinter import ttk, messagebox
+
+            encs = get_available_encoders()
+            res_box: Dict[str, Any] = {}
+            root = tk.Tk()
+            root.title(f"可视化下载工作台 ({APP_VERSION}) - {title[:45]}")
+            root.geometry("920x640")
+
+            nb = ttk.Notebook(root)
+            nb.pack(fill="both", expand=True, padx=10, pady=8)
+
+            tab1 = ttk.Frame(nb, padding=8)
+            tab2 = ttk.Frame(nb, padding=10)
+            nb.add(tab1, text=f"1. 画质与格式 ({len(videos)}视频 / {len(audios)}音轨)")
+            nb.add(tab2, text=f"2. 字幕压制 ({len(tracks)}条) & 分P ({ep_count}集)")
+
+            # Tab 1: Video & Audio selection + Pure Video / Pure Audio mode
+            ttk.Label(tab1, text="视频轨选择（不选可切换纯音频）:").pack(anchor="w")
+            lb_v = tk.Listbox(tab1, height=9, exportselection=False)
+            lb_v.insert("end", "（不下载视频 — 仅纯音频）")
+            for v in videos:
+                lb_v.insert("end", v["label"])
+            lb_v.select_set(1 if videos else 0)
+            lb_v.pack(fill="x", pady=(2, 8))
+
+            ttk.Label(tab1, text="音频轨选择（选「不要音频」即为纯视频无声模式）:").pack(anchor="w")
+            lb_a = tk.Listbox(tab1, height=6, exportselection=False)
+            lb_a.insert("end", "（不要音频 — 仅纯视频无声模式）")
+            for a in audios:
+                lb_a.insert("end", a["label"])
+            lb_a.select_set(1 if audios else 0)
+            lb_a.pack(fill="x", pady=(2, 8))
+
+            var_mp3 = tk.BooleanVar(value=False)
+            bar1 = ttk.Frame(tab1)
+            bar1.pack(fill="x", pady=4)
+            ttk.Button(bar1, text="一键纯视频(无声)", command=lambda: (lb_v.selection_clear(0, "end"), lb_v.select_set(1 if videos else 0), lb_a.selection_clear(0, "end"), lb_a.select_set(0))).pack(side="left", padx=4)
+            ttk.Button(bar1, text="一键纯音频(MP3)", command=lambda: (lb_v.selection_clear(0, "end"), lb_v.select_set(0), lb_a.selection_clear(0, "end"), lb_a.select_set(1 if audios else 0), var_mp3.set(True))).pack(side="left", padx=4)
+            ttk.Checkbutton(bar1, text="纯音频模式转为 MP3", variable=var_mp3).pack(side="left", padx=12)
+
+            # Tab 2: Subtitles + Multi-P
+            var_sub = tk.BooleanVar(value=False)
+            ttk.Checkbutton(tab2, text=f"启用单语/双语字幕压制（共 {len(tracks)} 条可用，统一时间轴零重叠）", variable=var_sub, state=("normal" if tracks else "disabled")).pack(anchor="w", pady=4)
+
+            sub_names = [t["label"] for t in tracks]
+            f_sub = ttk.Frame(tab2)
+            f_sub.pack(fill="x", pady=4)
+            ttk.Label(f_sub, text="主字幕 (白字):").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+            cmb_pri = ttk.Combobox(f_sub, values=sub_names, state="readonly", width=42)
+            if sub_names:
+                cmb_pri.current(0)
+            cmb_pri.grid(row=0, column=1, sticky="w", padx=4)
+
+            ttk.Label(f_sub, text="副字幕 (黄字):").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+            cmb_sec = ttk.Combobox(f_sub, values=["（不选 — 单语）"] + sub_names, state="readonly", width=42)
+            cmb_sec.current(0)
+            cmb_sec.grid(row=1, column=1, sticky="w", padx=4)
+
+            ttk.Label(f_sub, text="压制方式:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+            cmb_mode = ttk.Combobox(f_sub, values=["硬压入 MP4（手机/全设备可见）", "软封装 MKV（无损秒完）"], state="readonly", width=42)
+            cmb_mode.current(0)
+            cmb_mode.grid(row=2, column=1, sticky="w", padx=4)
+
+            ttk.Label(f_sub, text="编码加速:").grid(row=3, column=0, sticky="w", padx=4, pady=4)
+            cmb_enc = ttk.Combobox(f_sub, values=[e["label"] for e in encs], state="readonly", width=42)
+            cmb_enc.current(0)
+            cmb_enc.grid(row=3, column=1, sticky="w", padx=4)
+
+            var_del = tk.BooleanVar(value=True)
+            var_keep = tk.BooleanVar(value=False)
+            ttk.Checkbutton(tab2, text="压制成功后自动删除无字幕原片", variable=var_del).pack(anchor="w", pady=2)
+            ttk.Checkbutton(tab2, text="同时保留合并后的标准双语 .ass 字幕文件", variable=var_keep).pack(anchor="w", pady=2)
+
+            ep_var = tk.StringVar(value=f"1-{ep_count}" if ep_count > 1 else "1")
+            if ep_count > 1:
+                f_ep = ttk.Frame(tab2)
+                f_ep.pack(fill="x", pady=10)
+                ttk.Label(f_ep, text=f"多 P 选集范围 (1~{ep_count}，如 1-3,5):").pack(side="left", padx=4)
+                ttk.Entry(f_ep, textvariable=ep_var, width=28).pack(side="left", padx=4)
+
+            def on_ok() -> None:
+                vs = lb_v.curselection()
+                as_ = lb_a.curselection()
+                vi = vs[0] if vs else 0
+                ai = as_[0] if as_ else 0
+                if vi == 0 and ai == 0:
+                    messagebox.showwarning("提示", "请至少选择视频轨或音频轨！")
+                    return
+                v_obj = videos[vi - 1] if vi > 0 else None
+                a_obj = audios[ai - 1] if ai > 0 else None
+                pri_t = tracks[cmb_pri.current()] if (var_sub.get() and tracks and cmb_pri.current() >= 0) else None
+                sec_t = tracks[cmb_sec.current() - 1] if (pri_t and cmb_sec.current() > 0) else None
+                if sec_t and sec_t == pri_t:
+                    sec_t = None
+                eps = parse_range_expression(ep_var.get(), ep_count) if ep_count > 1 else [1]
+                res_box.update({
+                    "video": v_obj,
+                    "audio": a_obj,
+                    "audio_mp3": var_mp3.get(),
+                    "pri_sub": pri_t,
+                    "sec_sub": sec_t,
+                    "hard_burn": cmb_mode.current() == 0,
+                    "enc": encs[max(0, cmb_enc.current())],
+                    "delete_raw": var_del.get(),
+                    "keep_ass": var_keep.get(),
+                    "eps": eps or [1],
+                })
+                root.destroy()
+
+            bot = ttk.Frame(root, padding=(10, 6))
+            bot.pack(fill="x")
+            ttk.Button(bot, text="开始下载", command=on_ok).pack(side="right", padx=6)
+            ttk.Button(bot, text="取消", command=root.destroy).pack(side="right", padx=6)
+            root.mainloop()
+            return res_box if res_box else None
+        except Exception:
+            pass
+
+    # Headless / Terminal TUI Fallback
+    def ask_int(prompt: str, default: int) -> int:
+        raw = input(prompt).strip()
+        if not raw:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
+    cprint(f"\n=== 交互式画质与字幕选择 ({title}) ===", C.CYAN)
+    cprint("可选视频轨（输入 0 为纯音频）:", C.YELLOW)
+    for i, v in enumerate(videos[:12], 1):
+        cprint(f"  [{i}] {v['label']}", C.WHITE)
+    vi = ask_int("选择视频编号 [默认 1]: ", 1 if videos else 0)
+    v_obj = videos[vi - 1] if 1 <= vi <= len(videos) else None
+
+    cprint("可选音频轨（输入 0 为纯视频·无音频）:", C.YELLOW)
+    for i, a in enumerate(audios[:8], 1):
+        cprint(f"  [{i}] {a['label']}", C.WHITE)
+    ai = ask_int("选择音频编号 [默认 1，输入 0 为纯视频]: ", 1 if audios else 0)
+    a_obj = audios[ai - 1] if 1 <= ai <= len(audios) else None
+    if not v_obj and not a_obj:
+        return None
+
+    pri_sub = sec_sub = None
+    if tracks and v_obj and read_yes_no(f"检测到 {len(tracks)} 条字幕，是否压制字幕？", False):
+        for i, t in enumerate(tracks[:12], 1):
+            cprint(f"  [{i}] {t['label']}", C.WHITE)
+        pi = ask_int("主字幕编号 [默认 1]: ", 1)
+        if 1 <= pi <= len(tracks):
+            pri_sub = tracks[pi - 1]
+        si = ask_int("副字幕编号 [0=单语，默认 0]: ", 0)
+        if 1 <= si <= len(tracks) and tracks[si - 1] != pri_sub:
+            sec_sub = tracks[si - 1]
+
+    eps = [1]
+    if ep_count > 1:
+        raw_ep = input(f"多 P 共 {ep_count} 集，输入集数范围（如 1-3,5，回车全选）: ").strip()
+        eps = parse_range_expression(raw_ep, ep_count) if raw_ep else list(range(1, ep_count + 1))
+
+    return {
+        "video": v_obj,
+        "audio": a_obj,
+        "audio_mp3": (v_obj is None),
+        "pri_sub": pri_sub,
+        "sec_sub": sec_sub,
+        "hard_burn": True,
+        "enc": get_available_encoders()[0],
+        "delete_raw": True,
+        "keep_ass": False,
+        "eps": eps,
+    }
+
+
+def fetch_subtitle_srt(ctx: Dict[str, Any], track: Dict[str, str], work_dir: Path, prefix: str, url: str, ep_spec: str = "") -> Optional[str]:
+    yt = find_ytdlp()
+    if not yt:
+        return None
+    cmd = [yt] + ctx["args"]
+    if ep_spec:
+        cmd += ["--yes-playlist", "-I", ep_spec]
+    else:
+        cmd += ["--no-playlist"]
+    cmd += ["--skip-download", "--no-embed-thumbnail", "--no-write-thumbnail"]
+    cmd.append("--write-subs" if track["source"] == "official" else "--write-auto-subs")
+    cmd += ["--sub-langs", track["code"], "--convert-subs", "srt", "-P", f"home:{work_dir}", "-P", f"subtitle:{work_dir}", "-o", f"{prefix}.%(ext)s", url]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    found = sorted(work_dir.glob(f"{prefix}*.srt"))
+    return str(found[0]) if found else None
+
+
+# ============================================================================
+# 10. Download Orchestrators (Single / Studio / Batch)
+# ============================================================================
+def invoke_download(url: str, state: Dict[str, Any]) -> None:
+    sync_background_maintenance(state, 0.0)
+    session_start = time.time()
+    site = detect_site(url)
+    ctx = build_ytdlp_context(site, state, url)
+    try:
+        cprint(f"\n目标站点 : {site}", C.GREEN)
+        cprint(f"保存位置 : {ctx['out_dir']}", C.GRAY)
+        cprint(f"解析链接 : {url}", C.WHITE)
+        cprint(f"凭据来源 : {ctx['cookie_label']}", C.CYAN)
+        cprint(f"下载引擎 : {ctx['aria2_note']}", C.CYAN if ctx["aria2_active"] else C.GRAY)
+        cprint("\n请选择下载模式（直接回车默认 [1]）：", C.YELLOW)
+        cprint("  [1] 极速下载：最佳画质 MP4（自动合并音视频 + 封面/元数据）")
+        cprint("  [2] 可视化下载工作台（选画质/纯视频/多P选集/零重叠双语字幕压制）", C.CYAN)
+        cprint("  [3] 省空间：最高 1080P MP4")
+        cprint("  [4] 仅提取音频：MP3 最高音质")
+        cprint("  [5] 仅下载当前单 P / 单集（不下载合集/列表）")
+        cprint("  [6] 仅下载纯视频（无音频，最高画质画面）")
+        cprint("  [0] 取消返回\n")
+
+        mode = input("模式编号 [默认 1]: ").strip() or "1"
+        if mode == "0":
+            return
+
+        work_dir = Path(tempfile.mkdtemp(prefix="vd_work_"))
+        try:
+            if mode == "2":
+                cprint("\n正在解析视频画质、分 P 与字幕信息（按 Esc/Ctrl+C 可取消）...", C.CYAN)
+                flat = fetch_ytdlp_json(ctx, ["--yes-playlist", "--flat-playlist", "--write-subs", "--write-auto-subs"], url)
+                if not flat:
+                    if not ENV.cancel_requested:
+                        cprint("[失败] 无法解析视频信息，请检查网络或代理。", C.RED)
+                    return
+                entries = flat.get("entries") or []
+                is_multi = len(entries) > 1
+                detail = flat
+                if is_multi or not flat.get("formats"):
+                    detail = fetch_ytdlp_json(ctx, ["--yes-playlist", "-I", "1", "--write-subs", "--write-auto-subs"], url)
+                    if not detail:
+                        return
+                    if not detail.get("formats") and detail.get("entries"):
+                        detail = detail["entries"][0]
+                videos, audios = parse_media_formats(detail)
+                tracks = parse_subtitle_tracks(detail)
+                choice = studio_gui_or_tui(str(flat.get("title") or detail.get("title") or "视频"), videos, audios, tracks, len(entries) if is_multi else 1)
+                if not choice:
+                    cprint("已取消下载。", C.YELLOW)
+                    return
+
+                v_obj, a_obj = choice["video"], choice["audio"]
+                is_vid_only = v_obj is not None and a_obj is None
+                is_aud_only = v_obj is None and a_obj is not None
+                if v_obj and a_obj and not v_obj["has_audio"]:
+                    base_spec = f"{v_obj['id']}+{a_obj['id']}"
+                elif v_obj:
+                    base_spec = v_obj["id"]
+                else:
+                    base_spec = a_obj["id"]
+                if is_multi:
+                    fmt_spec = f"{base_spec}/bv*[acodec=none]/bv*" if is_vid_only else (f"{base_spec}/ba/b" if is_aud_only else f"{base_spec}/bv*+ba/b")
+                else:
+                    fmt_spec = base_spec
+
+                ep_batches = [str(e) for e in choice["eps"]] if (is_multi and choice["pri_sub"]) else ([format_compact_index_spec(choice["eps"])] if is_multi else [""])
+                for ep_spec in ep_batches:
+                    if ENV.cancel_requested:
+                        break
+                    pri_srt = sec_srt = None
+                    if choice["pri_sub"] and not is_aud_only:
+                        cprint(f"\n正在下载所选字幕...", C.CYAN)
+                        pri_srt = fetch_subtitle_srt(ctx, choice["pri_sub"], work_dir, "sub1", url, ep_spec)
+                        if choice["sec_sub"]:
+                            sec_srt = fetch_subtitle_srt(ctx, choice["sec_sub"], work_dir, "sub2", url, ep_spec)
+                    rec_file = work_dir / "rec.txt"
+                    rec_file.unlink(missing_ok=True)
+                    dl = list(ctx["args"])
+                    dl += (["--yes-playlist", "-I", ep_spec] if ep_spec else ["--no-playlist"])
+                    dl += ["-f", fmt_spec]
+                    if is_aud_only and choice["audio_mp3"]:
+                        dl += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+                    dl += ["--print-to-file", "after_move:%(filepath)s@@URL@@%(webpage_url)s", str(rec_file), url]
+                    rc = run_ytdlp_with_progress(dl, "下载")
+                    if rc == -99 or ENV.cancel_requested:
+                        clear_partial_files([ctx["out_dir"]], session_start)
+                        return
+                    if rc != 0:
+                        cprint("[失败] 下载未成功完成。", C.RED)
+                        return
+                    dl_entries = read_downloaded_entries(rec_file, url)
+                    if is_vid_only:
+                        for fp, _ in dl_entries:
+                            strip_audio_if_present(fp)
+                    if pri_srt and not is_aud_only and dl_entries:
+                        fp, su = dl_entries[-1]
+                        burn_subtitles_on_video(fp, pri_srt, sec_srt, choice["hard_burn"], choice["enc"], 0, 1.0, choice["delete_raw"], choice["keep_ass"], su, state, work_dir)
+                    else:
+                        for fp, su in dl_entries:
+                            write_url_shortcut_for_media(fp, su, state)
+                cprint(f"[完成] 已保存到: {ctx['out_dir']}", C.GREEN)
+            else:
+                rec_file = work_dir / "rec.txt"
+                dl = list(ctx["args"])
+                if mode == "3":
+                    dl += ["-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"]
+                elif mode == "4":
+                    dl += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+                elif mode == "5":
+                    dl += ["--no-playlist"]
+                elif mode == "6":
+                    dl += ["-f", "bv*[acodec=none]/bv*"]
+                elif mode != "1":
+                    cprint("无效选项。", C.RED)
+                    return
+                dl += ["--print-to-file", "after_move:%(filepath)s@@URL@@%(webpage_url)s", str(rec_file), url]
+                cprint("\n开始下载（随时按 Esc 或 Ctrl+C 急停取消）...", C.CYAN)
+                rc = run_ytdlp_with_progress(dl, "下载")
+                if rc == -99 or ENV.cancel_requested:
+                    clear_partial_files([ctx["out_dir"]], session_start)
+                    cprint("[已取消] 已急停并安全返回主界面。", C.YELLOW)
+                elif rc == 0:
+                    dl_entries = read_downloaded_entries(rec_file, url)
+                    if mode == "6":
+                        for fp, _ in dl_entries:
+                            strip_audio_if_present(fp)
+                    for fp, su in dl_entries:
+                        write_url_shortcut_for_media(fp, su, state)
+                    cprint(f"[完成] 已保存到: {ctx['out_dir']}", C.GREEN)
+                else:
+                    cprint("[失败] 下载未成功完成。", C.RED)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+    finally:
+        dispose_context(ctx)
+    if sys.stdin.isatty():
+        input("\n按回车键继续...")
+
+
+def invoke_batch_download(urls: List[str], state: Dict[str, Any], dup_count: int = 0) -> None:
+    sync_background_maintenance(state, 0.0)
+    session_start = time.time()
+    cprint(f"\n检测到批量下载：共 {len(urls)} 个独立链接{f'（已去重 {dup_count} 条）' if dup_count else ''}", C.CYAN)
+    for i, u in enumerate(urls, 1):
+        cprint(f"  [{i}] [{detect_site(u)}] {u}", C.WHITE)
+    cprint("\n请选择批量模式 [默认 1]：", C.YELLOW)
+    cprint("  [1] 批量最佳画质 MP4")
+    cprint("  [4] 批量最高 1080P MP4")
+    cprint("  [5] 批量仅提取音频 MP3")
+    cprint("  [6] 批量仅下载纯视频（无音频，最高画质画面）")
+    cprint("  [0] 取消返回\n")
+    mode = input("模式编号 [默认 1]: ").strip() or "1"
+    if mode not in ("1", "4", "5", "6"):
+        return
+    ok_cnt = 0
+    touched: List[Path] = []
+    for i, u in enumerate(urls, 1):
+        site = detect_site(u)
+        ctx = build_ytdlp_context(site, state, u)
+        touched.append(ctx["out_dir"])
+        work_dir = Path(tempfile.mkdtemp(prefix="vd_b_"))
+        try:
+            cprint(f"\n=== [批量 {i}/{len(urls)}] [{site}] {u} ===", C.CYAN)
+            rec = work_dir / "rec.txt"
+            dl = list(ctx["args"]) + ["--no-playlist"]
+            if mode == "4":
+                dl += ["-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"]
+            elif mode == "5":
+                dl += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+            elif mode == "6":
+                dl += ["-f", "bv*[acodec=none]/bv*"]
+            dl += ["--print-to-file", "after_move:%(filepath)s@@URL@@%(webpage_url)s", str(rec), u]
+            rc = run_ytdlp_with_progress(dl, f"批量{i}/{len(urls)}")
+            if rc == -99 or ENV.cancel_requested:
+                clear_partial_files(touched, session_start)
+                break
+            if rc == 0:
+                entries = read_downloaded_entries(rec, u)
+                if mode == "6":
+                    for fp, _ in entries:
+                        strip_audio_if_present(fp)
+                for fp, su in entries:
+                    write_url_shortcut_for_media(fp, su, state)
+                ok_cnt += 1
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            dispose_context(ctx)
+    cprint(f"\n批量任务结束：成功 {ok_cnt}/{len(urls)}", C.GREEN if ok_cnt == len(urls) else C.YELLOW)
+    if sys.stdin.isatty():
+        input("按回车键继续...")
+
+
+# ============================================================================
+# 11. Interactive Menus & Main Loop
+# ============================================================================
+def show_header(state: Dict[str, Any]) -> None:
+    sync_background_maintenance(state, 0.0)
+    clear_screen()
+    l_tag = f"{APP_VERSION} [新版 {state['LauncherAvailableVersion']}]" if (state.get("LauncherAvailableVersion") and is_remote_newer(state["LauncherAvailableVersion"], APP_VERSION)) else APP_VERSION
+    cprint("=" * 64, C.CYAN)
+    cprint(f"    yt-dlp 视频下载启动器 {l_tag} (Linux · B站 / YouTube / 全站)", C.CYAN)
+    cprint("=" * 64, C.CYAN)
+    sub_t = "平台分目录:开" if state.get("SiteSubfolder", True) else "平台分目录:关"
+    url_t = "原链快捷:开" if state.get("SaveUrlShortcut", True) else "原链快捷:关"
+    cprint(f"  下载目录 : {state['DownloadDir']}  [{sub_t} | {url_t}]", C.GRAY)
+    cprint(f"  B站账号  : {ENV.bili_account.get('summary', '')}", ENV.bili_account.get("color", C.GRAY))
+    cprint(f"  YouTube  : {ENV.yt_cookie.get('summary', '')}", ENV.yt_cookie.get("color", C.GRAY))
+    sys_p = get_system_proxy()
+    p_line = state["Proxy"] if state.get("Proxy") else (f"跟随环境代理 ({sys_p})" if sys_p else "直连（需要可按 P 设置）")
+    cprint(f"  代理设置 : {p_line}", C.YELLOW if state.get("Proxy") else C.GRAY)
+    cprint(f"  核心版本 : yt-dlp {ENV.version_status}  |  后台自动更新: {'已开' if state.get('AutoUpdate') else '已关'}", C.GRAY)
+    dn_s = f"Deno {ENV.deno_ver}" if ENV.deno_ver else "Deno 未装"
+    ff_s = f"FFmpeg {ENV.ffmpeg_ver}" if ENV.ffmpeg_ver else "FFmpeg 缺失"
+    a2_s = f"aria2c {ENV.aria2_ver} ({'智能开' if state.get('UseAria2') else '已关'})" if ENV.aria2_ver else "aria2c 未装"
+    cprint(f"  配套组件 : {dn_s}  |  {ff_s}  |  {a2_s}", C.GRAY)
+    cprint("-" * 64, C.GRAY)
+    cprint("  快捷命令 : [H] 新手指南/体检  [K] 账号Cookie  [S] 归档与加速  [U] 更新管理", C.CYAN)
+    cprint("             [P] 代理  [O] 打开目录  [D] 改目录  [A] 自动更新  [Q] 退出", C.CYAN)
+    cprint("=" * 64 + "\n", C.CYAN)
+
+
+def show_diagnostics(state: Dict[str, Any]) -> None:
+    import platform
+    cprint("\n================ Linux 本机环境与硬件诊断 ================", C.CYAN)
+    cprint(f"  系统内核 : {platform.system()} {platform.release()} ({platform.machine()})", C.GREEN)
+    cprint(f"  Python   : {platform.python_version()} | 图形桌面: {'可用' if (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')) else '无桌面 (终端 TUI 模式)'}", C.WHITE)
+    cprint(f"  yt-dlp   : {find_ytdlp() or '未安装'} ({ENV.ytdlp_ver})", C.WHITE)
+    cprint(f"  aria2c   : {find_tool('aria2c') or '未安装 (sudo apt install aria2)'} ({ENV.aria2_ver})", C.WHITE)
+    cprint(f"  中文字体 : {detect_linux_cjk_font()}", C.WHITE)
+    cprint("  字幕编码 : 可用引擎（排名越靠前越快）：", C.WHITE)
+    for i, e in enumerate(get_available_encoders()):
+        cprint(f"    {'[首选]' if i == 0 else '[备选]'} {e['label']}", C.GREEN if i == 0 and e["is_gpu"] else C.GRAY)
+    cprint("=" * 58, C.CYAN)
+
+
+def show_settings_menu(state: Dict[str, Any]) -> None:
+    while True:
+        cprint("\n================ 归档、原链与加速设置 ================", C.CYAN)
+        cprint(f"  [1] 按平台分子目录 : {'已开启' if state['SiteSubfolder'] else '已关闭'}")
+        cprint(f"  [2] 原链快捷方式   : {'已开启 (.desktop 网页快捷方式)' if state['SaveUrlShortcut'] else '已关闭'}")
+        cprint(f"  [3] 智能多线程加速 : {'已开启 (YouTube 原生10M / B站 aria2c 4连 / 其它 8连)' if state['UseAria2'] else '已关闭'}")
+        cprint(f"  [4] 更改下载目录   : {state['DownloadDir']}")
+        cprint("  [0] 返回主界面")
+        c = input("请选择 [0-4]: ").strip()
+        if c == "1":
+            state["SiteSubfolder"] = not state["SiteSubfolder"]
+            save_state(state)
+        elif c == "2":
+            state["SaveUrlShortcut"] = not state["SaveUrlShortcut"]
+            save_state(state)
+        elif c == "3":
+            state["UseAria2"] = not state["UseAria2"]
+            save_state(state)
+        elif c == "4":
+            nd = input("输入新下载目录（留空取消）: ").strip()
+            if nd:
+                state["DownloadDir"] = str(Path(nd).expanduser())
+                save_state(state)
+        else:
+            return
+
+
+def show_cookie_menu(state: Dict[str, Any]) -> None:
+    sync_background_maintenance(state, 1.5)
+    while True:
+        cprint("\n================ 账号与 Cookie 管理 ================", C.CYAN)
+        cprint(f"  模式    : {state['CookieMode']} ({state['CookieBrowser']})")
+        cprint(f"  B站状态 : {ENV.bili_account.get('summary', '')}", ENV.bili_account.get("color", C.GRAY))
+        cprint(f"  YouTube : {ENV.yt_cookie.get('summary', '')}", ENV.yt_cookie.get("color", C.GRAY))
+        cprint("  [1] 切换浏览器实时直读（Firefox / Chrome / Chromium）")
+        cprint("  [2] 导入 Netscape cookies.txt 文件路径")
+        cprint("  [3] 切换回本地 Cookie 文件模式")
+        cprint("  [0] 返回")
+        c = input("请选择 [0-3]: ").strip()
+        if c == "1":
+            b = input("输入浏览器名 [firefox/chrome/chromium，默认 firefox]: ").strip().lower() or "firefox"
+            state["CookieMode"] = "browser"
+            state["CookieBrowser"] = b
+            save_state(state)
+            ENV.bili_account = fast_local_bili_status(state)
+            ENV.yt_cookie = yt_cookie_status(state)
+        elif c == "2":
+            fp = input("输入 cookies.txt 完整路径: ").strip().strip("'\"")
+            if fp and os.path.isfile(fp):
+                site_c = input("归属站点 [1=Bilibili, 2=YouTube, 3=通用，默认 1]: ").strip() or "1"
+                dst = CONFIG_DIR / {"1": "bilibili_cookies.txt", "2": "youtube_cookies.txt"}.get(site_c, "cookies.txt")
+                shutil.copy2(fp, dst)
+                dst.chmod(0o600)
+                state["CookieMode"] = "file"
+                save_state(state)
+                ENV.bili_account = fast_local_bili_status(state)
+                ENV.yt_cookie = yt_cookie_status(state)
+                cprint(f"[完成] 已导入到 {dst} (权限已设为 600 保护隐私)", C.GREEN)
+        elif c == "3":
+            state["CookieMode"] = "file"
+            save_state(state)
+            ENV.bili_account = fast_local_bili_status(state)
+            ENV.yt_cookie = yt_cookie_status(state)
+        else:
+            return
+
+
+def show_update_menu(state: Dict[str, Any]) -> None:
+    sync_background_maintenance(state, 1.5)
+    while True:
+        sync_background_maintenance(state, 0.0)
+        cprint("\n================ 更新管理 ================", C.CYAN)
+        cprint(f"  启动器 : {APP_VERSION} (GitHub: {APP_REPO})", C.CYAN)
+        cprint(f"  yt-dlp : {ENV.version_status}", C.WHITE)
+        cprint(f"  Deno   : {ENV.deno_ver or '未安装'} {('[新版 ' + state['DenoAvailableVersion'] + ']') if state.get('DenoAvailableVersion') else ''}")
+        cprint(f"  FFmpeg : {ENV.ffmpeg_ver or '未安装'} (由 apt 系统包管理)")
+        cprint(f"  aria2c : {ENV.aria2_ver or '未安装'} {('[新版 ' + state['Aria2AvailableVersion'] + ']') if state.get('Aria2AvailableVersion') else '(由 apt 管理)'}")
+        cprint("------------------------------------------", C.GRAY)
+        cprint("  [1] 立即更新 yt-dlp 到 GitHub 最新版")
+        cprint("  [2] 立即安装 / 更新 Deno (YouTube JS 解析加速)")
+        cprint("  [3] 立即联网检测全部组件是否有新版")
+        cprint("  [0] 返回")
+        c = input("请选择 [0-3]: ").strip()
+        if c == "1":
+            install_or_update_ytdlp(state, "手动更新")
+        elif c == "2":
+            install_or_update_deno(state, "手动更新")
+        elif c == "3":
+            start_background_maintenance(state, skip_ytdlp=False, force_all=True)
+            sync_background_maintenance(state, 6.0)
+            cprint("[完成] 已刷新全部组件远端版本信息。", C.GREEN)
+        else:
+            return
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="video-downloader", description="B站 / YouTube / 全站视频下载器 (Linux)")
+    parser.add_argument("urls", nargs="*", help="直接传入一个或多个视频链接开始下载")
+    parser.add_argument("--version", action="store_true", help="显示版本信息")
+    parser.add_argument("--check", action="store_true", help="输出本机环境与硬件加速诊断")
+    ns = parser.parse_args()
+
+    state = load_state()
+    if ns.version:
+        detect_local_versions()
+        print(f"video-downloader {APP_VERSION} (Linux) | yt-dlp {ENV.ytdlp_ver or 'n/a'} | ffmpeg {ENV.ffmpeg_ver or 'n/a'} | aria2c {ENV.aria2_ver or 'n/a'}")
+        return 0
+    if ns.check:
+        detect_local_versions()
+        show_diagnostics(state)
+        return 0
+
+    bootstrapped = ensure_core_dependencies(state)
+    detect_local_versions()
+
+    skip_bg_yt = bootstrapped
+    if not bootstrapped and state.get("AutoUpdate") and state.get("YtDlpAvailableVersion") and is_remote_newer(state["YtDlpAvailableVersion"], ENV.ytdlp_ver):
+        if install_or_update_ytdlp(state, "自动更新"):
+            skip_bg_yt = True
+    if not ENV.version_status:
+        ENV.version_status = f"{ENV.ytdlp_ver} (后台静默检测中...)" if state.get("AutoUpdate") else f"{ENV.ytdlp_ver} (自动更新已关)"
+
+    ENV.bili_account = fast_local_bili_status(state)
+    ENV.yt_cookie = yt_cookie_status(state)
+    start_background_maintenance(state, skip_ytdlp=skip_bg_yt)
+
+    # Direct URL CLI invocation
+    if ns.urls:
+        parsed_urls, _, dup = extract_urls(" ".join(ns.urls))
+        if len(parsed_urls) == 1:
+            invoke_download(parsed_urls[0], state)
+        elif len(parsed_urls) > 1:
+            invoke_batch_download(parsed_urls, state, dup)
+        return 0
+
+    while True:
+        show_header(state)
+        clip_urls, _, _ = extract_urls(get_clipboard_text())
+        try:
+            if len(clip_urls) == 1:
+                cprint(f"检测到剪贴板链接 : {clip_urls[0]}", C.GREEN)
+                raw_in = input("直接回车使用剪贴板链接，或粘贴新链接 / 快捷命令: ").strip() or clip_urls[0]
+            elif len(clip_urls) > 1:
+                cprint(f"检测到剪贴板含 {len(clip_urls)} 个链接（批量模式）", C.GREEN)
+                raw_in = input("直接回车进入批量下载，或粘贴新链接 / 快捷命令: ").strip() or " ".join(clip_urls)
+            else:
+                raw_in = input("请粘贴视频链接（支持分享文案/去重/多链接），或输入快捷命令: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 0
+
+        if not raw_in:
+            continue
+        low = raw_in.lower()
+        if low == "q":
+            return 0
+        elif low in ("h", "?"):
+            show_diagnostics(state)
+            input("\n按回车键返回...")
+        elif low == "k":
+            show_cookie_menu(state)
+        elif low == "s":
+            show_settings_menu(state)
+        elif low == "u":
+            show_update_menu(state)
+        elif low == "o":
+            d = Path(state["DownloadDir"]).expanduser()
+            d.mkdir(parents=True, exist_ok=True)
+            if shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", str(d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                cprint(f"下载目录: {d}", C.GREEN)
+                input("按回车键继续...")
+        elif low == "d":
+            nd = input(f"当前目录: {state['DownloadDir']}\n输入新目录（留空取消）: ").strip()
+            if nd:
+                state["DownloadDir"] = str(Path(nd).expanduser())
+                save_state(state)
+        elif low == "p":
+            np = input(f"当前代理: {state.get('Proxy') or '跟随系统'}\n输入代理（如 http://127.0.0.1:7890，clear 清除）: ").strip()
+            if np.lower() in ("clear", "off"):
+                state["Proxy"] = ""
+                save_state(state)
+            elif np:
+                state["Proxy"] = np
+                save_state(state)
+        elif low == "a":
+            state["AutoUpdate"] = not state.get("AutoUpdate", True)
+            save_state(state)
+        else:
+            urls, raw_cnt, dup_cnt = extract_urls(raw_in)
+            if len(urls) == 1:
+                if dup_cnt:
+                    cprint(f"[去重] 检测到重复粘贴 {raw_cnt} 次，已合并为 1 条。", C.YELLOW)
+                invoke_download(urls[0], state)
+            elif len(urls) > 1:
+                invoke_batch_download(urls, state, dup_cnt)
+            else:
+                cprint("未识别到有效链接或快捷命令。", C.RED)
+                time.sleep(0.8)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
