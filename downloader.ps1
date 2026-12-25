@@ -6,13 +6,13 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.4.2 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.5.0 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
-$AppVersion         = 'v1.4.2'
+$AppVersion         = 'v1.5.0'
 $AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
@@ -30,6 +30,7 @@ $env:PATH = "$BaseDir;$env:PATH"
 $env:PYTHONUNBUFFERED = '1'
 
 $script:VersionStatus     = ''
+$script:YtDlpLocalVer     = ''
 $script:DenoLocalVer      = ''
 $script:FfmpegLocalVer    = ''
 $script:Aria2LocalVer     = ''
@@ -41,6 +42,7 @@ $script:IsFirstRunSession = (-not (Test-Path -LiteralPath $StateFile))
 $script:CancelRequested   = $false
 $script:RunSeq            = 0
 $script:PrevTreatCtrlC    = $false
+$script:BgMaintJob        = $null
 
 function Clear-OrphanedTempFiles {
     # Remove leftover runtime cookie copies, subtitle work folders & parallel download folders from previously killed sessions
@@ -68,24 +70,30 @@ function Load-LauncherState {
         PreferredEncoder       = ''          # '' (auto best) | 'hevc_nvenc_dual' | 'hevc_nvenc' | 'h264_nvenc' | 'libx264' | ...
         SiteSubfolder          = $true       # Auto-organize downloads into platform subfolders (Bilibili / YouTube / ...)
         SaveUrlShortcut        = $true       # Save matching .url web shortcut alongside every downloaded/burned media file
-        UseAria2               = $true       # Enable aria2c multi-connection acceleration for HTTP/HTTPS streams
-        GuideShown             = $hasExisting
-        DenoLastCheck          = ''
-        DenoAvailableVersion   = ''
-        DenoPendingUpdate      = $false
-        FfmpegLastCheck        = ''
-        FfmpegAvailableVersion = ''
-        FfmpegPendingUpdate    = $false
+        UseAria2                 = $true       # Enable aria2c multi-connection acceleration for HTTP/HTTPS streams
+        GuideShown               = $hasExisting
+        YtDlpAvailableVersion    = ''
+        DenoLastCheck            = ''
+        DenoAvailableVersion     = ''
+        DenoPendingUpdate        = $false
+        FfmpegLastCheck          = ''
+        FfmpegAvailableVersion   = ''
+        FfmpegPendingUpdate      = $false
+        Aria2LastCheck           = ''
+        Aria2AvailableVersion    = ''
+        Aria2PendingUpdate       = $false
+        LauncherLastCheck        = ''
+        LauncherAvailableVersion = ''
     }
     if ($hasExisting) {
         try {
             $loaded = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($prop in @('Proxy', 'DownloadDir', 'CookieMode', 'CookieBrowser', 'PreferredEncoder', 'DenoLastCheck', 'DenoAvailableVersion', 'FfmpegLastCheck', 'FfmpegAvailableVersion')) {
+            foreach ($prop in @('Proxy', 'DownloadDir', 'CookieMode', 'CookieBrowser', 'PreferredEncoder', 'YtDlpAvailableVersion', 'DenoLastCheck', 'DenoAvailableVersion', 'FfmpegLastCheck', 'FfmpegAvailableVersion', 'Aria2LastCheck', 'Aria2AvailableVersion', 'LauncherLastCheck', 'LauncherAvailableVersion')) {
                 if ($null -ne $loaded.$prop -and ($prop -ne 'DownloadDir' -or -not [string]::IsNullOrWhiteSpace([string]$loaded.$prop))) {
                     $state.$prop = [string]$loaded.$prop
                 }
             }
-            foreach ($prop in @('AutoUpdate', 'SiteSubfolder', 'SaveUrlShortcut', 'UseAria2', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate')) {
+            foreach ($prop in @('AutoUpdate', 'SiteSubfolder', 'SaveUrlShortcut', 'UseAria2', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate', 'Aria2PendingUpdate')) {
                 if ($null -ne $loaded.$prop) { $state.$prop = [bool]$loaded.$prop }
             }
         } catch {}
@@ -379,7 +387,10 @@ function Install-YtDlpBinary($state, [string]$banner = '更新') {
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($newVer)) {
         try {
             Move-Item -LiteralPath $tmpExe -Destination $YtDlpExe -Force
+            $script:YtDlpLocalVer = $newVer
             $script:VersionStatus = "$newVer (已$banner)"
+            $state.YtDlpAvailableVersion = ''
+            Save-LauncherState $state
             Write-Host "[完成] yt-dlp $newVer 已就绪！" -ForegroundColor Green
             return $true
         } catch {
@@ -406,7 +417,9 @@ function Invoke-YtDlpUpdate($state, [switch]$OnStartup) {
     }
     $remoteVer = $Matches[1].Trim()
     if ($remoteVer -eq $localVer) {
+        $script:YtDlpLocalVer = $localVer
         $script:VersionStatus = "$localVer (最新)"
+        if ($state.YtDlpAvailableVersion) { $state.YtDlpAvailableVersion = ''; Save-LauncherState $state }
         if (-not $OnStartup) { Write-Host "[最新] yt-dlp 已是最新版本 ($localVer)。" -ForegroundColor Green }
         return
     }
@@ -461,6 +474,28 @@ function Check-FfmpegUpdate($state, [switch]$VerboseOutput) {
             if ($VerboseOutput) { Write-Host "[FFmpeg] 解析远端日期失败。" -ForegroundColor Yellow }
         }
     } elseif ($VerboseOutput) { Write-Host "[FFmpeg] 检测超时或网络不可达。" -ForegroundColor Yellow }
+}
+
+function Check-Aria2Update($state, [switch]$VerboseOutput) {
+    $script:Aria2LocalVer = Get-LocalAria2Version
+    if (-not $script:Aria2LocalVer) {
+        if ($VerboseOutput) { Write-Host "[aria2c] 尚未安装（可在 [U] -> [4] 安装）。" -ForegroundColor Yellow }
+        return
+    }
+    if ($VerboseOutput) { Write-Host "正在检测 aria2c 最新版本（当前: $($script:Aria2LocalVer)）..." -ForegroundColor DarkCyan }
+
+    $cArgs = New-CurlArgs $state @('-sI', '-L', '--max-time', '6', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/aria2/aria2/releases/latest')
+    $effectiveUrl = (& curl.exe @cArgs 2>$null) -join ''
+    if ($effectiveUrl -match '/releases/tag/release-([0-9\.]+)$') {
+        $remoteVer = $Matches[1].Trim()
+        $state.Aria2LastCheck = [DateTimeOffset]::Now.ToString('o')
+        $state.Aria2AvailableVersion = if ($remoteVer -ne $script:Aria2LocalVer) { $remoteVer } else { '' }
+        Save-LauncherState $state
+        if ($VerboseOutput) {
+            if ($state.Aria2AvailableVersion) { Write-Host "[aria2c] 发现新版本: $remoteVer（可在 [U] 中预约下次启动更新）。" -ForegroundColor Yellow }
+            else                              { Write-Host "[aria2c] 已是最新版本 ($($script:Aria2LocalVer))。" -ForegroundColor Green }
+        }
+    } elseif ($VerboseOutput) { Write-Host "[aria2c] 检测超时或网络不可达。" -ForegroundColor Yellow }
 }
 
 function Invoke-DenoInstallUpdate($state, [string]$BannerLabel = '预约更新') {
@@ -568,7 +603,11 @@ function Invoke-Aria2InstallUpdate($state, [string]$BannerLabel = '组件部署'
             try {
                 Move-Item -LiteralPath $newExe.FullName -Destination $Aria2Exe -Force
                 $script:Aria2LocalVer = $Matches[1].Trim()
-                Write-Host "[完成] aria2c $($script:Aria2LocalVer) 已就绪（已启用多线程下载加速）！" -ForegroundColor Green
+                $state.Aria2PendingUpdate = $false
+                $state.Aria2AvailableVersion = ''
+                $state.Aria2LastCheck = [DateTimeOffset]::Now.ToString('o')
+                Save-LauncherState $state
+                Write-Host "[完成] aria2c $($script:Aria2LocalVer) 已就绪（已启用智能多线程加速）！" -ForegroundColor Green
                 $ok = $true
             } catch { Write-Host "[失败] 替换 aria2c.exe 失败: $_" -ForegroundColor Red }
         }
@@ -649,9 +688,159 @@ function Get-ComponentStatusLine($state) {
         }
 
     $ariaPart = if (-not $script:Aria2LocalVer) { 'aria2c 未安装' }
-        elseif ($state.UseAria2)                { "aria2c $($script:Aria2LocalVer) (多线程开)" }
-        else                                    { "aria2c $($script:Aria2LocalVer) (已关)" }
+        elseif ($state.Aria2PendingUpdate)      { "aria2c $($script:Aria2LocalVer) [已预约下次启动更新]" }
+        elseif ($state.Aria2AvailableVersion)   { "aria2c $($script:Aria2LocalVer) [发现新版 $($state.Aria2AvailableVersion)]" }
+        elseif ($state.UseAria2)                { "aria2c $($script:Aria2LocalVer) (最新·智能开)" }
+        else                                    { "aria2c $($script:Aria2LocalVer) (最新·已关)" }
     return "$denoPart  |  $ffPart  |  $ariaPart"
+}
+
+function Start-BackgroundMaintenance($state, [bool]$skipYtDlpCheck = $false) {
+    Stop-BackgroundMaintenance
+    if (-not (Get-Command 'curl.exe' -ErrorAction SilentlyContinue)) { return }
+
+    $biliCookie = if ($state.CookieMode -eq 'file') { Resolve-CookieFile 'Bilibili' } else { $null }
+    $cfg = @{
+        Proxy        = [string]$state.Proxy
+        AppRepo      = $AppRepo
+        CheckYtDlp   = ([bool]$state.AutoUpdate -and -not $skipYtDlpCheck -and -not [string]::IsNullOrWhiteSpace($script:YtDlpLocalVer))
+        CheckDeno    = ((-not [string]::IsNullOrWhiteSpace($script:DenoLocalVer)) -and (Test-CheckIntervalDue $state.DenoLastCheck 7))
+        CheckFfmpeg  = ((-not [string]::IsNullOrWhiteSpace($script:FfmpegLocalVer)) -and (Test-CheckIntervalDue $state.FfmpegLastCheck 30))
+        CheckAria2   = ((-not [string]::IsNullOrWhiteSpace($script:Aria2LocalVer)) -and (Test-CheckIntervalDue $state.Aria2LastCheck 30))
+        CheckLaunch  = (Test-CheckIntervalDue $state.LauncherLastCheck 7)
+        BiliCookie   = $biliCookie
+    }
+    if (-not ($cfg.CheckYtDlp -or $cfg.CheckDeno -or $cfg.CheckFfmpeg -or $cfg.CheckAria2 -or $cfg.CheckLaunch -or $cfg.BiliCookie)) {
+        return
+    }
+
+    try {
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        [void]$ps.AddScript({
+            param($c)
+            $res = @{
+                YtDlpRemoteVer    = ''
+                DenoRemoteVer     = ''
+                FfmpegRemoteDate  = ''
+                Aria2RemoteVer    = ''
+                LauncherRemoteTag = ''
+                BiliApiRaw        = ''
+                BiliChecked       = $false
+            }
+            $proxyArgs = if (-not [string]::IsNullOrWhiteSpace($c.Proxy)) { @('-x', $c.Proxy) } else { @() }
+
+            if ($c.BiliCookie -and (Test-Path -LiteralPath $c.BiliCookie)) {
+                $res.BiliChecked = $true
+                $bArgs = $proxyArgs + @('-s', '--max-time', '5', '-b', $c.BiliCookie, '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'https://api.bilibili.com/x/web-interface/nav')
+                $res.BiliApiRaw = (& curl.exe @bArgs 2>$null) -join ''
+            }
+            if ($c.CheckYtDlp) {
+                $a = $proxyArgs + @('-sI', '-L', '--max-time', '5', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/yt-dlp/yt-dlp/releases/latest')
+                $u = (& curl.exe @a 2>$null) -join ''
+                if ($u -match '/releases/tag/([^/\s]+)$') { $res.YtDlpRemoteVer = $Matches[1].Trim() }
+            }
+            if ($c.CheckDeno) {
+                $a = $proxyArgs + @('-sI', '-L', '--max-time', '5', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/denoland/deno/releases/latest')
+                $u = (& curl.exe @a 2>$null) -join ''
+                if ($u -match '/releases/tag/v?([^/\s]+)$') { $res.DenoRemoteVer = $Matches[1].Trim() }
+            }
+            if ($c.CheckFfmpeg) {
+                $a = $proxyArgs + @('-sI', '-L', '--max-time', '5', 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip')
+                $h = (& curl.exe @a 2>$null) -join "`n"
+                $ms = [regex]::Matches($h, '(?im)^last-modified:\s*(.+?)\s*$')
+                if ($ms.Count -gt 0) {
+                    try {
+                        $lm = $ms[$ms.Count - 1].Groups[1].Value.Trim()
+                        $res.FfmpegRemoteDate = [DateTimeOffset]::Parse($lm, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime().ToString('yyyyMMdd')
+                    } catch {}
+                }
+            }
+            if ($c.CheckAria2) {
+                $a = $proxyArgs + @('-sI', '-L', '--max-time', '5', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/aria2/aria2/releases/latest')
+                $u = (& curl.exe @a 2>$null) -join ''
+                if ($u -match '/releases/tag/release-([0-9\.]+)$') { $res.Aria2RemoteVer = $Matches[1].Trim() }
+            }
+            if ($c.CheckLaunch) {
+                $a = $proxyArgs + @('-sI', '-L', '--max-time', '5', '-o', 'NUL', '-w', '%{url_effective}', "https://github.com/$($c.AppRepo)/releases/latest")
+                $u = (& curl.exe @a 2>$null) -join ''
+                if ($u -match '/releases/tag/([^/\s]+)$') { $res.LauncherRemoteTag = $Matches[1].Trim() }
+            }
+            return $res
+        }).AddArgument($cfg)
+        $handle = $ps.BeginInvoke()
+        $script:BgMaintJob = [PSCustomObject]@{ Ps = $ps; Handle = $handle; BiliCookie = $biliCookie; CheckedYtDlp = $cfg.CheckYtDlp }
+    } catch {
+        $script:BgMaintJob = $null
+    }
+}
+
+function Stop-BackgroundMaintenance {
+    if ($null -eq $script:BgMaintJob) { return }
+    try {
+        if (-not $script:BgMaintJob.Handle.IsCompleted) { $script:BgMaintJob.Ps.Stop() }
+    } catch {}
+    try { $script:BgMaintJob.Ps.Dispose() } catch {}
+    $script:BgMaintJob = $null
+}
+
+function Sync-BackgroundMaintenance($state, [int]$WaitMs = 0) {
+    if ($null -eq $script:BgMaintJob) { return }
+    if ($WaitMs -gt 0 -and -not $script:BgMaintJob.Handle.IsCompleted) {
+        try { [void]$script:BgMaintJob.Handle.AsyncWaitHandle.WaitOne($WaitMs) } catch {}
+    }
+    if (-not $script:BgMaintJob.Handle.IsCompleted) { return }
+
+    $job = $script:BgMaintJob
+    $script:BgMaintJob = $null
+    $res = $null
+    try {
+        $out = $job.Ps.EndInvoke($job.Handle)
+        if ($out -and $out.Count -gt 0) { $res = $out[0] }
+    } catch {}
+    finally { try { $job.Ps.Dispose() } catch {} }
+    if ($null -eq $res) { return }
+
+    $nowIso = [DateTimeOffset]::Now.ToString('o')
+    $dirty  = $false
+
+    if ($job.CheckedYtDlp) {
+        if (-not [string]::IsNullOrWhiteSpace($res.YtDlpRemoteVer)) {
+            if ($res.YtDlpRemoteVer -eq $script:YtDlpLocalVer) {
+                $script:VersionStatus = "$($script:YtDlpLocalVer) (最新)"
+                if ($state.YtDlpAvailableVersion) { $state.YtDlpAvailableVersion = ''; $dirty = $true }
+            } else {
+                $state.YtDlpAvailableVersion = $res.YtDlpRemoteVer; $dirty = $true
+                $script:VersionStatus = "$($script:YtDlpLocalVer) [发现新版 $($res.YtDlpRemoteVer)，按 U 立即升级或下次启动自动升]"
+            }
+        } elseif ($script:VersionStatus -like '*后台检测中*') {
+            $script:VersionStatus = "$($script:YtDlpLocalVer) (后台检测超时，按 U 重试)"
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($res.DenoRemoteVer)) {
+        $state.DenoLastCheck = $nowIso
+        $state.DenoAvailableVersion = if ($res.DenoRemoteVer -ne $script:DenoLocalVer) { $res.DenoRemoteVer } else { '' }
+        $dirty = $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($res.FfmpegRemoteDate)) {
+        $state.FfmpegLastCheck = $nowIso
+        $state.FfmpegAvailableVersion = if ($res.FfmpegRemoteDate -gt $script:FfmpegLocalVer) { $res.FfmpegRemoteDate } else { '' }
+        $dirty = $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($res.Aria2RemoteVer)) {
+        $state.Aria2LastCheck = $nowIso
+        $state.Aria2AvailableVersion = if ($res.Aria2RemoteVer -ne $script:Aria2LocalVer) { $res.Aria2RemoteVer } else { '' }
+        $dirty = $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($res.LauncherRemoteTag)) {
+        $state.LauncherLastCheck = $nowIso
+        $state.LauncherAvailableVersion = if ($res.LauncherRemoteTag -ne $AppVersion) { $res.LauncherRemoteTag } else { '' }
+        $dirty = $true
+    }
+    if ($res.BiliChecked -and $state.CookieMode -eq 'file' -and $job.BiliCookie -and (Test-Path -LiteralPath $job.BiliCookie)) {
+        $parsedBili = ConvertTo-BilibiliAccountFromNavJson -rawJson $res.BiliApiRaw -cookieFile $job.BiliCookie
+        if ($parsedBili) { $script:BiliAccount = $parsedBili }
+    }
+    if ($dirty) { Save-LauncherState $state }
 }
 
 # ============================================================================
@@ -695,37 +884,11 @@ function Inspect-CookieFileAuth([string]$filePath, [string[]]$keyNames) {
     return [PSCustomObject]@{ Exists = $true; HasAuth = $hasAuth; ValidAuth = $validAuth; NearestExpiry = $expStr }
 }
 
-function Test-BilibiliLoginStatus($state) {
-    if ($state.CookieMode -eq 'browser') {
-        $browser = $state.CookieBrowser
-        return [PSCustomObject]@{
-            Mode     = 'browser'
-            IsLogin  = $null
-            IsVip    = $false
-            Summary  = "实时直读浏览器 ($browser) — 下载时自动读取当前登录态"
-            Color    = 'Cyan'
-            ShortTag = "浏览器直读 ($browser)"
-        }
-    }
-
-    $cookieFile = Resolve-CookieFile 'Bilibili'
-    if (-not $cookieFile) {
-        return [PSCustomObject]@{
-            Mode     = 'file'
-            IsLogin  = $false
-            IsVip    = $false
-            Summary  = "未配置 Cookie（未登录常限 480P/720P，按 K 一键导入或切换浏览器直读）"
-            Color    = 'DarkYellow'
-            ShortTag = '未登录'
-        }
-    }
-
+function ConvertTo-BilibiliAccountFromNavJson([string]$rawJson, [string]$cookieFile) {
     $leaf = Split-Path -Leaf $cookieFile
-    $cArgs = New-CurlArgs $state @('-s', '--max-time', '5', '-b', $cookieFile, '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'https://api.bilibili.com/x/web-interface/nav')
-    $raw = (& curl.exe @cArgs 2>$null) -join ''
-    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+    if (-not [string]::IsNullOrWhiteSpace($rawJson)) {
         try {
-            $j = $raw | ConvertFrom-Json
+            $j = $rawJson | ConvertFrom-Json
             if ($j.code -eq 0 -and $j.data.isLogin -eq $true) {
                 $uname = [string]$j.data.uname
                 $isVip = ($j.data.vipStatus -eq 1)
@@ -753,7 +916,6 @@ function Test-BilibiliLoginStatus($state) {
         } catch {}
     }
 
-    # Offline/API fallback: inspect SESSDATA locally
     $meta = Inspect-CookieFileAuth $cookieFile @('SESSDATA')
     if ($meta.ValidAuth) {
         return [PSCustomObject]@{
@@ -773,6 +935,60 @@ function Test-BilibiliLoginStatus($state) {
         Color    = 'Red'
         ShortTag = 'Cookie无效!'
     }
+}
+
+function Get-FastLocalBilibiliStatus($state) {
+    if ($state.CookieMode -eq 'browser') {
+        $browser = $state.CookieBrowser
+        return [PSCustomObject]@{
+            Mode     = 'browser'
+            IsLogin  = $null
+            IsVip    = $false
+            Summary  = "实时直读浏览器 ($browser) — 下载时自动读取当前登录态"
+            Color    = 'Cyan'
+            ShortTag = "浏览器直读 ($browser)"
+        }
+    }
+    $cookieFile = Resolve-CookieFile 'Bilibili'
+    if (-not $cookieFile) {
+        return [PSCustomObject]@{
+            Mode     = 'file'
+            IsLogin  = $false
+            IsVip    = $false
+            Summary  = "未配置 Cookie（未登录常限 480P/720P，按 K 一键导入或切换浏览器直读）"
+            Color    = 'DarkYellow'
+            ShortTag = '未登录'
+        }
+    }
+    $leaf = Split-Path -Leaf $cookieFile
+    $meta = Inspect-CookieFileAuth $cookieFile @('SESSDATA')
+    if ($meta.ValidAuth) {
+        return [PSCustomObject]@{
+            Mode     = 'file'
+            IsLogin  = $true
+            IsVip    = $false
+            Summary  = "已加载 $leaf（本地有效$(if ($meta.NearestExpiry) { "至 $($meta.NearestExpiry)" })，后台验活中...）"
+            Color    = 'DarkCyan'
+            ShortTag = "已加载 $leaf"
+        }
+    }
+    return [PSCustomObject]@{
+        Mode     = 'file'
+        IsLogin  = $false
+        IsVip    = $false
+        Summary  = "$leaf 缺少有效 SESSDATA（未登录或已过期，请按 K 更新）"
+        Color    = 'Red'
+        ShortTag = 'Cookie无效!'
+    }
+}
+
+function Test-BilibiliLoginStatus($state) {
+    if ($state.CookieMode -eq 'browser') { return (Get-FastLocalBilibiliStatus $state) }
+    $cookieFile = Resolve-CookieFile 'Bilibili'
+    if (-not $cookieFile) { return (Get-FastLocalBilibiliStatus $state) }
+    $cArgs = New-CurlArgs $state @('-s', '--max-time', '5', '-b', $cookieFile, '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'https://api.bilibili.com/x/web-interface/nav')
+    $raw = (& curl.exe @cArgs 2>$null) -join ''
+    return (ConvertTo-BilibiliAccountFromNavJson -rawJson $raw -cookieFile $cookieFile)
 }
 
 function Test-YouTubeCookieStatus($state) {
@@ -894,7 +1110,9 @@ function Import-LatestCookieFromDownloads($state) {
 }
 
 function Show-CookieManager($state) {
+    Sync-BackgroundMaintenance -state $state -WaitMs 1500
     while ($true) {
+        Sync-BackgroundMaintenance -state $state -WaitMs 0
         Write-Host ""
         Write-Host "================ 账号与 Cookie 管理 ================" -ForegroundColor Cyan
         $modeLabel = if ($state.CookieMode -eq 'browser') { "实时直读浏览器 ($($state.CookieBrowser))" } else { '本地 Cookie 文件' }
@@ -1388,6 +1606,57 @@ function Get-VideoDimensions([string]$videoPath) {
     return [PSCustomObject]@{ Width = 1920; Height = 1080 }
 }
 
+function Normalize-SubtitleTrackCues(
+    [object[]]$cues,
+    [bool]$doSlice = $false,
+    [long]$winStartMs = 0L,
+    [long]$winEndMs = [long]::MaxValue,
+    [long]$shiftMs = 0L
+) {
+    $sliced = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $cues) {
+        if ($null -eq $c -or $null -eq $c.Lines -or $c.Lines.Count -eq 0) { continue }
+        $s = [long]$c.StartMs; $e = [long]$c.EndMs
+        if ($doSlice) {
+            $s = [Math]::Max($s, $winStartMs)
+            $e = [Math]::Min($e, $winEndMs)
+            if (($e - $s) -lt 20L) { continue }
+            $s = [Math]::Max(0L, $s + $shiftMs)
+            $e = [Math]::Max($s + 20L, $e + $shiftMs)
+        }
+        if ($e -le $s) { continue }
+        $sliced.Add([PSCustomObject]@{ StartMs = $s; EndMs = $e; Lines = [System.Collections.Generic.List[string]]::new($c.Lines) })
+    }
+    if ($sliced.Count -eq 0) { return @() }
+
+    $ordered = @($sliced | Sort-Object StartMs, EndMs)
+    $norm = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $ordered) {
+        $txtKey = ($c.Lines -join "`n")
+        if ($norm.Count -gt 0) {
+            $prev = $norm[$norm.Count - 1]
+            if ($c.StartMs -lt $prev.EndMs) {
+                if ($txtKey -eq ($prev.Lines -join "`n")) {
+                    if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }
+                    continue
+                }
+                if (($c.StartMs - $prev.StartMs) -ge 40L) {
+                    $prev.EndMs = $c.StartMs
+                    if (($prev.EndMs - $prev.StartMs) -lt 40L) { $norm.RemoveAt($norm.Count - 1) }
+                } else {
+                    foreach ($ln in $c.Lines) {
+                        if (-not $prev.Lines.Contains($ln)) { $prev.Lines.Add($ln) }
+                    }
+                    if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }
+                    continue
+                }
+            }
+        }
+        $norm.Add($c)
+    }
+    return @($norm)
+}
+
 function Build-MergedAssFile(
     [string]$primarySrt,
     [string]$secondarySrt,
@@ -1401,16 +1670,15 @@ function Build-MergedAssFile(
 ) {
     if ($videoH -gt $videoW) {
         $playX = 1080; $playY = [int][Math]::Round(1080.0 * $videoH / [Math]::Max(1, $videoW))
-        $priSize = [int][Math]::Round(52 * $fontScale); $secSize = [int][Math]::Round(38 * $fontScale)
-        $marginLR = 54; $secMarginV = 88
+        $priSize = [int][Math]::Round(50 * $fontScale); $secSize = [int][Math]::Round(36 * $fontScale)
+        $marginLR = 54; $baseMarginV = 88
     } else {
         $playY = 1080; $playX = [int][Math]::Round(1080.0 * $videoW / [Math]::Max(1, $videoH))
-        $priSize = [int][Math]::Round(58 * $fontScale); $secSize = [int][Math]::Round(42 * $fontScale)
-        $marginLR = 48; $secMarginV = 28
+        $priSize = [int][Math]::Round(54 * $fontScale); $secSize = [int][Math]::Round(38 * $fontScale)
+        $marginLR = 48; $baseMarginV = 34
     }
 
     $hasDual    = (-not [string]::IsNullOrWhiteSpace($secondarySrt) -and (Test-Path -LiteralPath $secondarySrt))
-    $priMarginV = if ($hasDual) { $secMarginV + $secSize + 14 } else { $secMarginV + 8 }
     $doSlice    = ($clipStartSec -ge 0.0 -or $clipEndSec -gt 0.0 -or $shiftSec -ne 0.0)
     $winStartMs = if ($clipStartSec -ge 0.0) { [long][Math]::Round($clipStartSec * 1000.0) } else { 0L }
     $winEndMs   = if ($clipEndSec -gt 0.0)   { [long][Math]::Round($clipEndSec * 1000.0) }   else { [long]::MaxValue }
@@ -1427,30 +1695,87 @@ function Build-MergedAssFile(
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('[V4+ Styles]')
     [void]$sb.AppendLine('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
-    [void]$sb.AppendLine("Style: SubPrimary,Microsoft YaHei,$priSize,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,$marginLR,$marginLR,$priMarginV,1")
-    [void]$sb.AppendLine("Style: SubSecondary,Microsoft YaHei,$secSize,&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.4,1.2,2,$marginLR,$marginLR,$secMarginV,1")
+    [void]$sb.AppendLine("Style: SubPrimary,Microsoft YaHei,$priSize,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,$marginLR,$marginLR,$baseMarginV,1")
+    [void]$sb.AppendLine("Style: SubSecondary,Microsoft YaHei,$secSize,&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1.2,2,$marginLR,$marginLR,$baseMarginV,1")
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('[Events]')
     [void]$sb.AppendLine('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
 
-    $appendCue = {
-        param($c, [int]$layer, [string]$styleName)
-        $s = $c.StartMs; $e = $c.EndMs
-        if ($doSlice) {
-            $s = [Math]::Max($s, $winStartMs)
-            $e = [Math]::Min($e, $winEndMs)
-            if (($e - $s) -lt 20L) { return }
-            $s = [Math]::Max(0L, $s + $shiftMs)
-            $e = [Math]::Max($s + 20L, $e + $shiftMs)
+    $priRaw  = @(Parse-SrtFile $primarySrt)
+    $priNorm = @(Normalize-SubtitleTrackCues -cues $priRaw -doSlice $doSlice -winStartMs $winStartMs -winEndMs $winEndMs -shiftMs $shiftMs)
+    $secNorm = if ($hasDual) {
+        $secRaw = @(Parse-SrtFile $secondarySrt)
+        @(Normalize-SubtitleTrackCues -cues $secRaw -doSlice $doSlice -winStartMs $winStartMs -winEndMs $winEndMs -shiftMs $shiftMs)
+    } else { @() }
+
+    if ($secNorm.Count -eq 0) {
+        foreach ($c in $priNorm) {
+            $txt = ($c.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $c.StartMs),$(Format-AssTime $c.EndMs),SubPrimary,,0,0,0,,$txt")
         }
-        $txt = ($c.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
-        [void]$sb.AppendLine("Dialogue: $layer,$(Format-AssTime $s),$(Format-AssTime $e),$styleName,,0,0,0,,$txt")
+        [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+        return
     }
 
-    if ($hasDual) {
-        foreach ($c in (Parse-SrtFile $secondarySrt)) { & $appendCue $c 0 'SubSecondary' }
+    # O((N+M) log(N+M)) timeline sweep-line: merge both languages into ONE unified non-overlapping Layer-0 layout box
+    # using standard ASS v4+ {\rSubSecondary} tag so multi-line wrapping can NEVER overlap!
+    $events = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $priNorm) {
+        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 1; Cue = $c })
+        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 1; Cue = $c })
     }
-    foreach ($c in (Parse-SrtFile $primarySrt)) { & $appendCue $c 1 'SubPrimary' }
+    foreach ($c in $secNorm) {
+        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 2; Cue = $c })
+        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 2; Cue = $c })
+    }
+    $sortedEv = @($events | Sort-Object Time, Delta)
+
+    $curPri = $null; $curSec = $null
+    $merged = [System.Collections.Generic.List[object]]::new()
+    $idx = 0; $evCnt = $sortedEv.Count
+    while ($idx -lt $evCnt) {
+        $t = $sortedEv[$idx].Time
+        while ($idx -lt $evCnt -and $sortedEv[$idx].Time -eq $t) {
+            $ev = $sortedEv[$idx]
+            if ($ev.Track -eq 1) {
+                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curPri, $ev.Cue)) { $curPri = $null } }
+                else                  { $curPri = $ev.Cue }
+            } else {
+                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curSec, $ev.Cue)) { $curSec = $null } }
+                else                  { $curSec = $ev.Cue }
+            }
+            $idx++
+        }
+        if ($idx -ge $evCnt) { break }
+        $tNext = $sortedEv[$idx].Time
+        if (($tNext - $t) -lt 40L -or ($null -eq $curPri -and $null -eq $curSec)) { continue }
+
+        if ($null -ne $curPri -and $null -ne $curSec) {
+            $pTxt = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            $sTxt = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            $style = 'SubPrimary'
+            $aText = "$pTxt\N{\rSubSecondary}$sTxt"
+        } elseif ($null -ne $curPri) {
+            $style = 'SubPrimary'
+            $aText = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        } else {
+            $style = 'SubSecondary'
+            $aText = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        }
+
+        if ($merged.Count -gt 0) {
+            $prevM = $merged[$merged.Count - 1]
+            if ($prevM.Style -eq $style -and $prevM.Text -eq $aText -and ($t - $prevM.EndMs) -le 60L) {
+                $prevM.EndMs = $tNext
+                continue
+            }
+        }
+        $merged.Add([PSCustomObject]@{ StartMs = $t; EndMs = $tNext; Style = $style; Text = $aText })
+    }
+
+    foreach ($m in $merged) {
+        [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $m.StartMs),$(Format-AssTime $m.EndMs),$($m.Style),,0,0,0,,$($m.Text)")
+    }
     [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
 }
 
@@ -3890,6 +4215,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
 }
 
 function Invoke-Download([string]$url, $state) {
+    Sync-BackgroundMaintenance -state $state -WaitMs 0
     $script:CancelRequested = $false
     $sessionStart = [DateTime]::Now
     $site = Detect-Site $url
@@ -4728,6 +5054,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
 }
 
 function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0) {
+    Sync-BackgroundMaintenance -state $state -WaitMs 0
     $script:CancelRequested = $false
     $sessionStart = [DateTime]::Now
     Write-Host ""
@@ -5028,10 +5355,13 @@ function Invoke-LauncherSelfUpdate($state) {
         return
     }
     $remoteTag = $Matches[1].Trim()
+    $state.LauncherLastCheck = [DateTimeOffset]::Now.ToString('o')
     if ($remoteTag -eq $AppVersion) {
+        $state.LauncherAvailableVersion = ''; Save-LauncherState $state
         Write-Host "[最新] 启动器已是最新版本 ($AppVersion)。" -ForegroundColor Green
         return
     }
+    $state.LauncherAvailableVersion = $remoteTag; Save-LauncherState $state
     Write-Host "[发现新版启动器] $AppVersion -> $remoteTag" -ForegroundColor Yellow
     if (-not (Read-YesNoPrompt "是否立即在线更新启动器至 $remoteTag？（旧版将自动备份为 downloader.ps1.bak）" $true)) { return }
 
@@ -5055,6 +5385,9 @@ function Invoke-LauncherSelfUpdate($state) {
     try {
         Copy-Item -LiteralPath $curPs -Destination $bakPs -Force
         Move-Item -LiteralPath $tmpPs -Destination $curPs -Force
+        $state.LauncherAvailableVersion = ''
+        $state.LauncherLastCheck = [DateTimeOffset]::Now.ToString('o')
+        Save-LauncherState $state
         Write-Host "[完成] 启动器已升级至 $remoteTag（旧版已备份至 downloader.ps1.bak）！" -ForegroundColor Green
         Write-Host "请关闭并重新打开启动器以生效。" -ForegroundColor Yellow
     } catch {
@@ -5064,26 +5397,37 @@ function Invoke-LauncherSelfUpdate($state) {
 }
 
 function Show-UpdateManager($state) {
+    Sync-BackgroundMaintenance -state $state -WaitMs 1500
     while ($true) {
+        Sync-BackgroundMaintenance -state $state -WaitMs 0
         $bakPs = Join-Path $BaseDir 'downloader.ps1.bak'
         $hasBak = Test-Path -LiteralPath $bakPs
         Write-Host ""
         Write-Host "================ 更新管理 ================" -ForegroundColor Cyan
-        Write-Host "  启动器 : $AppVersion  (GitHub: $AppRepo)" -ForegroundColor Cyan
+        $lNote = if ($state.LauncherAvailableVersion -and $state.LauncherAvailableVersion -ne $AppVersion) { " [发现新版 $($state.LauncherAvailableVersion)]" } else { '' }
+        Write-Host "  启动器 : $AppVersion$lNote  (GitHub: $AppRepo)" -ForegroundColor $(if ($lNote) { 'Yellow' } else { 'Cyan' })
         Write-Host "  yt-dlp : $($script:VersionStatus)" -ForegroundColor White
-        $dTxt = if ($state.DenoPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.DenoAvailableVersion) { "有新版 $($state.DenoAvailableVersion)（未预约）" } else { '已是最新（每周检测一次）' }
-        $fTxt = if ($state.FfmpegPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.FfmpegAvailableVersion) { "有新版 $(Format-CompactDate $state.FfmpegAvailableVersion)（未预约）" } else { '已是最新（每月检测一次）' }
+        $dTxt = if ($state.DenoPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.DenoAvailableVersion) { "有新版 $($state.DenoAvailableVersion)（未预约）" } else { '已是最新（每周后台静默检测）' }
+        $fTxt = if ($state.FfmpegPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.FfmpegAvailableVersion) { "有新版 $(Format-CompactDate $state.FfmpegAvailableVersion)（未预约）" } else { '已是最新（每月后台静默检测）' }
+        $aTxt = if (-not $script:Aria2LocalVer) { '未安装（按 [4] 可立即安装，约 2.4MB）' }
+            elseif ($state.Aria2PendingUpdate) { "v$($script:Aria2LocalVer) - 已预约（下次启动自动更新）" }
+            elseif ($state.Aria2AvailableVersion) { "v$($script:Aria2LocalVer) - 有新版 $($state.Aria2AvailableVersion)（未预约）" }
+            elseif ($state.UseAria2) { "v$($script:Aria2LocalVer) - 已是最新（每月后台检测 · 智能多线程开）" }
+            else { "v$($script:Aria2LocalVer) - 已是最新（每月后台检测 · 已在 [S] 中关闭）" }
         Write-Host "  Deno   : $($script:DenoLocalVer) - $dTxt" -ForegroundColor $(if ($state.DenoPendingUpdate -or $state.DenoAvailableVersion) { 'Yellow' } else { 'Gray' })
         Write-Host "  FFmpeg : $(Format-CompactDate $script:FfmpegLocalVer) - $fTxt" -ForegroundColor $(if ($state.FfmpegPendingUpdate -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' })
-        $aTxt = if (-not $script:Aria2LocalVer) { '未安装（安装后可提速 B 站与泛站点直链下载）' } elseif ($state.UseAria2) { "v$($script:Aria2LocalVer) - 智能多线程已开启（YouTube 自动走原生 10M 防限速）" } else { "v$($script:Aria2LocalVer) - 已在 [S] 中关闭" }
-        Write-Host "  aria2c : $aTxt" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
+        Write-Host "  aria2c : $aTxt" -ForegroundColor $(if ($state.Aria2PendingUpdate -or $state.Aria2AvailableVersion) { 'Yellow' } elseif ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
         Write-Host "------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] 立即检查并更新 yt-dlp"
         Write-Host "  [2] $(if ($state.DenoPendingUpdate) { '取消预约' } else { '预约' }) Deno 在下次启动时自动更新"
         Write-Host "  [3] $(if ($state.FfmpegPendingUpdate) { '取消预约' } else { '预约' }) FFmpeg 在下次启动时自动更新"
-        Write-Host "  [4] 立即检测 Deno & FFmpeg 是否有新版（仅检测不下载）"
-        Write-Host "  [5] 检查并在线更新启动器脚本本身（自动备份可回滚）" -ForegroundColor Green
-        Write-Host "  [6] $(if ($script:Aria2LocalVer) { '重装 / 更新' } else { '安装' }) aria2c 多线程下载加速引擎（约 2.4MB）"
+        if ($script:Aria2LocalVer) {
+            Write-Host "  [4] $(if ($state.Aria2PendingUpdate) { '取消预约' } else { '预约' }) aria2c 在下次启动时自动更新"
+        } else {
+            Write-Host "  [4] 立即安装 aria2c 多线程下载加速引擎（约 2.4MB）"
+        }
+        Write-Host "  [5] 立即检测 Deno / FFmpeg / aria2c 是否有新版（仅检测不下载）"
+        Write-Host "  [6] 检查并在线更新启动器脚本本身（自动备份可回滚）" -ForegroundColor Green
         if ($hasBak) { Write-Host "  [7] 一键回滚启动器到更新前备份 (downloader.ps1.bak)" -ForegroundColor Yellow }
         Write-Host "  [0] 返回主界面"
         Write-Host ""
@@ -5098,9 +5442,20 @@ function Show-UpdateManager($state) {
                 $state.FfmpegPendingUpdate = -not $state.FfmpegPendingUpdate; Save-LauncherState $state
                 Write-Host $(if ($state.FfmpegPendingUpdate) { '[已预约] 下次启动将自动更新 FFmpeg。' } else { '[已取消] 已取消 FFmpeg 更新预约。' }) -ForegroundColor Green
             }
-            '4' { Check-DenoUpdate -state $state -VerboseOutput; Check-FfmpegUpdate -state $state -VerboseOutput }
-            '5' { Invoke-LauncherSelfUpdate -state $state }
-            '6' { [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '组件更新') }
+            '4' {
+                if (-not $script:Aria2LocalVer) {
+                    [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '组件安装')
+                } else {
+                    $state.Aria2PendingUpdate = -not $state.Aria2PendingUpdate; Save-LauncherState $state
+                    Write-Host $(if ($state.Aria2PendingUpdate) { '[已预约] 下次启动将自动更新 aria2c。' } else { '[已取消] 已取消 aria2c 更新预约。' }) -ForegroundColor Green
+                }
+            }
+            '5' {
+                Check-DenoUpdate -state $state -VerboseOutput
+                Check-FfmpegUpdate -state $state -VerboseOutput
+                Check-Aria2Update -state $state -VerboseOutput
+            }
+            '6' { Invoke-LauncherSelfUpdate -state $state }
             '7' {
                 if (-not $hasBak) { Write-Host "未找到本地备份文件 downloader.ps1.bak。" -ForegroundColor Red }
                 elseif (Read-YesNoPrompt '确认将启动器回滚为更新前的备份版本？' $true) {
@@ -5293,7 +5648,7 @@ function Show-StorageSettings($state) {
         Write-Host "  按平台分目录 : $(if ($state.SiteSubfolder) { '已开启（自动归档至 Bilibili / YouTube / Douyin / X_Twitter 等）' } else { '已关闭（全部直接存入根目录）' })" -ForegroundColor $(if ($state.SiteSubfolder) { 'Green' } else { 'Gray' })
         Write-Host "  附带原链快捷 : $(if ($state.SaveUrlShortcut) { '已开启（视频旁生成同名 .url 网页快捷方式，双击直达原视频）' } else { '已关闭（仅保留视频内置元数据）' })" -ForegroundColor $(if ($state.SaveUrlShortcut) { 'Green' } else { 'Gray' })
         Write-Host "  内置视频标签 : 始终开启（原始链接自动写入 MP4/MKV 元数据，压制字幕后也保留）" -ForegroundColor DarkCyan
-        $aStat = if (-not $script:Aria2LocalVer) { '未安装（按 [U] -> [6] 可一键安装，当前用 10M 分块）' } elseif ($state.UseAria2) { "已开启（YouTube 自动走原生 10M 防限速；B站 4 线程 / 其它直链站 8 线程；SOCKS 代理自动回退）" } else { '已关闭（全部使用 yt-dlp 原生 10M 分块下载）' }
+        $aStat = if (-not $script:Aria2LocalVer) { '未安装（按 [U] -> [4] 可一键安装，当前用 10M 分块）' } elseif ($state.UseAria2) { "已开启（YouTube 自动走原生 10M 防限速；B站 4 线程 / 其它直链站 8 线程；SOCKS 代理自动回退）" } else { '已关闭（全部使用 yt-dlp 原生 10M 分块下载）' }
         Write-Host "  多线程加速   : $aStat" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
         Write-Host "--------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] $(if ($state.SiteSubfolder) { '关闭' } else { '开启' }) 按平台自动建立子目录保存"
@@ -5334,9 +5689,11 @@ function Show-StorageSettings($state) {
 }
 
 function Show-Header($state) {
+    Sync-BackgroundMaintenance -state $state -WaitMs 0
     if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
     Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "      yt-dlp 视频下载启动器 $AppVersion (B站 / YouTube / 全站)" -ForegroundColor Cyan
+    $launchTag = if ($state.LauncherAvailableVersion -and $state.LauncherAvailableVersion -ne $AppVersion) { "$AppVersion [新版 $($state.LauncherAvailableVersion)]" } else { $AppVersion }
+    Write-Host "      yt-dlp 视频下载启动器 $launchTag (B站 / YouTube / 全站)" -ForegroundColor Cyan
     Write-Host "============================================================" -ForegroundColor Cyan
     $subTag = if ($state.SiteSubfolder) { '平台分目录:开' } else { '平台分目录:关' }
     $urlTag = if ($state.SaveUrlShortcut) { '.url原链:开' } else { '.url原链:关' }
@@ -5346,8 +5703,9 @@ function Show-Header($state) {
     $sysP = Get-SystemProxyAddress
     $proxyLine = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy } elseif ($sysP) { "自动跟随系统代理 ($sysP)" } else { '跟随系统默认（下载 YouTube 可按 P 手动设置）' }
     Write-Host "  代理设置 : $proxyLine" -ForegroundColor $(if ($state.Proxy) { 'Yellow' } else { 'Gray' })
-    Write-Host "  核心版本 : yt-dlp $($script:VersionStatus)  |  启动自动更新: $(if ($state.AutoUpdate) { '已开启' } else { '已关闭' })" -ForegroundColor Gray
-    $compColor = if ($state.DenoPendingUpdate -or $state.FfmpegPendingUpdate -or $state.DenoAvailableVersion -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' }
+    $coreColor = if ($script:VersionStatus -like '*发现新版*') { 'Yellow' } else { 'Gray' }
+    Write-Host "  核心版本 : yt-dlp $($script:VersionStatus)  |  自动更新: $(if ($state.AutoUpdate) { '后台已开' } else { '已关闭' })" -ForegroundColor $coreColor
+    $compColor = if ($state.DenoPendingUpdate -or $state.FfmpegPendingUpdate -or $state.Aria2PendingUpdate -or $state.DenoAvailableVersion -or $state.FfmpegAvailableVersion -or $state.Aria2AvailableVersion) { 'Yellow' } else { 'Gray' }
     Write-Host "  配套组件 : $(Get-ComponentStatusLine $state)" -ForegroundColor $compColor
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [S] 归档与加速  [U] 更新管理  [P] 代理" -ForegroundColor DarkCyan
@@ -5357,7 +5715,7 @@ function Show-Header($state) {
 }
 
 # ============================================================================
-# Startup Sequence
+# Startup Sequence (Instant Zero-Wait Boot + Non-Blocking Background Checks)
 # ============================================================================
 if (-not [Environment]::Is64BitOperatingSystem) {
     Write-Host "[错误] 检测到当前为 32 位 Windows 系统。本工具依赖的 yt-dlp / Deno / FFmpeg 仅支持 64 位 Windows。" -ForegroundColor Red
@@ -5368,6 +5726,7 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 Clear-OrphanedTempFiles
 $state = Load-LauncherState
 $justBootstrappedYtDlp = Initialize-MissingDependencies -state $state
+$script:YtDlpLocalVer  = Get-LocalYtDlpVersion
 $script:DenoLocalVer   = Get-LocalDenoVersion
 $script:FfmpegLocalVer = Get-LocalFfmpegVersion
 $script:Aria2LocalVer  = Get-LocalAria2Version
@@ -5376,111 +5735,121 @@ if (-not $justBootstrappedYtDlp -and -not $script:Aria2LocalVer -and $state.UseA
     [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '加速引擎')
 }
 
+# Only perform binary upgrades at startup if previously detected / explicitly scheduled by user
+$skipBgYtDlp = $justBootstrappedYtDlp
 if (-not $justBootstrappedYtDlp) {
-    if ($state.AutoUpdate) { Invoke-YtDlpUpdate -state $state -OnStartup }
-    else                   { $script:VersionStatus = "$(Get-LocalYtDlpVersion) (未检查)" }
+    if ($state.AutoUpdate -and $state.YtDlpAvailableVersion -and $state.YtDlpAvailableVersion -ne $script:YtDlpLocalVer) {
+        Write-Host "[自动更新] 正在升级上次后台发现的 yt-dlp 新版 ($($script:YtDlpLocalVer) -> $($state.YtDlpAvailableVersion))..." -ForegroundColor Yellow
+        if (Install-YtDlpBinary $state '自动更新') { $skipBgYtDlp = $true }
+        else { $script:VersionStatus = "$($script:YtDlpLocalVer) (发现新版 $($state.YtDlpAvailableVersion)，下载失败)" }
+    } elseif ($state.AutoUpdate) {
+        $script:VersionStatus = "$($script:YtDlpLocalVer) (后台静默检测中...)"
+    } else {
+        $script:VersionStatus = "$($script:YtDlpLocalVer) (自动更新已关)"
+    }
 }
 
-if ($state.DenoPendingUpdate) { Invoke-DenoInstallUpdate -state $state }
-elseif (Test-CheckIntervalDue $state.DenoLastCheck 7) {
-    Write-Host "正在进行 Deno 每周版本检测..." -ForegroundColor DarkCyan
-    Check-DenoUpdate -state $state
-}
-
+if ($state.DenoPendingUpdate)   { Invoke-DenoInstallUpdate   -state $state }
 if ($state.FfmpegPendingUpdate) { Invoke-FfmpegInstallUpdate -state $state }
-elseif (Test-CheckIntervalDue $state.FfmpegLastCheck 30) {
-    Write-Host "正在进行 FFmpeg 每月版本检测..." -ForegroundColor DarkCyan
-    Check-FfmpegUpdate -state $state
-}
+if ($state.Aria2PendingUpdate)  { [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '预约更新') }
 
-Write-Host "正在核验账号与 Cookie 状态..." -ForegroundColor DarkCyan
-Refresh-AccountStatuses $state
+# Instant local cookie status (zero network blocking!) — live Bilibili verification runs in background
+$script:BiliAccount    = Get-FastLocalBilibiliStatus $state
+$script:YtCookieStatus = Test-YouTubeCookieStatus $state
 
 if (-not $state.GuideShown -or $script:IsFirstRunSession) {
     Show-FirstRunWelcome $state
 }
 
-while ($true) {
-    Show-Header $state
+# Kick off non-blocking background thread for yt-dlp / Deno / FFmpeg / aria2c / launcher checks & Bilibili live verify
+Start-BackgroundMaintenance -state $state -skipYtDlpCheck:$skipBgYtDlp
 
-    $clipParsed = [PSCustomObject]@{ Urls = @(); RawCount = 0; DuplicateCount = 0 }
-    try { $clipParsed = Extract-Urls (Get-Clipboard -Format Text -ErrorAction SilentlyContinue) } catch {}
+try {
+    while ($true) {
+        Show-Header $state
 
-    if ($clipParsed.Urls.Count -eq 1) {
-        Write-Host "检测到剪贴板链接 : $($clipParsed.Urls[0])" -ForegroundColor Green
-        $userInput = (Read-Host "直接回车使用剪贴板链接，或粘贴新链接 / 输入快捷命令").Trim()
-        if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = $clipParsed.Urls[0] }
-    } elseif ($clipParsed.Urls.Count -gt 1) {
-        Write-Host "检测到剪贴板包含 $($clipParsed.Urls.Count) 个不同链接（支持批量下载）" -ForegroundColor Green
-        $userInput = (Read-Host "直接回车进入批量下载，或粘贴新链接 / 输入快捷命令").Trim()
-        if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = ($clipParsed.Urls -join ' ') }
-    } else {
-        $userInput = (Read-Host "请粘贴视频链接（支持分享文案、防重复粘贴及多链接批量粘贴），或输入快捷命令").Trim()
-    }
+        $clipParsed = [PSCustomObject]@{ Urls = @(); RawCount = 0; DuplicateCount = 0 }
+        try { $clipParsed = Extract-Urls (Get-Clipboard -Format Text -ErrorAction SilentlyContinue) } catch {}
 
-    if ([string]::IsNullOrWhiteSpace($userInput)) { continue }
-
-    switch -Regex ($userInput) {
-        '^[qQ]$' { exit 0 }
-        '^[hH\?]$' { Show-BeginnerGuide -state $state; continue }
-        '^[kK]$' { Show-CookieManager -state $state; continue }
-        '^[sS]$' { Show-StorageSettings -state $state; continue }
-        '^[uU]$' { Show-UpdateManager -state $state; continue }
-        '^[oO]$' {
-            if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
-            Start-Process explorer.exe $state.DownloadDir
-            continue
+        if ($clipParsed.Urls.Count -eq 1) {
+            Write-Host "检测到剪贴板链接 : $($clipParsed.Urls[0])" -ForegroundColor Green
+            $userInput = (Read-Host "直接回车使用剪贴板链接，或粘贴新链接 / 输入快捷命令").Trim()
+            if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = $clipParsed.Urls[0] }
+        } elseif ($clipParsed.Urls.Count -gt 1) {
+            Write-Host "检测到剪贴板包含 $($clipParsed.Urls.Count) 个不同链接（支持批量下载）" -ForegroundColor Green
+            $userInput = (Read-Host "直接回车进入批量下载，或粘贴新链接 / 输入快捷命令").Trim()
+            if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = ($clipParsed.Urls -join ' ') }
+        } else {
+            $userInput = (Read-Host "请粘贴视频链接（支持分享文案、防重复粘贴及多链接批量粘贴），或输入快捷命令").Trim()
         }
-        '^[dD]$' {
-            Write-Host "`n当前下载目录: $($state.DownloadDir)" -ForegroundColor Cyan
-            $newDir = (Read-Host "输入新的下载目录（留空取消）").Trim().Trim('"')
-            if (-not [string]::IsNullOrWhiteSpace($newDir)) {
-                $state.DownloadDir = $newDir; Save-LauncherState $state
-                Write-Host "已更新下载目录为: $newDir" -ForegroundColor Green
-                Start-Sleep -Milliseconds 700
+
+        if ([string]::IsNullOrWhiteSpace($userInput)) { continue }
+
+        switch -Regex ($userInput) {
+            '^[qQ]$' { break }
+            '^[hH\?]$' { Show-BeginnerGuide -state $state; continue }
+            '^[kK]$' { Show-CookieManager -state $state; continue }
+            '^[sS]$' { Show-StorageSettings -state $state; continue }
+            '^[uU]$' { Show-UpdateManager -state $state; continue }
+            '^[oO]$' {
+                if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
+                Start-Process explorer.exe $state.DownloadDir
+                continue
             }
-            continue
-        }
-        '^[pP]$' {
-            Write-Host "`n当前代理: $(if ($state.Proxy) { $state.Proxy } else { '跟随系统默认' })" -ForegroundColor Cyan
-            Write-Host "示例: http://127.0.0.1:7890 或 socks5://127.0.0.1:10808（输入 clear 清除代理）" -ForegroundColor Gray
-            $newProxy = (Read-Host "请输入代理地址（留空取消）").Trim()
-            if ($newProxy -ieq 'clear' -or $newProxy -ieq 'off') {
-                $state.Proxy = ''; Save-LauncherState $state
-                Write-Host "已清除自定义代理，恢复跟随系统默认。" -ForegroundColor Green
-                Start-Sleep -Milliseconds 700
-            } elseif (-not [string]::IsNullOrWhiteSpace($newProxy)) {
-                $state.Proxy = $newProxy; Save-LauncherState $state
-                Write-Host "已保存代理: $newProxy" -ForegroundColor Green
-                Start-Sleep -Milliseconds 700
-            }
-            continue
-        }
-        '^[aA]$' {
-            $state.AutoUpdate = -not $state.AutoUpdate; Save-LauncherState $state
-            Write-Host "`n启动自动更新：$(if ($state.AutoUpdate) { '已开启' } else { '已关闭' })" -ForegroundColor Green
-            Start-Sleep -Milliseconds 700
-            continue
-        }
-        '^[lL]$' {
-            New-DesktopShortcut | Out-Null
-            Start-Sleep -Milliseconds 900
-            continue
-        }
-        '^[cC]$' { Start-Process notepad.exe $ConfFile; continue }
-        default {
-            $parsedInput = Extract-Urls $userInput
-            if ($parsedInput.Urls.Count -eq 1) {
-                if ($parsedInput.DuplicateCount -gt 0) {
-                    Write-Host "`n[去重] 检测到重复粘贴了 $($parsedInput.RawCount) 次相同链接，已自动合并为 1 条。" -ForegroundColor DarkYellow
+            '^[dD]$' {
+                Write-Host "`n当前下载目录: $($state.DownloadDir)" -ForegroundColor Cyan
+                $newDir = (Read-Host "输入新的下载目录（留空取消）").Trim().Trim('"')
+                if (-not [string]::IsNullOrWhiteSpace($newDir)) {
+                    $state.DownloadDir = $newDir; Save-LauncherState $state
+                    Write-Host "已更新下载目录为: $newDir" -ForegroundColor Green
+                    Start-Sleep -Milliseconds 700
                 }
-                Invoke-Download -url $parsedInput.Urls[0] -state $state
-            } elseif ($parsedInput.Urls.Count -gt 1) {
-                Invoke-BatchDownload -urls $parsedInput.Urls -state $state -duplicateCount $parsedInput.DuplicateCount
-            } else {
-                Write-Host "`n未识别到有效链接或快捷命令，请重新输入。" -ForegroundColor Red
+                continue
+            }
+            '^[pP]$' {
+                Write-Host "`n当前代理: $(if ($state.Proxy) { $state.Proxy } else { '跟随系统默认' })" -ForegroundColor Cyan
+                Write-Host "示例: http://127.0.0.1:7890 或 socks5://127.0.0.1:10808（输入 clear 清除代理）" -ForegroundColor Gray
+                $newProxy = (Read-Host "请输入代理地址（留空取消）").Trim()
+                if ($newProxy -ieq 'clear' -or $newProxy -ieq 'off') {
+                    $state.Proxy = ''; Save-LauncherState $state
+                    Write-Host "已清除自定义代理，恢复跟随系统默认。" -ForegroundColor Green
+                    Start-Sleep -Milliseconds 700
+                } elseif (-not [string]::IsNullOrWhiteSpace($newProxy)) {
+                    $state.Proxy = $newProxy; Save-LauncherState $state
+                    Write-Host "已保存代理: $newProxy" -ForegroundColor Green
+                    Start-Sleep -Milliseconds 700
+                }
+                continue
+            }
+            '^[aA]$' {
+                $state.AutoUpdate = -not $state.AutoUpdate; Save-LauncherState $state
+                Write-Host "`n启动自动更新：$(if ($state.AutoUpdate) { '已开启' } else { '已关闭' })" -ForegroundColor Green
+                Start-Sleep -Milliseconds 700
+                continue
+            }
+            '^[lL]$' {
+                New-DesktopShortcut | Out-Null
                 Start-Sleep -Milliseconds 900
+                continue
+            }
+            '^[cC]$' { Start-Process notepad.exe $ConfFile; continue }
+            default {
+                $parsedInput = Extract-Urls $userInput
+                if ($parsedInput.Urls.Count -eq 1) {
+                    if ($parsedInput.DuplicateCount -gt 0) {
+                        Write-Host "`n[去重] 检测到重复粘贴了 $($parsedInput.RawCount) 次相同链接，已自动合并为 1 条。" -ForegroundColor DarkYellow
+                    }
+                    Invoke-Download -url $parsedInput.Urls[0] -state $state
+                } elseif ($parsedInput.Urls.Count -gt 1) {
+                    Invoke-BatchDownload -urls $parsedInput.Urls -state $state -duplicateCount $parsedInput.DuplicateCount
+                } else {
+                    Write-Host "`n未识别到有效链接或快捷命令，请重新输入。" -ForegroundColor Red
+                    Start-Sleep -Milliseconds 900
+                }
             }
         }
+        if ($userInput -match '^[qQ]$') { break }
     }
+} finally {
+    Stop-BackgroundMaintenance
 }
