@@ -8,6 +8,12 @@
 
 ---
 
+## [v1.4.2] - 2026-12-25
+- **按站点智能下载引擎分流（解决 YouTube 走 `aria2c` 触发反爬限速变慢问题）**：实测发现 Google `googlevideo.com` CDN 会对 `aria2c` 的并发 `HTTP Range:` 请求触发每连接 ~50 KiB/s 硬限速（实测慢至 `187–454 KiB/s`），而同节点下 `yt-dlp` 原生 + `10M` 分块可稳跑 **`20–25 MiB/s`**。现已改为自动智能分流：
+  - **YouTube**：自动走 `yt-dlp` 原生引擎 + `--http-chunk-size 10M`（规避 `aria2c` 反爬限速，拉满带宽）；
+  - **Bilibili**：自动走 `aria2c` 4 线程加速（实测稳跑 25 MiB/s，防风控）；
+  - **其它直链站（Douyin / X / Vimeo 等）**：自动走 `aria2c` 8 线程加速（双路并发池降为 4 线程，SOCKS 代理自动回退原生 10M）。
+
 ## [v1.4.1] - 2026-12-25
 - **修复启用字幕压制时跳过压制且未生成 `.url` 原链的严重 Bug**：修复 PowerShell 5.1 对单元素数组自动解包导致 `Read-DownloadedEntries` 单条结果 `.Count` 为 `$null` 的缺陷，覆盖单视频工作台与批量工作台双链路，确保下载完成后可靠触发字幕压制并生成同名 `.url` 网页快捷方式。
 - **全量排查同类单元素解包隐患**：同步加固 `Get-AvailableSubtitleTracks`（单条字幕视频）、`Get-AvailableEncoders`（纯 CPU 无独显电脑）、`Parse-RangeExpression`（单集范围输入）与单扩展名弹幕过滤处的 `@(...)` 数组包装，并新增文件未定位时的显式警告与 `.url` 兜底写入。

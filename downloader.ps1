@@ -6,13 +6,13 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.4.1 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.4.2 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
-$AppVersion         = 'v1.4.1'
+$AppVersion         = 'v1.4.2'
 $AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
@@ -2104,7 +2104,11 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [st
     if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
 
     $aria2Active = $false; $aria2Conn = 0; $aria2Note = 'yt-dlp 原生 10M 分块'
-    if ($state.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
+    if ($site -eq 'YouTube') {
+        # Google googlevideo.com throttles parallel HTTP Range headers from aria2c down to ~50 KiB/s/conn;
+        # yt-dlp native + 10M chunking consistently sustains 20-25 MiB/s on the same edge.
+        $aria2Note = 'yt-dlp 原生 10M 分块（YouTube 自动规避 aria2c 限速）'
+    } elseif ($state.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
         $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
         $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
         if ($effProxy -match '(?i)^socks') {
@@ -5071,7 +5075,7 @@ function Show-UpdateManager($state) {
         $fTxt = if ($state.FfmpegPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.FfmpegAvailableVersion) { "有新版 $(Format-CompactDate $state.FfmpegAvailableVersion)（未预约）" } else { '已是最新（每月检测一次）' }
         Write-Host "  Deno   : $($script:DenoLocalVer) - $dTxt" -ForegroundColor $(if ($state.DenoPendingUpdate -or $state.DenoAvailableVersion) { 'Yellow' } else { 'Gray' })
         Write-Host "  FFmpeg : $(Format-CompactDate $script:FfmpegLocalVer) - $fTxt" -ForegroundColor $(if ($state.FfmpegPendingUpdate -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' })
-        $aTxt = if (-not $script:Aria2LocalVer) { '未安装（安装后可显著提速 YouTube 等直链下载）' } elseif ($state.UseAria2) { "v$($script:Aria2LocalVer) - 多线程加速已开启" } else { "v$($script:Aria2LocalVer) - 已在 [S] 中关闭" }
+        $aTxt = if (-not $script:Aria2LocalVer) { '未安装（安装后可提速 B 站与泛站点直链下载）' } elseif ($state.UseAria2) { "v$($script:Aria2LocalVer) - 智能多线程已开启（YouTube 自动走原生 10M 防限速）" } else { "v$($script:Aria2LocalVer) - 已在 [S] 中关闭" }
         Write-Host "  aria2c : $aTxt" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
         Write-Host "------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] 立即检查并更新 yt-dlp"
@@ -5169,7 +5173,7 @@ function Show-DeviceDiagnostics($state) {
     $ariaDiag = if (-not $script:Aria2LocalVer) { 'aria2c 未安装（使用 yt-dlp 原生 10M 分块，可在 [U] 安装）' }
         elseif (-not $state.UseAria2)           { "aria2c $($script:Aria2LocalVer) 已关闭（可在 [S] 重新开启）" }
         elseif ($effProxyDiag -match '(?i)^socks') { "aria2c $($script:Aria2LocalVer)（当前 SOCKS 代理将自动回退原生 10M 分块）" }
-        else                                    { "aria2c $($script:Aria2LocalVer) 多线程加速已启用（单任务 8 线程 / B站 4 线程 + 10M 分块）" }
+        else                                    { "智能分流（YouTube 自动原生 10M 防限速 | B站 aria2c 4线程 | 其它直链站 8线程）" }
     Write-Host "  下载引擎 : $ariaDiag" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
 
     try {
@@ -5289,7 +5293,7 @@ function Show-StorageSettings($state) {
         Write-Host "  按平台分目录 : $(if ($state.SiteSubfolder) { '已开启（自动归档至 Bilibili / YouTube / Douyin / X_Twitter 等）' } else { '已关闭（全部直接存入根目录）' })" -ForegroundColor $(if ($state.SiteSubfolder) { 'Green' } else { 'Gray' })
         Write-Host "  附带原链快捷 : $(if ($state.SaveUrlShortcut) { '已开启（视频旁生成同名 .url 网页快捷方式，双击直达原视频）' } else { '已关闭（仅保留视频内置元数据）' })" -ForegroundColor $(if ($state.SaveUrlShortcut) { 'Green' } else { 'Gray' })
         Write-Host "  内置视频标签 : 始终开启（原始链接自动写入 MP4/MKV 元数据，压制字幕后也保留）" -ForegroundColor DarkCyan
-        $aStat = if (-not $script:Aria2LocalVer) { '未安装（按 [U] -> [6] 可一键安装，当前用 10M 分块）' } elseif ($state.UseAria2) { "已开启（aria2c $($script:Aria2LocalVer) 单任务 8 线程 / B站 4 线程 + 10M 分块；SOCKS 代理自动回退）" } else { '已关闭（仅使用 yt-dlp 原生 10M 分块下载）' }
+        $aStat = if (-not $script:Aria2LocalVer) { '未安装（按 [U] -> [6] 可一键安装，当前用 10M 分块）' } elseif ($state.UseAria2) { "已开启（YouTube 自动走原生 10M 防限速；B站 4 线程 / 其它直链站 8 线程；SOCKS 代理自动回退）" } else { '已关闭（全部使用 yt-dlp 原生 10M 分块下载）' }
         Write-Host "  多线程加速   : $aStat" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
         Write-Host "--------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] $(if ($state.SiteSubfolder) { '关闭' } else { '开启' }) 按平台自动建立子目录保存"
