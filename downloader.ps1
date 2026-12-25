@@ -6,13 +6,13 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.4.0 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.4.1 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
-$AppVersion         = 'v1.4.0'
+$AppVersion         = 'v1.4.1'
 $AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
@@ -1298,7 +1298,7 @@ function Get-AvailableSubtitleTracks($infoJson) {
             if ($code -ieq 'danmaku' -or $code -ieq 'live_chat') { continue }
             $fmts = @($prop.Value)
             $exts = @($fmts | ForEach-Object { [string]$_.ext } | Where-Object { $_ })
-            if ($exts.Count -gt 0 -and ($exts | Where-Object { $_ -notin @('xml', 'live_chat') }).Count -eq 0) { continue }
+            if ($exts.Count -gt 0 -and @($exts | Where-Object { $_ -notin @('xml', 'live_chat') }).Count -eq 0) { continue }
             $rawName = ''
             foreach ($f in $fmts) { if ($f.name) { $rawName = [string]$f.name; break } }
             $label = Get-SubtitleLangLabel $code $rawName
@@ -1571,7 +1571,7 @@ function Get-EncoderFfmpegArgs([string]$encoderId, [int]$qualityTier, [switch]$S
 
 function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTitle, [string]$site, $state) {
     Initialize-WinForms
-    $encoders  = Get-AvailableEncoders
+    $encoders  = @(Get-AvailableEncoders)
     $isMultiP  = ($entries -and $entries.Count -gt 1)
     $epTotal   = if ($isMultiP) { $entries.Count } else { 1 }
     $hasSubs   = ($tracks -and $tracks.Count -gt 0)
@@ -2023,7 +2023,7 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $btnEpNone.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $false } }; & $refreshAll })
         $btnEpInv.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = -not ([bool]$r.Cells[0].Value) } }; & $refreshAll })
         $btnRange.Add_Click({
-            $picked = Parse-RangeExpression $txtRange.Text $epTotal
+            $picked = @(Parse-RangeExpression $txtRange.Text $epTotal)
             if ($picked.Count -eq 0) {
                 [System.Windows.Forms.MessageBox]::Show("请输入有效范围，例如：1-5,8,10-12（1 ~ $epTotal）", "提示", 'OK', 'Information') | Out-Null
                 return
@@ -3143,7 +3143,7 @@ function Invoke-BurnSubtitleOnVideo(
     $outExt   = if ($choice.HardBurn) { '.mp4' } else { '.mkv' }
     $outFile  = Join-Path $outDir "$outBase [$tag]$outExt"
 
-    $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { (Get-AvailableEncoders)[0] }
+    $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { @(Get-AvailableEncoders)[0] }
     $audInfo  = Get-AudioArgsForVideo $videoPath
     $audioArgs = $audInfo.Args
     $audioNote = $audInfo.Note
@@ -3241,7 +3241,7 @@ function Invoke-BurnSubtitleOnVideo(
 #     & 2-Way Parallel Pure Download Pool
 # ============================================================================
 function New-BurnPipeline($choice, [int]$longThresholdSec = 1800, $State = $null) {
-    $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { (Get-AvailableEncoders)[0] }
+    $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { @(Get-AvailableEncoders)[0] }
     $maxSlots = if ($choice.HardBurn -and (Test-SupportsDualSegmentBurn $encObj)) { 2 } else { 1 }
     return [PSCustomObject]@{
         Choice           = $choice
@@ -3660,7 +3660,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
     }
 
     $parsed = Parse-MediaFormats $detailInfo
-    $tracks = Get-AvailableSubtitleTracks $detailInfo
+    $tracks = @(Get-AvailableSubtitleTracks $detailInfo)
     if ($parsed.Videos.Count -eq 0 -and $parsed.Audios.Count -eq 0) {
         Write-Host "[提示] 未解析到独立流，将使用默认最佳画质直接下载。" -ForegroundColor Yellow
         $recFile = Join-Path $BaseDir ("_dl_rec_{0}.txt" -f $PID)
@@ -3849,7 +3849,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     continue
                 }
                 if ($willBurn) {
-                    $entriesDl = Read-DownloadedEntries $pathRecord $url
+                    $entriesDl = @(Read-DownloadedEntries $pathRecord $url)
                     $lastEnt   = if ($entriesDl.Count -gt 0) { $entriesDl[$entriesDl.Count - 1] } else { $null }
                     if ($lastEnt) {
                         $doneBurnOps++
@@ -3863,6 +3863,9 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                                 $allOk = $false
                             }
                         }
+                    } else {
+                        Write-Host "[警告] 未定位到已下载的视频文件，已跳过字幕压制。" -ForegroundColor Yellow
+                        Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $url -state $state
                     }
                 } else {
                     Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $url -state $state
@@ -4235,7 +4238,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
 
 function Show-BatchStudioGui([string[]]$urls, $state) {
     Initialize-WinForms
-    $encoders = Get-AvailableEncoders
+    $encoders = @(Get-AvailableEncoders)
     $total    = $urls.Count
 
     $form = New-StyledForm "批量可视化下载工作台（共 $total 个链接）" 1180 820 960 680
@@ -4795,7 +4798,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             HardBurn      = $true
             FontScale     = 1.0
             QualityTier   = 0
-            EncoderObj    = (Get-AvailableEncoders)[0]
+            EncoderObj    = @(Get-AvailableEncoders)[0]
             DeleteRaw     = $true
             KeepAss       = $false
             WriteExtraSub = $false
@@ -4901,7 +4904,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                     if ($script:CancelRequested) { break }
                     if ($subInfo) {
                         if (-not $subInfo.formats -and $subInfo.entries -and $subInfo.entries.Count -gt 0) { $subInfo = $subInfo.entries[0] }
-                        $avail = Get-AvailableSubtitleTracks $subInfo
+                        $avail = @(Get-AvailableSubtitleTracks $subInfo)
                         $pTrack = Find-BestTrackByLangGroup $avail $cfg.PrimaryLang
                         $sTrack = if ($cfg.SecondaryLang) { Find-BestTrackByLangGroup $avail $cfg.SecondaryLang } else { $null }
                         if ($sTrack -and $pTrack -and $sTrack.Code -eq $pTrack.Code -and $sTrack.Source -eq $pTrack.Source) { $sTrack = $null }
@@ -4946,7 +4949,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $submittedToPipe = $false
                 if ($itemOk) {
                     if ($doSubHere -and $priSrt) {
-                        $ents    = Read-DownloadedEntries $pathRecord $u
+                        $ents    = @(Read-DownloadedEntries $pathRecord $u)
                         $lastEnt = if ($ents.Count -gt 0) { $ents[$ents.Count - 1] } else { $null }
                         if ($lastEnt) {
                             if ($burnPipe) {
@@ -4958,6 +4961,9 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                                 $itemOk = Invoke-BurnSubtitleOnVideo -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -choice $cfg -workDir $workDir -SourceUrl $lastEnt.SourceUrl -State $state
                                 if ($script:CancelRequested) { break }
                             }
+                        } else {
+                            Write-Host "[警告] 未定位到已下载的视频文件，已跳过字幕压制。" -ForegroundColor Yellow
+                            Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $u -state $state
                         }
                     } else {
                         Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $u -state $state
@@ -5144,7 +5150,7 @@ function Show-DeviceDiagnostics($state) {
     Write-Host "  操作系统 : $osVer ($(if ($is64) { '64位 · 正常' } else { '32位 · 不兼容!' }))" -ForegroundColor $(if ($is64) { 'Green' } else { 'Red' })
     Write-Host "  逻辑核心 : $([Environment]::ProcessorCount) 线程" -ForegroundColor White
 
-    $encs = Get-AvailableEncoders
+    $encs = @(Get-AvailableEncoders)
     Write-Host "  字幕硬压 : 已自动适配以下加速引擎（排名越靠前越快）：" -ForegroundColor White
     for ($i = 0; $i -lt $encs.Count; $i++) {
         $tag = if ($i -eq 0) { '[默认首选]' } else { '[备选]' }
