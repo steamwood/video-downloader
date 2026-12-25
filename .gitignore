@@ -7,7 +7,11 @@ _runtime_cookies_*
 launcher.json
 _sub_work_*
 _dl_work_*
+_dl_rec_*
+_run_work_*
 _tmp_*
+*.bak
+*.new
 
 # Large third-party binaries (auto-bootstrapped on first run)
 *.exe

@@ -6,12 +6,14 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.3.2 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
+$AppVersion         = 'v1.3.2'
+$AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
 $DenoExe            = Join-Path $BaseDir 'deno.exe'
@@ -4776,10 +4778,57 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
 # ============================================================================
 # 9. Interactive Menus & Main Loop
 # ============================================================================
+function Invoke-LauncherSelfUpdate($state) {
+    Write-Host "`n正在检查启动器最新版本（当前: $AppVersion）..." -ForegroundColor Cyan
+    $cArgs = New-CurlArgs $state @('-sI', '-L', '--max-time', '8', '-o', 'NUL', '-w', '%{url_effective}', "https://github.com/$AppRepo/releases/latest")
+    $effUrl = (& curl.exe @cArgs 2>$null) -join ''
+    if ($effUrl -notmatch '/releases/tag/([^/\s]+)$') {
+        Write-Host "[提示] 无法连接 GitHub 检查启动器更新（网络受限可按 P 配置代理）。" -ForegroundColor Yellow
+        return
+    }
+    $remoteTag = $Matches[1].Trim()
+    if ($remoteTag -eq $AppVersion) {
+        Write-Host "[最新] 启动器已是最新版本 ($AppVersion)。" -ForegroundColor Green
+        return
+    }
+    Write-Host "[发现新版启动器] $AppVersion -> $remoteTag" -ForegroundColor Yellow
+    if (-not (Read-YesNoPrompt "是否立即在线更新启动器至 $remoteTag？（旧版将自动备份为 downloader.ps1.bak）" $true)) { return }
+
+    $tmpPs  = Join-Path $BaseDir 'downloader.ps1.new'
+    $bakPs  = Join-Path $BaseDir 'downloader.ps1.bak'
+    $curPs  = Join-Path $BaseDir 'downloader.ps1'
+    $rawUrl = "https://raw.githubusercontent.com/$AppRepo/$remoteTag/downloader.ps1"
+    if (-not (Invoke-GitHubDownload $state $rawUrl $tmpPs 10)) {
+        if (Test-Path -LiteralPath $tmpPs) { Remove-Item -LiteralPath $tmpPs -Force -ErrorAction SilentlyContinue }
+        Write-Host "[失败] 下载新版启动器失败，请检查网络或代理。" -ForegroundColor Red
+        return
+    }
+    # Validate syntax with PowerShell 5.1 AST before touching the live script!
+    $t = $null; $e = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($tmpPs, [ref]$t, [ref]$e)
+    if ($e.Count -gt 0 -or (Get-Item -LiteralPath $tmpPs).Length -lt 50000) {
+        Remove-Item -LiteralPath $tmpPs -Force -ErrorAction SilentlyContinue
+        Write-Host "[失败] 下载的文件完整性或语法校验未通过，已中止升级。" -ForegroundColor Red
+        return
+    }
+    try {
+        Copy-Item -LiteralPath $curPs -Destination $bakPs -Force
+        Move-Item -LiteralPath $tmpPs -Destination $curPs -Force
+        Write-Host "[完成] 启动器已升级至 $remoteTag（旧版已备份至 downloader.ps1.bak）！" -ForegroundColor Green
+        Write-Host "请关闭并重新打开启动器以生效。" -ForegroundColor Yellow
+    } catch {
+        Write-Host "[失败] 替换脚本失败: $_" -ForegroundColor Red
+        if (Test-Path -LiteralPath $tmpPs) { Remove-Item -LiteralPath $tmpPs -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Show-UpdateManager($state) {
     while ($true) {
+        $bakPs = Join-Path $BaseDir 'downloader.ps1.bak'
+        $hasBak = Test-Path -LiteralPath $bakPs
         Write-Host ""
         Write-Host "================ 更新管理 ================" -ForegroundColor Cyan
+        Write-Host "  启动器 : $AppVersion  (GitHub: $AppRepo)" -ForegroundColor Cyan
         Write-Host "  yt-dlp : $($script:VersionStatus)" -ForegroundColor White
         $dTxt = if ($state.DenoPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.DenoAvailableVersion) { "有新版 $($state.DenoAvailableVersion)（未预约）" } else { '已是最新（每周检测一次）' }
         $fTxt = if ($state.FfmpegPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.FfmpegAvailableVersion) { "有新版 $(Format-CompactDate $state.FfmpegAvailableVersion)（未预约）" } else { '已是最新（每月检测一次）' }
@@ -4790,10 +4839,12 @@ function Show-UpdateManager($state) {
         Write-Host "  [2] $(if ($state.DenoPendingUpdate) { '取消预约' } else { '预约' }) Deno 在下次启动时自动更新"
         Write-Host "  [3] $(if ($state.FfmpegPendingUpdate) { '取消预约' } else { '预约' }) FFmpeg 在下次启动时自动更新"
         Write-Host "  [4] 立即检测 Deno & FFmpeg 是否有新版（仅检测不下载）"
+        Write-Host "  [5] 检查并在线更新启动器脚本本身（自动备份可回滚）" -ForegroundColor Green
+        if ($hasBak) { Write-Host "  [6] 一键回滚启动器到更新前备份 (downloader.ps1.bak)" -ForegroundColor Yellow }
         Write-Host "  [0] 返回主界面"
         Write-Host ""
 
-        switch ((Read-Host "请选择操作 [0-4]").Trim()) {
+        switch ((Read-Host "请选择操作 [0-$(if ($hasBak) { '6' } else { '5' })]").Trim()) {
             '1' { Invoke-YtDlpUpdate -state $state }
             '2' {
                 $state.DenoPendingUpdate = -not $state.DenoPendingUpdate; Save-LauncherState $state
@@ -4804,6 +4855,15 @@ function Show-UpdateManager($state) {
                 Write-Host $(if ($state.FfmpegPendingUpdate) { '[已预约] 下次启动将自动更新 FFmpeg。' } else { '[已取消] 已取消 FFmpeg 更新预约。' }) -ForegroundColor Green
             }
             '4' { Check-DenoUpdate -state $state -VerboseOutput; Check-FfmpegUpdate -state $state -VerboseOutput }
+            '5' { Invoke-LauncherSelfUpdate -state $state }
+            '6' {
+                if (-not $hasBak) { Write-Host "未找到本地备份文件 downloader.ps1.bak。" -ForegroundColor Red }
+                elseif (Read-YesNoPrompt '确认将启动器回滚为更新前的备份版本？' $true) {
+                    $curPs = Join-Path $BaseDir 'downloader.ps1'
+                    Copy-Item -LiteralPath $bakPs -Destination $curPs -Force
+                    Write-Host "[已回滚] 已恢复至更新前版本，请重启启动器生效！" -ForegroundColor Green
+                }
+            }
             '0' { return }
             ''  { return }
             default { Write-Host "无效选项。" -ForegroundColor Red }
@@ -5015,7 +5075,7 @@ function Show-StorageSettings($state) {
 function Show-Header($state) {
     if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
     Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "         yt-dlp 视频下载启动器 (B站 / YouTube / 全站)" -ForegroundColor Cyan
+    Write-Host "      yt-dlp 视频下载启动器 $AppVersion (B站 / YouTube / 全站)" -ForegroundColor Cyan
     Write-Host "============================================================" -ForegroundColor Cyan
     $subTag = if ($state.SiteSubfolder) { '平台分目录:开' } else { '平台分目录:关' }
     $urlTag = if ($state.SaveUrlShortcut) { '.url原链:开' } else { '.url原链:关' }
