@@ -37,7 +37,7 @@ $script:IsFirstRunSession = (-not (Test-Path -LiteralPath $StateFile))
 
 function Clear-OrphanedTempFiles {
     # Remove leftover runtime cookie copies, subtitle work folders & parallel download folders from previously killed sessions
-    foreach ($item in (Get-ChildItem -LiteralPath $BaseDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_runtime_cookies_|_sub_work_|_dl_work_)(\d+)(_[A-Za-z0-9]+)?(\.txt)?$' })) {
+    foreach ($item in (Get-ChildItem -LiteralPath $BaseDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_runtime_cookies_|_sub_work_|_dl_work_|_dl_rec_)(\d+)(_[A-Za-z0-9]+)?(\.txt)?$' })) {
         $ownerPid = [int]$Matches[2]
         if ($ownerPid -eq $PID) { continue }
         $alive = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
@@ -59,6 +59,8 @@ function Load-LauncherState {
         CookieMode             = 'file'      # 'file' | 'browser'
         CookieBrowser          = 'firefox'   # 'firefox' | 'chrome' | 'edge' | 'brave'
         PreferredEncoder       = ''          # '' (auto best) | 'hevc_nvenc_dual' | 'hevc_nvenc' | 'h264_nvenc' | 'libx264' | ...
+        SiteSubfolder          = $true       # Auto-organize downloads into platform subfolders (Bilibili / YouTube / ...)
+        SaveUrlShortcut        = $true       # Save matching .url web shortcut alongside every downloaded/burned media file
         GuideShown             = $hasExisting
         DenoLastCheck          = ''
         DenoAvailableVersion   = ''
@@ -75,7 +77,7 @@ function Load-LauncherState {
                     $state.$prop = [string]$loaded.$prop
                 }
             }
-            foreach ($prop in @('AutoUpdate', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate')) {
+            foreach ($prop in @('AutoUpdate', 'SiteSubfolder', 'SaveUrlShortcut', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate')) {
                 if ($null -ne $loaded.$prop) { $state.$prop = [bool]$loaded.$prop }
             }
         } catch {}
@@ -138,6 +140,92 @@ function Detect-Site([string]$url) {
     if ($url -match '(?i)(douyin\.com|iesdouyin\.com)') { return 'Douyin' }
     if ($url -match '(?i)(twitter\.com|x\.com)')        { return 'X/Twitter' }
     return '通用站点'
+}
+
+function Get-SiteFolderName([string]$site, [string]$url = '') {
+    switch ($site) {
+        'Bilibili'  { return 'Bilibili' }
+        'YouTube'   { return 'YouTube' }
+        'Douyin'    { return 'Douyin' }
+        'X/Twitter' { return 'X_Twitter' }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($url)) {
+        try {
+            $h = ([System.Uri]::new($url)).Host.ToLowerInvariant()
+            if ($h -like '*tiktok.com')       { return 'TikTok' }
+            if ($h -like '*nicovideo.jp')     { return 'Niconico' }
+            if ($h -like '*vimeo.com')        { return 'Vimeo' }
+            if ($h -like '*twitch.tv')        { return 'Twitch' }
+            if ($h -like '*instagram.com')    { return 'Instagram' }
+            if ($h -like '*weibo.com')        { return 'Weibo' }
+            if ($h -like '*xiaohongshu.com' -or $h -like '*xhslink.com') { return 'Xiaohongshu' }
+            if ($h -like '*facebook.com' -or $h -like '*fb.watch')       { return 'Facebook' }
+            if ($h -like '*acfun.cn')         { return 'AcFun' }
+            if ($h -like '*iqiyi.com')        { return 'iQIYI' }
+            if ($h -like '*v.qq.com')         { return 'TencentVideo' }
+            $cleanHost = ($h -replace '^(www\.|m\.)', '') -replace '[^a-zA-Z0-9\.\-_]', '_'
+            if (-not [string]::IsNullOrWhiteSpace($cleanHost)) { return $cleanHost }
+        } catch {}
+    }
+    return '其他站点'
+}
+
+function Get-EffectiveDownloadDir([string]$site, $state, [string]$url = '', [object]$overrideSiteSubfolder = $null) {
+    $useSub = if ($null -ne $overrideSiteSubfolder) { [bool]$overrideSiteSubfolder } elseif ($state -and $null -ne $state.SiteSubfolder) { [bool]$state.SiteSubfolder } else { $true }
+    $baseOut = if ($state -and -not [string]::IsNullOrWhiteSpace($state.DownloadDir)) { $state.DownloadDir } else { $DefaultDownloadDir }
+    $dir = if ($useSub) { Join-Path $baseOut (Get-SiteFolderName $site $url) } else { $baseOut }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return $dir
+}
+
+function Write-UrlShortcutForMedia([string]$mediaPath, [string]$sourceUrl, $state) {
+    if ($state -and $null -ne $state.SaveUrlShortcut -and -not [bool]$state.SaveUrlShortcut) { return }
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or [string]::IsNullOrWhiteSpace($sourceUrl)) { return }
+    if (-not (Test-Path -LiteralPath $mediaPath)) { return }
+    try {
+        $dir = Split-Path -Parent $mediaPath
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($mediaPath)
+        $urlFile = Join-Path $dir "$base.url"
+        # Windows .url INI shortcuts must NOT have a UTF-8 BOM or Explorer fails to parse [InternetShortcut]
+        $content = "[InternetShortcut]`r`nURL=$($sourceUrl.Trim())`r`n"
+        [System.IO.File]::WriteAllText($urlFile, $content, [System.Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') {
+    $list = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($recordFile) -or -not (Test-Path -LiteralPath $recordFile)) { return @() }
+    foreach ($line in (Get-Content -LiteralPath $recordFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $fp = $line.Trim(); $su = $fallbackUrl
+        $sepIdx = $line.IndexOf('@@URL@@')
+        if ($sepIdx -ge 0) {
+            $fp = $line.Substring(0, $sepIdx).Trim()
+            $uCand = $line.Substring($sepIdx + 7).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($uCand) -and $uCand -ne 'NA') { $su = $uCand }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($fp) -and (Test-Path -LiteralPath $fp)) {
+            $list.Add([PSCustomObject]@{ FilePath = $fp; SourceUrl = $su })
+        }
+    }
+    return @($list)
+}
+
+function Write-UrlShortcutsFromRecord([string]$recordFile, [string]$fallbackUrl, $state) {
+    foreach ($entry in (Read-DownloadedEntries $recordFile $fallbackUrl)) {
+        Write-UrlShortcutForMedia -mediaPath $entry.FilePath -sourceUrl $entry.SourceUrl -state $state
+    }
+}
+
+function Get-FfmpegMetadataArgs([string]$sourceUrl, [int]$metaInputIndex = 0) {
+    $mArgs = [System.Collections.Generic.List[string]]::new()
+    $mArgs.Add('-map_metadata'); $mArgs.Add("$metaInputIndex")
+    if (-not [string]::IsNullOrWhiteSpace($sourceUrl)) {
+        $u = $sourceUrl.Trim()
+        $mArgs.Add('-metadata'); $mArgs.Add("comment=$u")
+        $mArgs.Add('-metadata'); $mArgs.Add("purl=$u")
+    }
+    return $mArgs.ToArray()
 }
 
 function Format-FileSize($bytes) {
@@ -1925,11 +2013,13 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
 # ============================================================================
 # 8. Download Execution Engine (Protected Cookie Copy + Unified Studio Runner)
 # ============================================================================
-function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '') {
+function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [string]$url = '', [object]$overrideSiteSubfolder = $null) {
+    $effectiveDir = Get-EffectiveDownloadDir -site $site -state $state -url $url -overrideSiteSubfolder $overrideSiteSubfolder
     $argsList = [System.Collections.Generic.List[string]]::new()
     $argsList.Add('--encoding');        $argsList.Add('utf-8')
     $argsList.Add('--ffmpeg-location'); $argsList.Add($BaseDir)
-    $argsList.Add('-P');                $argsList.Add($state.DownloadDir)
+    $argsList.Add('--embed-metadata')
+    $argsList.Add('-P');                $argsList.Add($effectiveDir)
     if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $argsList.Add('--proxy'); $argsList.Add($state.Proxy) }
 
     $tempCookie = $null; $cookieLabel = '无'
@@ -1946,7 +2036,7 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '') {
             $cookieLabel = Split-Path -Leaf $srcCookie
         }
     }
-    return [PSCustomObject]@{ BaseArgs = $argsList; TempCookie = $tempCookie; CookieLabel = $cookieLabel }
+    return [PSCustomObject]@{ BaseArgs = $argsList; TempCookie = $tempCookie; CookieLabel = $cookieLabel; EffectiveDownloadDir = $effectiveDir }
 }
 
 function Dispose-YtDlpContext($ctx) {
@@ -2416,7 +2506,9 @@ function Invoke-SplitBurnOnVideo(
     [string]$tag,
     $encObj,
     [string[]]$audioArgs,
-    [string]$audioNote
+    [string]$audioNote,
+    [string]$SourceUrl = '',
+    $State = $null
 ) {
     if ($totalSec -lt 8.0) { return $false }
     $splitDir = Join-Path $workDir 'split_dual'
@@ -2554,12 +2646,14 @@ function Invoke-SplitBurnOnVideo(
         Write-InlineProgressBar -label '双路分段' -percent 100.0 -detailText ("$totalDisp/$totalDisp | 均速 {0:F1}x | 正在无损拼接..." -f $avgSpd) -Completed
         $barActive = $false
 
-        # 4. Lossless concat (UTF-8 without BOM is required by FFmpeg concat demuxer)
+        # 4. Lossless concat + inherit original video metadata & source URL (UTF-8 without BOM required by FFmpeg concat demuxer)
         $concatList = Join-Path $splitDir 'concat_list.txt'
         [System.IO.File]::WriteAllText($concatList, "file 'out_00.mp4'`nfile 'out_01.mp4'`n", [System.Text.UTF8Encoding]::new($false))
+        $catMetaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 1
         Push-Location -LiteralPath $splitDir
         try {
-            & $FfmpegExe -hide_banner -loglevel error -y -f concat -safe 0 -i 'concat_list.txt' -c copy -movflags '+faststart' $outFile 2>$null | Out-Null
+            $catArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', 'concat_list.txt', '-i', $videoPath, '-map', '0:v:0', '-map', '0:a?') + $catMetaArgs + @('-c', 'copy', '-movflags', '+faststart', $outFile)
+            & $FfmpegExe @catArgs 2>$null | Out-Null
             $catExit = $LASTEXITCODE
         } finally { Pop-Location }
 
@@ -2571,8 +2665,11 @@ function Invoke-SplitBurnOnVideo(
         if ($choice.KeepAss -and (Test-Path -LiteralPath (Join-Path $splitDir 'merged.ass'))) {
             Copy-Item -LiteralPath (Join-Path $splitDir 'merged.ass') -Destination (Join-Path $outDir "$outBase [$tag].ass") -Force
         }
+        Write-UrlShortcutForMedia -mediaPath $outFile -sourceUrl $SourceUrl -state $State
         if ($choice.DeleteRaw -and ($videoPath -ne $outFile)) {
             Remove-Item -LiteralPath $videoPath -Force -ErrorAction SilentlyContinue
+        } elseif (-not $choice.DeleteRaw) {
+            Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
         }
         Write-Host ("[双路成片完成] {0}  (总耗时 {1:F1}s，等效 {2:F1}x)" -f $outFile, $sw.Elapsed.TotalSeconds, $avgSpd) -ForegroundColor Green
         return $true
@@ -2592,7 +2689,9 @@ function Invoke-BurnSubtitleOnVideo(
     $choice,
     [string]$workDir,
     [string]$SplitDecision = 'ask',
-    [int]$LongThresholdSec = 1800
+    [int]$LongThresholdSec = 1800,
+    [string]$SourceUrl = '',
+    $State = $null
 ) {
     $dims     = Get-VideoDimensions $videoPath
     $totalSec = Get-VideoDurationSeconds $videoPath
@@ -2619,7 +2718,7 @@ function Invoke-BurnSubtitleOnVideo(
             $useSplit = Read-YesNoPrompt '是否启用「超长视频双路分段并行压制」？' $true
         }
         if ($useSplit) {
-            if (Invoke-SplitBurnOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -totalSec $totalSec -outFile $outFile -outDir $outDir -outBase $outBase -tag $tag -encObj $encObj -audioArgs $audioArgs -audioNote $audioNote) {
+            if (Invoke-SplitBurnOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -totalSec $totalSec -outFile $outFile -outDir $outDir -outBase $outBase -tag $tag -encObj $encObj -audioArgs $audioArgs -audioNote $audioNote -SourceUrl $SourceUrl -State $State) {
                 return $true
             }
             Write-Host "[提示] 分段并行压制未通过，自动回退为标准单路压制..." -ForegroundColor Yellow
@@ -2628,6 +2727,7 @@ function Invoke-BurnSubtitleOnVideo(
 
     $assPath = Join-Path $workDir 'merged.ass'
     Build-MergedAssFile -primarySrt $priSrt -secondarySrt $secSrt -outAssPath $assPath -videoW $dims.Width -videoH $dims.Height -fontScale $choice.FontScale
+    $metaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 0
 
     if ($choice.HardBurn) {
         Write-Host "正在使用 $($encObj.Label) 硬压字幕（$audioNote），请稍候..." -ForegroundColor Cyan
@@ -2660,22 +2760,26 @@ function Invoke-BurnSubtitleOnVideo(
                 }
                 $vArgs  = Get-EncoderFfmpegArgs $curEnc.Id $choice.QualityTier
                 $preIn  = if ($curEnc.IsGpu) { @('-hwaccel', 'auto') } else { @() }
-                $ffArgs = @('-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $curAud + @('-movflags', '+faststart', $outFile)
+                $ffArgs = @('-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $curAud + $metaArgs + @('-movflags', '+faststart', $outFile)
                 $ffExit = Invoke-FfmpegWithProgress -ffArgs $ffArgs -totalSeconds $totalSec -barLabel "$($curEnc.Short)压制"
                 if ($ffExit -eq 0) { break }
             }
         } else {
-            & $FfmpegExe -hide_banner -loglevel warning -y -i $videoPath -i 'merged.ass' -map '0:v:0' -map '0:a?' -map '1:0' -c copy -disposition:s:0 default $outFile | Out-Host
+            $mkvArgs = @('-hide_banner', '-loglevel', 'warning', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $outFile)
+            & $FfmpegExe @mkvArgs | Out-Host
             $ffExit = $LASTEXITCODE
         }
     } finally { Pop-Location }
 
     if ($ffExit -ne 0 -or -not (Test-Path -LiteralPath $outFile)) {
+        Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
         Write-Host "[失败] FFmpeg 压制字幕失败（无字幕原片已保留: $videoPath）。" -ForegroundColor Red
         return $false
     }
     if ($choice.KeepAss) { Copy-Item -LiteralPath $assPath -Destination (Join-Path $outDir "$outBase [$tag].ass") -Force }
+    Write-UrlShortcutForMedia -mediaPath $outFile -sourceUrl $SourceUrl -state $State
     if ($choice.DeleteRaw -and ($videoPath -ne $outFile)) { Remove-Item -LiteralPath $videoPath -Force -ErrorAction SilentlyContinue }
+    elseif (-not $choice.DeleteRaw) { Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State }
     Write-Host "[成片完成] $outFile" -ForegroundColor Green
     return $true
 }
@@ -2684,11 +2788,12 @@ function Invoke-BurnSubtitleOnVideo(
 # 8B. Background Burn Pipeline (Download-While-Burning + Dual-NVENC + Long-Tail Rescue)
 #     & 2-Way Parallel Pure Download Pool
 # ============================================================================
-function New-BurnPipeline($choice, [int]$longThresholdSec = 1800) {
+function New-BurnPipeline($choice, [int]$longThresholdSec = 1800, $State = $null) {
     $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { (Get-AvailableEncoders)[0] }
     $maxSlots = if ($choice.HardBurn -and (Test-SupportsDualSegmentBurn $encObj)) { 2 } else { 1 }
     return [PSCustomObject]@{
         Choice           = $choice
+        State            = $State
         EncoderObj       = $encObj
         MaxSlots         = $maxSlots
         LongThresholdSec = $longThresholdSec
@@ -2716,8 +2821,11 @@ function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
             if ($pipe.Choice.KeepAss -and (Test-Path -LiteralPath $job.AssPath)) {
                 Copy-Item -LiteralPath $job.AssPath -Destination (Join-Path $job.OutDir "$($job.OutBase) [$($job.Tag)].ass") -Force
             }
+            Write-UrlShortcutForMedia -mediaPath $job.OutFile -sourceUrl $job.SourceUrl -state $pipe.State
             if ($pipe.Choice.DeleteRaw -and ($job.VideoPath -ne $job.OutFile)) {
                 Remove-Item -LiteralPath $job.VideoPath -Force -ErrorAction SilentlyContinue
+            } elseif (-not $pipe.Choice.DeleteRaw) {
+                Write-UrlShortcutForMedia -mediaPath $job.VideoPath -sourceUrl $job.SourceUrl -state $pipe.State
             }
             $pipe.CompletedCount++
             Write-Host "[后台成片完成] $($job.Label) -> $($job.OutFile)" -ForegroundColor Green
@@ -2726,7 +2834,7 @@ function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
             Write-Host "[后台回退] $($job.Label) 后台并行压制未通过，转为 CPU 稳健重压..." -ForegroundColor Yellow
             $fallbackChoice = $pipe.Choice.PSObject.Copy()
             $fallbackChoice.EncoderObj = [PSCustomObject]@{ Id = 'libx264'; IsGpu = $false; Label = 'CPU 软件压制 (libx264)'; Short = 'CPU' }
-            $fbOk = Invoke-BurnSubtitleOnVideo -videoPath $job.VideoPath -priSrt $job.PriSrt -secSrt $job.SecSrt -choice $fallbackChoice -workDir $job.SlotDir -SplitDecision 'no'
+            $fbOk = Invoke-BurnSubtitleOnVideo -videoPath $job.VideoPath -priSrt $job.PriSrt -secSrt $job.SecSrt -choice $fallbackChoice -workDir $job.SlotDir -SplitDecision 'no' -SourceUrl $job.SourceUrl -State $pipe.State
             if ($fbOk) { $pipe.CompletedCount++ }
             else       { $pipe.FailedCount++; $pipe.FailedLabels.Add($job.FailKey) }
         }
@@ -2789,7 +2897,8 @@ function Submit-BurnPipelineJob(
     [string]$secSrt,
     [string]$itemLabel,
     [string]$failKey,
-    [int]$remainingAfterThis
+    [int]$remainingAfterThis,
+    [string]$SourceUrl = ''
 ) {
     [void](Poll-BurnPipeline $pipe)
     $totalSec = Get-VideoDurationSeconds $videoPath
@@ -2805,7 +2914,7 @@ function Submit-BurnPipelineJob(
         $pipe.NextJobId++
         New-Item -ItemType Directory -Path $slotDir -Force | Out-Null
         try {
-            $ok = Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $pipe.Choice -workDir $slotDir -SplitDecision 'yes' -LongThresholdSec $pipe.LongThresholdSec
+            $ok = Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $pipe.Choice -workDir $slotDir -SplitDecision 'yes' -LongThresholdSec $pipe.LongThresholdSec -SourceUrl $SourceUrl -State $pipe.State
             if ($ok) { $pipe.CompletedCount++ } else { $pipe.FailedCount++; $pipe.FailedLabels.Add($failKey) }
         } finally {
             if (Test-Path -LiteralPath $slotDir) { Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -2822,7 +2931,7 @@ function Submit-BurnPipelineJob(
         $pipe.NextJobId++
         New-Item -ItemType Directory -Path $slotDir -Force | Out-Null
         try {
-            $ok = Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $pipe.Choice -workDir $slotDir -SplitDecision 'yes' -LongThresholdSec $pipe.LongThresholdSec
+            $ok = Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $pipe.Choice -workDir $slotDir -SplitDecision 'yes' -LongThresholdSec $pipe.LongThresholdSec -SourceUrl $SourceUrl -State $pipe.State
             if ($ok) { $pipe.CompletedCount++ } else { $pipe.FailedCount++; $pipe.FailedLabels.Add($failKey) }
         } finally {
             if (Test-Path -LiteralPath $slotDir) { Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -2853,21 +2962,23 @@ function Submit-BurnPipelineJob(
     $outExt  = if ($pipe.Choice.HardBurn) { '.mp4' } else { '.mkv' }
     $outFile = Join-Path $outDir "$outBase [$tag]$outExt"
     $progPath = Join-Path $slotDir 'prog.txt'
+    $metaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 0
 
     if ($pipe.Choice.HardBurn) {
         $audInfo = Get-AudioArgsForVideo $videoPath
         $singleW = ($pipe.MaxSlots -gt 1)
         $vArgs   = Get-EncoderFfmpegArgs $pipe.EncoderObj.Id $pipe.Choice.QualityTier -SingleEngineWorker:$singleW
         $preIn   = if ($pipe.EncoderObj.IsGpu) { @('-hwaccel', 'auto') } else { @() }
-        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $audInfo.Args + @('-movflags', '+faststart', $outFile)
+        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $audInfo.Args + $metaArgs + @('-movflags', '+faststart', $outFile)
     } else {
-        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0', '-c', 'copy', '-disposition:s:0', 'default', $outFile)
+        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $outFile)
     }
 
     $proc = Start-ManagedProcess $FfmpegExe $ffArgs $slotDir (Join-Path $slotDir 'ff_out.log') (Join-Path $slotDir 'ff_err.log')
     $pipe.ActiveJobs.Add([PSCustomObject]@{
         Label     = $itemLabel
         FailKey   = $failKey
+        SourceUrl = $SourceUrl
         VideoPath = $videoPath
         OutFile   = $outFile
         OutDir    = $outDir
@@ -2942,22 +3053,25 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                 $t = $tasks[$nextIdx]
                 $wId = $nextIdx
                 $nextIdx++
-                $wCtx = New-YtDlpContext -site $t.Site -state $state -workerSuffix "w$wId"
+                $ovSub = if ($null -ne $t.PSObject.Properties['SiteSubfolder']) { $t.SiteSubfolder } else { $null }
+                $wCtx = New-YtDlpContext -site $t.Site -state $state -workerSuffix "w$wId" -url $t.Url -overrideSiteSubfolder $ovSub
                 $wOut = Join-Path $dlRoot "w_${wId}_out.log"
                 $wErr = Join-Path $dlRoot "w_${wId}_err.log"
+                $wRec = Join-Path $dlRoot "w_${wId}_rec.txt"
 
                 $argsList = [System.Collections.Generic.List[string]]::new()
                 $argsList.AddRange([string[]]@(
                     '--newline', '--color', 'never', '--concurrent-fragments', '4', '--progress-delta', '0.25',
                     '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress.status)s|%(progress._speed_str)s|%(info.vcodec)s|%(info.acodec)s',
-                    '--progress-template', 'postprocess:@@POST@@|%(progress.postprocessor)s|%(progress.status)s'
+                    '--progress-template', 'postprocess:@@POST@@|%(progress.postprocessor)s|%(progress.status)s',
+                    '--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $wRec
                 ))
                 $argsList.AddRange($wCtx.BaseArgs)
                 if ($t.ExtraArgs) { $argsList.AddRange([string[]]$t.ExtraArgs) }
                 $argsList.Add($t.Url)
 
                 $proc = Start-ManagedProcess $YtDlpExe $argsList.ToArray() $dlRoot $wOut $wErr
-                $active.Add([PSCustomObject]@{ Task = $t; Ctx = $wCtx; Proc = $proc; OutLog = $wOut; ErrLog = $wErr; MaxPct = 0.0; SawVideo = $false })
+                $active.Add([PSCustomObject]@{ Task = $t; Ctx = $wCtx; Proc = $proc; OutLog = $wOut; ErrLog = $wErr; RecFile = $wRec; MaxPct = 0.0; SawVideo = $false })
                 if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
                 Write-Host "[开始下载] $($t.Label)" -ForegroundColor DarkCyan
             }
@@ -2970,6 +3084,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     $ok = ($w.Proc.ExitCode -eq 0)
                     Dispose-YtDlpContext $w.Ctx
                     if ($ok) {
+                        Write-UrlShortcutsFromRecord -recordFile $w.RecFile -fallbackUrl $w.Task.Url -state $state
                         $okCount++
                         Write-Host "[下载完成] $($w.Task.Label)" -ForegroundColor Green
                     } else {
@@ -3051,8 +3166,17 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
     $tracks = Get-AvailableSubtitleTracks $detailInfo
     if ($parsed.Videos.Count -eq 0 -and $parsed.Audios.Count -eq 0) {
         Write-Host "[提示] 未解析到独立流，将使用默认最佳画质直接下载。" -ForegroundColor Yellow
-        $dl = [System.Collections.Generic.List[string]]::new(); $dl.AddRange($ctx.BaseArgs); $dl.Add($url)
-        return ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
+        $recFile = Join-Path $BaseDir ("_dl_rec_{0}.txt" -f $PID)
+        try {
+            $dl = [System.Collections.Generic.List[string]]::new()
+            $dl.AddRange($ctx.BaseArgs)
+            $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
+            $ok = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
+            if ($ok) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
+            return $ok
+        } finally {
+            if (Test-Path -LiteralPath $recFile) { Remove-Item -LiteralPath $recFile -Force -ErrorAction SilentlyContinue }
+        }
     }
 
     Write-Host "解析完成（$($parsed.Videos.Count) 视频轨 / $($parsed.Audios.Count) 音轨 / $($tracks.Count) 条字幕$(if ($isMultiP) { " / 共 $($entries.Count) P" })），已弹出可视化工作台..." -ForegroundColor Green
@@ -3125,7 +3249,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
         Write-Host "  - 边下边压流水线：下载下一集的同时，后台持续压制已完成的分 P" -ForegroundColor Gray
         Write-Host "  - 智能并行与长尾救援：双 NVENC 并发 2 路；若存在超长分 P（≥30 分钟）自动优化调度并在尾集切分双打" -ForegroundColor Gray
         $useBurnPipe = Read-YesNoPrompt '是否启用「多 P 边下边压 + 智能并行压制」？' $true
-        if ($useBurnPipe) { $burnPipe = New-BurnPipeline -choice $choice }
+        if ($useBurnPipe) { $burnPipe = New-BurnPipeline -choice $choice -State $state }
     } elseif (-not $isMultiEpSelected -and $burnSubs -and $choice.HardBurn) {
         $estDur = if ($detailInfo.duration) { [double]$detailInfo.duration } else { 0.0 }
         if ($estDur -ge 1800 -and (Test-SupportsDualSegmentBurn $choice.EncoderObj)) {
@@ -3208,11 +3332,11 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     $dl.AddRange([string[]]@('-o', '%(title)s [%(id)s-%(format_id)s].%(ext)s'))
                 }
 
-                $pathRecord = $null
-                if ($burnSubs -and -not $job.IsAudioOnly -and $priSrt) {
-                    $pathRecord = Join-Path $workDir "downloaded_path_$j.txt"
-                    $dl.AddRange([string[]]@('--print-to-file', 'after_move:filepath', $pathRecord))
-                }
+                $willBurn   = ($burnSubs -and -not $job.IsAudioOnly -and $priSrt)
+                if (-not (Test-Path -LiteralPath $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
+                $pathRecord = Join-Path $workDir "downloaded_path_$j.txt"
+                if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $pathRecord))
 
                 $dl.Add($url)
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
@@ -3223,19 +3347,22 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     if (-not $job.IsAudioOnly) { $doneBurnOps++ }
                     continue
                 }
-                if ($pathRecord -and (Test-Path -LiteralPath $pathRecord)) {
-                    $videoPath = (Get-Content -LiteralPath $pathRecord -Encoding UTF8 | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Last 1)
-                    if ($videoPath) {
+                if ($willBurn) {
+                    $entriesDl = Read-DownloadedEntries $pathRecord $url
+                    $lastEnt   = if ($entriesDl.Count -gt 0) { $entriesDl[$entriesDl.Count - 1] } else { $null }
+                    if ($lastEnt) {
                         $doneBurnOps++
                         $remAfter = [Math]::Max(0, $totalBurnOps - $doneBurnOps)
                         if ($burnPipe) {
-                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -itemLabel "$($ep.Label) · $($job.Label)" -failKey "$($ep.Label)" -remainingAfterThis $remAfter
+                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -itemLabel "$($ep.Label) · $($job.Label)" -failKey "$($ep.Label)" -remainingAfterThis $remAfter -SourceUrl $lastEnt.SourceUrl
                         } else {
-                            if (-not (Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -SplitDecision $singleSplitDecision)) {
+                            if (-not (Invoke-BurnSubtitleOnVideo -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -SplitDecision $singleSplitDecision -SourceUrl $lastEnt.SourceUrl -State $state)) {
                                 $allOk = $false
                             }
                         }
                     }
+                } else {
+                    Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $url -state $state
                 }
             }
         }
@@ -3254,11 +3381,12 @@ function Invoke-Download([string]$url, $state) {
     $site = Detect-Site $url
     if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
 
-    $ctx = New-YtDlpContext -site $site -state $state
+    $ctx = New-YtDlpContext -site $site -state $state -url $url
     $shouldPause = $false
     try {
         Write-Host ""
         Write-Host "目标站点 : $site" -ForegroundColor Green
+        Write-Host "保存位置 : $($ctx.EffectiveDownloadDir)" -ForegroundColor Gray
         Write-Host "解析链接 : $url" -ForegroundColor White
         $authHint = if ($site -eq 'Bilibili' -and $script:BiliAccount) { " ($($script:BiliAccount.ShortTag))" } else { '' }
         Write-Host "凭据来源 : $($ctx.CookieLabel)$authHint" -ForegroundColor DarkGreen
@@ -3280,24 +3408,31 @@ function Invoke-Download([string]$url, $state) {
         if ($mode -eq '2') {
             $result = Invoke-StudioDownload -url $url -site $site -state $state -ctx $ctx
         } else {
-            $dl = [System.Collections.Generic.List[string]]::new()
-            $dl.AddRange($ctx.BaseArgs)
-            switch ($mode) {
-                '1' { }
-                '3' { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
-                '4' { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
-                '5' { $dl.Add('--no-playlist') }
-                default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
+            $recFile = Join-Path $BaseDir ("_dl_rec_{0}.txt" -f $PID)
+            if (Test-Path -LiteralPath $recFile) { Remove-Item -LiteralPath $recFile -Force -ErrorAction SilentlyContinue }
+            try {
+                $dl = [System.Collections.Generic.List[string]]::new()
+                $dl.AddRange($ctx.BaseArgs)
+                switch ($mode) {
+                    '1' { }
+                    '3' { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
+                    '4' { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                    '5' { $dl.Add('--no-playlist') }
+                    default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
+                }
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
+                Write-Host "`n开始下载..." -ForegroundColor Cyan
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+                $result = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+                if ($result) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
+            } finally {
+                if (Test-Path -LiteralPath $recFile) { Remove-Item -LiteralPath $recFile -Force -ErrorAction SilentlyContinue }
             }
-            $dl.Add($url)
-            Write-Host "`n开始下载..." -ForegroundColor Cyan
-            Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-            $result = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
-            Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
         }
 
         if ($result -eq $true) {
-            Write-Host "[完成] 已保存到: $($state.DownloadDir)" -ForegroundColor Green
+            Write-Host "[完成] 已保存到: $($ctx.EffectiveDownloadDir)" -ForegroundColor Green
         } elseif ($result -eq $false) {
             Write-Host "[失败] 下载未成功完成。" -ForegroundColor Red
             Show-DownloadFailureHint $site $state
@@ -3738,7 +3873,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $qOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $qOpt.Dock = 'Fill'; $qOpt.FlowDirection = 'TopDown'; $qOpt.AutoSize = $true; $qOpt.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 10), 0, 0)
     $chkBatchMp3   = New-Object System.Windows.Forms.CheckBox; $chkBatchMp3.Text   = '纯音频模式自动转为 MP3（最高音质 320k）'; $chkBatchMp3.AutoSize = $true; $chkBatchMp3.Checked = $true; $chkBatchMp3.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
     $chkSkipErr    = New-Object System.Windows.Forms.CheckBox; $chkSkipErr.Text    = '单个链接下载出错时自动跳过并继续下一个（推荐）'; $chkSkipErr.AutoSize = $true; $chkSkipErr.Checked = $true; $chkSkipErr.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
-    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按来源站点自动分子文件夹保存（Bilibili / YouTube / ...）'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按来源平台自动分子文件夹保存（Bilibili / YouTube / Douyin / ...）'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Checked = [bool]$state.SiteSubfolder; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
     $qOpt.Controls.AddRange(@($chkBatchMp3, $chkSkipErr, $chkSiteFolder))
     $qLayout.Controls.Add($qOpt, 0, 2)
 
@@ -4101,7 +4236,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             $u = $urls[$i]; $s = Detect-Site $u
             Write-Host "`n================ [逐个工作台 $($i + 1)/$($urls.Count)] [$s] ================" -ForegroundColor Cyan
             Write-Host "链接: $u" -ForegroundColor White
-            $ctx = New-YtDlpContext -site $s -state $state
+            $ctx = New-YtDlpContext -site $s -state $state -url $u
             try {
                 $r = Invoke-StudioDownload -url $u -site $s -state $state -ctx $ctx
                 if ($r -eq $true) { Write-Host "[完成] 第 $($i + 1) 个链接处理完成。" -ForegroundColor Green }
@@ -4134,7 +4269,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             MergeFormat   = 'mp4'
             NoPlaylist    = $true
             SkipOnError   = $true
-            SiteSubfolder = $false
+            SiteSubfolder = [bool]$state.SiteSubfolder
             SubEnabled    = $false
             PrimaryLang   = ''
             SecondaryLang = ''
@@ -4167,11 +4302,6 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $u = $it.Url; $s = $it.Site
                 $extra = [System.Collections.Generic.List[string]]::new()
                 if ($cfg.NoPlaylist) { $extra.Add('--no-playlist') }
-                if ($cfg.SiteSubfolder) {
-                    $siteDir = Join-Path $state.DownloadDir $s
-                    if (-not (Test-Path -LiteralPath $siteDir)) { New-Item -ItemType Directory -Path $siteDir -Force | Out-Null }
-                    $extra.AddRange([string[]]@('-P', "home:$siteDir"))
-                }
                 if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $extra.AddRange([string[]]@('-f', $it.FormatSpec)) }
                 if ($it.IsAudioOnly -and $it.AudioMp3) {
                     $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
@@ -4180,12 +4310,13 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 }
                 if ($cfg.WriteExtraSub) { $extra.AddRange([string[]]@('--write-subs', '--all-subs')) }
                 $poolTasks.Add([PSCustomObject]@{
-                    Label     = "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]$(if ($it.TrackLabel) { " $($it.TrackLabel)" })"
-                    ShortTag  = "#$($i + 1)"
-                    FailKey   = $u
-                    Site      = $s
-                    Url       = $u
-                    ExtraArgs = $extra.ToArray()
+                    Label         = "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]$(if ($it.TrackLabel) { " $($it.TrackLabel)" })"
+                    ShortTag      = "#$($i + 1)"
+                    FailKey       = $u
+                    Site          = $s
+                    Url           = $u
+                    SiteSubfolder = $cfg.SiteSubfolder
+                    ExtraArgs     = $extra.ToArray()
                 })
             }
             $poolRes = Invoke-ParallelDownloadPool -tasks $poolTasks.ToArray() -state $state -maxWorkers 2 -stopOnError (-not $cfg.SkipOnError)
@@ -4213,7 +4344,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
         Write-Host "  - 边下边压流水线：下载下一个视频的同时，后台并行压制已完成视频" -ForegroundColor Gray
         Write-Host "  - 批量+超长智能仲裁：队列繁忙时整片并发（免切分/零接缝），若最后一条超过 30 分钟且 GPU 有空闲则自动长尾分段双打" -ForegroundColor Gray
         if (Read-YesNoPrompt '是否启用「批量边下边压 + 智能并行压制」？' $true) {
-            $burnPipe = New-BurnPipeline -choice $cfg
+            $burnPipe = New-BurnPipeline -choice $cfg -State $state
         }
     }
 
@@ -4228,7 +4359,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             Write-Host "链接: $u" -ForegroundColor White
             if ($it.TrackLabel) { Write-Host "轨道: $($it.TrackLabel)" -ForegroundColor DarkCyan }
 
-            $ctx = New-YtDlpContext -site $s -state $state
+            $ctx = New-YtDlpContext -site $s -state $state -url $u -overrideSiteSubfolder $cfg.SiteSubfolder
             try {
                 $priSrt = $null; $secSrt = $null
                 $doSubHere = ($cfg.SubEnabled -and -not $it.IsAudioOnly)
@@ -4260,12 +4391,6 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $dl.AddRange($ctx.BaseArgs)
                 if ($cfg.NoPlaylist) { $dl.Add('--no-playlist') }
 
-                if ($cfg.SiteSubfolder) {
-                    $siteDir = Join-Path $state.DownloadDir $s
-                    if (-not (Test-Path -LiteralPath $siteDir)) { New-Item -ItemType Directory -Path $siteDir -Force | Out-Null }
-                    $dl.AddRange([string[]]@('-P', "home:$siteDir"))
-                }
-
                 if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $dl.AddRange([string[]]@('-f', $it.FormatSpec)) }
                 if ($it.IsAudioOnly -and $it.AudioMp3) {
                     $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
@@ -4275,11 +4400,10 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
 
                 if ($cfg.WriteExtraSub) { $dl.AddRange([string[]]@('--write-subs', '--all-subs')) }
 
-                $pathRecord = $null
-                if ($doSubHere -and $priSrt) {
-                    $pathRecord = Join-Path $workDir "batch_path_$i.txt"
-                    $dl.AddRange([string[]]@('--print-to-file', 'after_move:filepath', $pathRecord))
-                }
+                if (-not (Test-Path -LiteralPath $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
+                $pathRecord = Join-Path $workDir "batch_path_$i.txt"
+                if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $pathRecord))
 
                 $dl.Add($u)
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
@@ -4288,16 +4412,21 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
 
                 $itemOk = ($rc -eq 0)
                 $submittedToPipe = $false
-                if ($itemOk -and $pathRecord -and (Test-Path -LiteralPath $pathRecord)) {
-                    $vPath = (Get-Content -LiteralPath $pathRecord -Encoding UTF8 | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Last 1)
-                    if ($vPath) {
-                        if ($burnPipe) {
-                            $remAfter = $cfg.SelectedItems.Count - 1 - $i
-                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -itemLabel "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]" -failKey $u -remainingAfterThis $remAfter
-                            $submittedToPipe = $true
-                        } else {
-                            $itemOk = Invoke-BurnSubtitleOnVideo -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -choice $cfg -workDir $workDir
+                if ($itemOk) {
+                    if ($doSubHere -and $priSrt) {
+                        $ents    = Read-DownloadedEntries $pathRecord $u
+                        $lastEnt = if ($ents.Count -gt 0) { $ents[$ents.Count - 1] } else { $null }
+                        if ($lastEnt) {
+                            if ($burnPipe) {
+                                $remAfter = $cfg.SelectedItems.Count - 1 - $i
+                                Submit-BurnPipelineJob -pipe $burnPipe -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -itemLabel "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]" -failKey $u -remainingAfterThis $remAfter -SourceUrl $lastEnt.SourceUrl
+                                $submittedToPipe = $true
+                            } else {
+                                $itemOk = Invoke-BurnSubtitleOnVideo -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -choice $cfg -workDir $workDir -SourceUrl $lastEnt.SourceUrl -State $state
+                            }
                         }
+                    } else {
+                        Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $u -state $state
                     }
                 }
 
@@ -4536,12 +4665,52 @@ function Show-BeginnerGuide($state) {
     }
 }
 
+function Show-StorageSettings($state) {
+    while ($true) {
+        Write-Host ""
+        Write-Host "================ 归档目录与原始链接设置 ================" -ForegroundColor Cyan
+        Write-Host "  下载根目录   : $($state.DownloadDir)" -ForegroundColor White
+        Write-Host "  按平台分目录 : $(if ($state.SiteSubfolder) { '已开启（自动归档至 Bilibili / YouTube / Douyin / X_Twitter 等）' } else { '已关闭（全部直接存入根目录）' })" -ForegroundColor $(if ($state.SiteSubfolder) { 'Green' } else { 'Gray' })
+        Write-Host "  附带原链快捷 : $(if ($state.SaveUrlShortcut) { '已开启（视频旁生成同名 .url 网页快捷方式，双击直达原视频）' } else { '已关闭（仅保留视频内置元数据）' })" -ForegroundColor $(if ($state.SaveUrlShortcut) { 'Green' } else { 'Gray' })
+        Write-Host "  内置视频标签 : 始终开启（原始链接自动写入 MP4/MKV 元数据，压制字幕后也保留）" -ForegroundColor DarkCyan
+        Write-Host "--------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  [1] $(if ($state.SiteSubfolder) { '关闭' } else { '开启' }) 按平台自动建立子目录保存"
+        Write-Host "  [2] $(if ($state.SaveUrlShortcut) { '关闭' } else { '开启' }) 视频旁生成同名 .url 网页快捷方式"
+        Write-Host "  [3] 更改下载根目录"
+        Write-Host "  [0] 返回主界面"
+        Write-Host ""
+
+        switch ((Read-Host "请选择操作 [0-3]").Trim()) {
+            '1' {
+                $state.SiteSubfolder = -not $state.SiteSubfolder; Save-LauncherState $state
+                Write-Host "按平台自动分子目录：$(if ($state.SiteSubfolder) { '已开启' } else { '已关闭' })" -ForegroundColor Green
+            }
+            '2' {
+                $state.SaveUrlShortcut = -not $state.SaveUrlShortcut; Save-LauncherState $state
+                Write-Host "同名 .url 网页快捷方式：$(if ($state.SaveUrlShortcut) { '已开启' } else { '已关闭' })" -ForegroundColor Green
+            }
+            '3' {
+                $newDir = (Read-Host "输入新的下载根目录（留空取消）").Trim().Trim('"')
+                if (-not [string]::IsNullOrWhiteSpace($newDir)) {
+                    $state.DownloadDir = $newDir; Save-LauncherState $state
+                    Write-Host "已更新下载根目录为: $newDir" -ForegroundColor Green
+                }
+            }
+            '0' { return }
+            ''  { return }
+            default { Write-Host "无效选项。" -ForegroundColor Red }
+        }
+    }
+}
+
 function Show-Header($state) {
     if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host "         yt-dlp 视频下载启动器 (B站 / YouTube / 全站)" -ForegroundColor Cyan
     Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "  下载目录 : $($state.DownloadDir)" -ForegroundColor Gray
+    $subTag = if ($state.SiteSubfolder) { '平台分目录:开' } else { '平台分目录:关' }
+    $urlTag = if ($state.SaveUrlShortcut) { '.url原链:开' } else { '.url原链:关' }
+    Write-Host "  下载目录 : $($state.DownloadDir)  [$subTag | $urlTag]" -ForegroundColor Gray
     Write-Host "  B站账号  : $($script:BiliAccount.Summary)" -ForegroundColor $script:BiliAccount.Color
     Write-Host "  YouTube  : $($script:YtCookieStatus.Summary)" -ForegroundColor $script:YtCookieStatus.Color
     $sysP = Get-SystemProxyAddress
@@ -4551,7 +4720,7 @@ function Show-Header($state) {
     $compColor = if ($state.DenoPendingUpdate -or $state.FfmpegPendingUpdate -or $state.DenoAvailableVersion -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' }
     Write-Host "  配套组件 : $(Get-ComponentStatusLine $state)" -ForegroundColor $compColor
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [U] 更新管理  [P] 代理设置" -ForegroundColor DarkCyan
+    Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [S] 归档与原链  [U] 更新管理  [P] 代理" -ForegroundColor DarkCyan
     Write-Host "             [O] 打开目录  [D] 更改目录  [L] 桌面图标  [A] 自动更新  [C] 配置  [Q] 退出" -ForegroundColor DarkCyan
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ""
@@ -4620,6 +4789,7 @@ while ($true) {
         '^[qQ]$' { exit 0 }
         '^[hH\?]$' { Show-BeginnerGuide -state $state; continue }
         '^[kK]$' { Show-CookieManager -state $state; continue }
+        '^[sS]$' { Show-StorageSettings -state $state; continue }
         '^[uU]$' { Show-UpdateManager -state $state; continue }
         '^[oO]$' {
             if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
