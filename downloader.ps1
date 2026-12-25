@@ -34,10 +34,13 @@ $script:YtCookieStatus    = $null
 $script:AvailableEncoders = $null
 $script:LastBarLen        = 0
 $script:IsFirstRunSession = (-not (Test-Path -LiteralPath $StateFile))
+$script:CancelRequested   = $false
+$script:RunSeq            = 0
+$script:PrevTreatCtrlC    = $false
 
 function Clear-OrphanedTempFiles {
     # Remove leftover runtime cookie copies, subtitle work folders & parallel download folders from previously killed sessions
-    foreach ($item in (Get-ChildItem -LiteralPath $BaseDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_runtime_cookies_|_sub_work_|_dl_work_|_dl_rec_)(\d+)(_[A-Za-z0-9]+)?(\.txt)?$' })) {
+    foreach ($item in (Get-ChildItem -LiteralPath $BaseDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_runtime_cookies_|_sub_work_|_dl_work_|_dl_rec_|_run_work_)(\d+)(_[A-Za-z0-9]+)?(\.txt)?$' })) {
         $ownerPid = [int]$Matches[2]
         if ($ownerPid -eq $PID) { continue }
         $alive = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
@@ -2051,15 +2054,160 @@ function Show-DownloadFailureHint([string]$site, $state) {
     }
 }
 
+function Stop-ProcessTree($proc) {
+    if ($null -eq $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            & taskkill.exe /F /T /PID $proc.Id 2>$null | Out-Null
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+            try { [void]$proc.WaitForExit(1500) } catch {}
+        }
+    } catch {}
+}
+
+function Enter-CancelCapture {
+    if ([Console]::IsInputRedirected) { return }
+    try {
+        $script:PrevTreatCtrlC = [Console]::TreatControlCAsInput
+        [Console]::TreatControlCAsInput = $true
+        while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+    } catch {}
+}
+
+function Exit-CancelCapture {
+    if ([Console]::IsInputRedirected) { return }
+    try {
+        [Console]::TreatControlCAsInput = $script:PrevTreatCtrlC
+    } catch {}
+}
+
+function Test-CancelKeyPressed {
+    if ($script:CancelRequested) { return $true }
+    if ([Console]::IsInputRedirected) { return $false }
+    try {
+        while ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            $isCtrlC = (($k.Key -eq [ConsoleKey]::C) -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) -or ($k.KeyChar -eq [char]3)
+            if ($k.Key -eq [ConsoleKey]::Escape -or $isCtrlC) {
+                $script:CancelRequested = $true
+                return $true
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function New-LogCursor {
+    return [PSCustomObject]@{ Offset = 0L; Pending = ''; Decoder = [System.Text.UTF8Encoding]::new($false).GetDecoder() }
+}
+
+function Read-LogDelta([string]$path, $cursor, [switch]$FlushTail) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $path) {
+        $fs = $null
+        try {
+            $fs = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            if ($fs.Length -gt $cursor.Offset) {
+                [void]$fs.Seek($cursor.Offset, [System.IO.SeekOrigin]::Begin)
+                $toRead = [int][Math]::Min(131072L, ($fs.Length - $cursor.Offset))
+                $buf = New-Object byte[] $toRead
+                $n = $fs.Read($buf, 0, $toRead)
+                if ($n -gt 0) {
+                    $cursor.Offset += $n
+                    $cc = $cursor.Decoder.GetCharCount($buf, 0, $n, [bool]$FlushTail)
+                    $chars = New-Object char[] $cc
+                    [void]$cursor.Decoder.GetChars($buf, 0, $n, $chars, 0, [bool]$FlushTail)
+                    $chunk = $cursor.Pending + ([string]::new($chars))
+                    $parts = $chunk -split "`r?`n"
+                    if ($chunk.EndsWith("`n") -or $FlushTail) {
+                        $cursor.Pending = ''
+                        foreach ($p in $parts) { if ($p.Length -gt 0) { $lines.Add($p) } }
+                    } else {
+                        $cursor.Pending = $parts[$parts.Count - 1]
+                        for ($i = 0; $i -lt ($parts.Count - 1); $i++) { if ($parts[$i].Length -gt 0) { $lines.Add($parts[$i]) } }
+                    }
+                }
+            }
+        } catch {}
+        finally { if ($fs) { $fs.Dispose() } }
+    }
+    if ($FlushTail -and $cursor.Pending.Length -gt 0) {
+        $lines.Add($cursor.Pending)
+        $cursor.Pending = ''
+    }
+    return $lines
+}
+
+function Clear-PartialDownloadFiles([string[]]$dirs, [DateTime]$sinceTime) {
+    $cutoff = $sinceTime.AddSeconds(-3)
+    $found  = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    $seenDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($d in $dirs) {
+        if ([string]::IsNullOrWhiteSpace($d) -or -not (Test-Path -LiteralPath $d)) { continue }
+        if (-not $seenDirs.Add($d)) { continue }
+        foreach ($f in (Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTime -lt $cutoff) { continue }
+            $n = $f.Name
+            if ($n -match '(?i)(\.part(-Frag\d+)?|\.ytdl|\.temp\.[a-z0-9]+|\.f\d+\.(mp4|m4a|webm|mkv|mp3|opus|ts))$') {
+                $found.Add($f)
+            }
+        }
+    }
+    if ($found.Count -eq 0) { return }
+
+    $totalBytes = 0L
+    foreach ($f in $found) { $totalBytes += $f.Length }
+    Write-Host "`n检测到 $($found.Count) 个未完成的下载半成品残留（共 $(Format-FileSize $totalBytes)）：" -ForegroundColor Yellow
+    foreach ($f in ($found | Select-Object -First 6)) { Write-Host "  - $($f.Name) ($(Format-FileSize $f.Length))" -ForegroundColor Gray }
+    if ($found.Count -gt 6) { Write-Host "  ... 等共 $($found.Count) 个文件" -ForegroundColor Gray }
+
+    $doClean = if ([Console]::IsInputRedirected) { $true } else {
+        Read-YesNoPrompt '是否立即清理这些未完成的半成品？（选 n 可保留断点，下次粘贴同链接续传）' $true
+    }
+    if ($doClean) {
+        foreach ($f in $found) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+        Write-Host "[已清理] 已删除 $($found.Count) 个未完成半成品文件。" -ForegroundColor Green
+    } else {
+        Write-Host "[已保留] 已保留断点文件，下次粘贴相同链接将自动续传。" -ForegroundColor DarkCyan
+    }
+}
+
 function Fetch-YtDlpJson($ctx, [string[]]$extraArgs, [string]$url) {
+    if ($script:CancelRequested) { return $null }
     $jArgs = [System.Collections.Generic.List[string]]::new()
     $jArgs.AddRange($ctx.BaseArgs)
     if ($extraArgs) { $jArgs.AddRange($extraArgs) }
     $jArgs.Add('-J')
     $jArgs.Add($url)
-    $raw = (& $YtDlpExe @jArgs) -join "`n"
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) { return $null }
-    try { return ($raw | ConvertFrom-Json) } catch { return $null }
+
+    $script:RunSeq++
+    $runDir = Join-Path $BaseDir ("_run_work_{0}_j{1}" -f $PID, $script:RunSeq)
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+    $outFile = Join-Path $runDir 'json_out.txt'
+    $errFile = Join-Path $runDir 'json_err.txt'
+
+    $proc = $null
+    Enter-CancelCapture
+    try {
+        $proc = Start-ManagedProcess $YtDlpExe $jArgs.ToArray() $runDir $outFile $errFile
+        while (-not $proc.HasExited) {
+            if (Test-CancelKeyPressed) {
+                Stop-ProcessTree $proc
+                Write-Host "`n[已急停] 已取消链接解析。" -ForegroundColor Yellow
+                return $null
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $outFile)) { return $null }
+        $raw = [System.IO.File]::ReadAllText($outFile, [System.Text.UTF8Encoding]::new($false))
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        try { return ($raw | ConvertFrom-Json) } catch { return $null }
+    } finally {
+        Exit-CancelCapture
+        if ($proc -and -not $proc.HasExited) { Stop-ProcessTree $proc }
+        if (Test-Path -LiteralPath $runDir) { Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$prefix, [string]$url, [string]$playlistItem = '') {
@@ -2165,6 +2313,7 @@ function Clear-InlineProgressLine {
 }
 
 function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载') {
+    if ($script:CancelRequested) { return -99 }
     $runArgs = [System.Collections.Generic.List[string]]::new()
     $runArgs.AddRange([string[]]@(
         '--newline',
@@ -2177,156 +2326,195 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
     $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
     try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
 
+    $script:RunSeq++
+    $runDir  = Join-Path $BaseDir ("_run_work_{0}_y{1}" -f $PID, $script:RunSeq)
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+    $outLog  = Join-Path $runDir 'yt_out.log'
+    $errLog  = Join-Path $runDir 'yt_err.log'
+    $outCur  = New-LogCursor
+    $errCur  = New-LogCursor
+
     $barActive      = $false
     $lastSpeed      = ''
     $lastEta        = ''
     $lastSpeedTime  = [DateTime]::MinValue
     $lastTitleTick  = [DateTime]::MinValue
     $lastRedirected = -25
+    $proc           = $null
 
-    try {
-        & $YtDlpExe @runArgs 2>&1 | ForEach-Object {
-            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
-            if ([string]::IsNullOrWhiteSpace($line)) { return }
+    $handleLine = {
+        param([string]$line)
+        if ([string]::IsNullOrWhiteSpace($line)) { return }
+        if ($line.StartsWith('@@PROG@@|')) {
+            $parts = $line -split '\|'
+            if ($parts.Count -ge 5) {
+                $pctRaw  = $parts[1].Trim().TrimEnd('%')
+                $sizeStr = $parts[2].Trim()
+                $spdStr  = $parts[3].Trim()
+                $etaStr  = $parts[4].Trim()
+                $vcStr   = if ($parts.Count -ge 6) { $parts[5].Trim().ToLowerInvariant() } else { '' }
+                $acStr   = if ($parts.Count -ge 7) { $parts[6].Trim().ToLowerInvariant() } else { '' }
 
-            if ($line.StartsWith('@@PROG@@|')) {
-                $parts = $line -split '\|'
-                if ($parts.Count -ge 5) {
-                    $pctRaw  = $parts[1].Trim().TrimEnd('%')
-                    $sizeStr = $parts[2].Trim()
-                    $spdStr  = $parts[3].Trim()
-                    $etaStr  = $parts[4].Trim()
-                    $vcStr   = if ($parts.Count -ge 6) { $parts[5].Trim().ToLowerInvariant() } else { '' }
-                    $acStr   = if ($parts.Count -ge 7) { $parts[6].Trim().ToLowerInvariant() } else { '' }
+                $streamTag = ''
+                if ($vcStr -and $vcStr -notin @('none', 'na') -and ($acStr -in @('', 'none', 'na'))) { $streamTag = '·视频' }
+                elseif ($acStr -and $acStr -notin @('none', 'na') -and ($vcStr -in @('', 'none', 'na'))) { $streamTag = '·音轨' }
+                $curLabel = "$barLabel$streamTag"
 
-                    $streamTag = ''
-                    if ($vcStr -and $vcStr -notin @('none', 'na') -and ($acStr -in @('', 'none', 'na'))) { $streamTag = '·视频' }
-                    elseif ($acStr -and $acStr -notin @('none', 'na') -and ($vcStr -in @('', 'none', 'na'))) { $streamTag = '·音轨' }
-                    $curLabel = "$barLabel$streamTag"
+                $pct = 0.0
+                [void][double]::TryParse($pctRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pct)
+                $now = [DateTime]::UtcNow
 
-                    $pct = 0.0
-                    [void][double]::TryParse($pctRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pct)
-                    $now = [DateTime]::UtcNow
+                if ($spdStr -and $spdStr -notmatch '(?i)Unknown|NA') {
+                    $lastSpeed = $spdStr; $lastSpeedTime = $now
+                } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
+                    $lastSpeed = '缓冲中...'
+                }
+                if ($etaStr -and $etaStr -notmatch '(?i)Unknown|NA') {
+                    $lastEta = $etaStr
+                } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
+                    $lastEta = '--:--'
+                }
 
-                    if ($spdStr -and $spdStr -notmatch '(?i)Unknown|NA') {
-                        $lastSpeed = $spdStr; $lastSpeedTime = $now
-                    } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
-                        $lastSpeed = '缓冲中...'
-                    }
-                    if ($etaStr -and $etaStr -notmatch '(?i)Unknown|NA') {
-                        $lastEta = $etaStr
-                    } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
-                        $lastEta = '--:--'
-                    }
+                $dispSize  = if ($sizeStr -and $sizeStr -notmatch '(?i)Unknown|NA') { $sizeStr } else { '计算中' }
+                $dispSpeed = if ($lastSpeed) { $lastSpeed } else { '连接中...' }
+                $dispEta   = if ($pct -ge 100.0) { '完成' } elseif ($lastEta) { "剩余 $lastEta" } else { '剩余 --:--' }
+                $detail    = "$dispSize | $dispSpeed | $dispEta | Esc急停"
 
-                    $dispSize  = if ($sizeStr -and $sizeStr -notmatch '(?i)Unknown|NA') { $sizeStr } else { '计算中' }
-                    $dispSpeed = if ($lastSpeed) { $lastSpeed } else { '连接中...' }
-                    $dispEta   = if ($pct -ge 100.0) { '完成' } elseif ($lastEta) { "剩余 $lastEta" } else { '剩余 --:--' }
-                    $detail    = "$dispSize | $dispSpeed | $dispEta"
-
-                    if ([Console]::IsOutputRedirected) {
-                        $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
-                        if ($bucket -gt $lastRedirected -or $pct -ge 100.0) {
-                            $lastRedirected = $bucket
-                            Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
-                        }
-                    } else {
-                        $barActive = $true
+                if ([Console]::IsOutputRedirected) {
+                    $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
+                    if ($bucket -gt $lastRedirected -or $pct -ge 100.0) {
+                        $lastRedirected = $bucket
                         Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
-                        if (($now - $lastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
-                            $lastTitleTick = $now
-                            Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}%] {1}" -f $pct, $origTitle)
-                        }
+                    }
+                } else {
+                    $barActive = $true
+                    Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
+                    if (($now - $lastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
+                        $lastTitleTick = $now
+                        Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}%] {1}" -f $pct, $origTitle)
                     }
                 }
-                return
             }
-
-            if ($barActive) {
-                if (-not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
-                $barActive = $false
-                $lastSpeed = ''; $lastEta = ''; $lastSpeedTime = [DateTime]::MinValue; $lastRedirected = -25
-            }
-
-            if ($line -match '^ERROR:')        { Write-Host $line -ForegroundColor Red }
-            elseif ($line -match '^WARNING:')  { Write-Host $line -ForegroundColor Yellow }
-            elseif ($line -match '^\[Merger\]|^\[ExtractAudio\]|^\[EmbedThumbnail\]|^\[Metadata\]|^\[download\] Destination:') {
-                Write-Host $line -ForegroundColor DarkCyan
-            } else {
-                Write-Host $line -ForegroundColor DarkGray
-            }
+            return
         }
-        $exitCode = $LASTEXITCODE
+
+        if ($barActive) {
+            if (-not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+            $barActive = $false
+            $lastSpeed = ''; $lastEta = ''; $lastSpeedTime = [DateTime]::MinValue; $lastRedirected = -25
+        }
+
+        if ($line -match '^ERROR:')        { Write-Host $line -ForegroundColor Red }
+        elseif ($line -match '^WARNING:')  { Write-Host $line -ForegroundColor Yellow }
+        elseif ($line -match '^\[Merger\]|^\[ExtractAudio\]|^\[EmbedThumbnail\]|^\[Metadata\]|^\[download\] Destination:') {
+            Write-Host $line -ForegroundColor DarkCyan
+        } else {
+            Write-Host $line -ForegroundColor DarkGray
+        }
+    }
+
+    Enter-CancelCapture
+    try {
+        $proc = Start-ManagedProcess $YtDlpExe $runArgs.ToArray() $runDir $outLog $errLog
+        while ($true) {
+            $exited = $proc.HasExited
+            foreach ($l in (Read-LogDelta $outLog $outCur -FlushTail:$exited)) { & $handleLine $l }
+            foreach ($l in (Read-LogDelta $errLog $errCur -FlushTail:$exited)) { & $handleLine $l }
+            if ($exited) { break }
+
+            if (Test-CancelKeyPressed) {
+                if ($barActive) { Clear-InlineProgressLine; $barActive = $false }
+                Write-Host "[已急停] 收到急停指令，正在立即终止下载进程..." -ForegroundColor Yellow
+                Stop-ProcessTree $proc
+                return -99
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        $exitCode = $proc.ExitCode
         if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
         return $exitCode
     } finally {
+        Exit-CancelCapture
+        if ($proc -and -not $proc.HasExited) { Stop-ProcessTree $proc }
         Set-TerminalProgressState 0 0 $origTitle
+        if (Test-Path -LiteralPath $runDir) { Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
 function Invoke-FfmpegWithProgress([string[]]$ffArgs, [double]$totalSeconds, [string]$barLabel = '压制字幕') {
+    if ($script:CancelRequested) { return -99 }
+    $script:RunSeq++
+    $cwd      = (Get-Location).ProviderPath
+    $progName = "_ff_prog_{0}_{1}.txt" -f $PID, $script:RunSeq
+    $progPath = Join-Path $cwd $progName
+    $outLog   = Join-Path $cwd ("_ff_out_{0}_{1}.log" -f $PID, $script:RunSeq)
+    $errLog   = Join-Path $cwd ("_ff_err_{0}_{1}.log" -f $PID, $script:RunSeq)
+
     $runArgs = [System.Collections.Generic.List[string]]::new()
-    $runArgs.AddRange([string[]]@('-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1'))
+    $runArgs.AddRange([string[]]@('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', $progName))
     $runArgs.AddRange($ffArgs)
 
     $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
     try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
 
-    $curUs = 0L; $curSpeed = ''; $barActive = $false; $lastTick = [DateTime]::MinValue; $lastRedirected = -25
+    $barActive = $false; $lastTick = [DateTime]::MinValue; $lastRedirected = -25
     $totalDisp = if ($totalSeconds -gt 0) { Format-Duration $totalSeconds } else { '--:--' }
+    $proc      = $null
 
+    Enter-CancelCapture
     try {
-        & $FfmpegExe @runArgs 2>&1 | ForEach-Object {
-            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
-            if ([string]::IsNullOrWhiteSpace($line)) { return }
-
-            if ($line -match '^out_time_us=(-?\d+)$') {
-                $curUs = [Math]::Max(0L, [long]$Matches[1])
-            } elseif ($line -match '^speed=\s*([^\s]+)') {
-                $curSpeed = $Matches[1].Trim()
-            } elseif ($line -match '^progress=(continue|end)$') {
-                $isEnd = ($Matches[1] -eq 'end')
-                $curSec = $curUs / 1000000.0
-                $pct = if ($isEnd) { 100.0 } elseif ($totalSeconds -gt 0) { [Math]::Min(99.9, ($curSec / $totalSeconds) * 100.0) } else { 0.0 }
-
-                $etaText = '完成'
-                if (-not $isEnd) {
-                    $spdNum = 0.0
-                    if ($curSpeed -match '^([0-9\.]+)x$' -and [double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$spdNum) -and $spdNum -gt 0.01 -and $totalSeconds -gt $curSec) {
-                        $etaText = "剩余 $(Format-Duration (($totalSeconds - $curSec) / $spdNum))"
-                    } else {
-                        $etaText = '剩余 --:--'
-                    }
-                }
-                $spdDisp = if ($curSpeed -and $curSpeed -ne 'N/A') { "速度 $curSpeed" } else { '编码中' }
-                $curDisp = if ($curSec -gt 0.5) { Format-Duration $curSec } else { '00:00' }
-                $detail  = "$curDisp/$totalDisp | $spdDisp | $etaText"
-
-                $now = [DateTime]::UtcNow
-                if ([Console]::IsOutputRedirected) {
-                    $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
-                    if ($bucket -gt $lastRedirected -or $isEnd) {
-                        $lastRedirected = $bucket
-                        Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
-                    }
-                } else {
-                    $barActive = -not $isEnd
-                    Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail -Completed:$isEnd
-                    if (($now - $lastTick).TotalMilliseconds -ge 200 -or $isEnd) {
-                        $lastTick = $now
-                        Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}% 压制] {1}" -f $pct, $origTitle)
-                    }
-                }
-            } elseif ($line -notmatch '^(frame|fps|stream_|bitrate|total_size|out_time|dup_frames|drop_frames|speed).*?=') {
-                if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barActive = $false }
-                Write-Host $line -ForegroundColor Red
+        $proc = Start-ManagedProcess $FfmpegExe $runArgs.ToArray() $cwd $outLog $errLog
+        while (-not $proc.HasExited) {
+            if (Test-CancelKeyPressed) {
+                if ($barActive) { Clear-InlineProgressLine; $barActive = $false }
+                Write-Host "[已急停] 收到急停指令，正在立即终止字幕压制进程（无字幕原片已完好保留）..." -ForegroundColor Yellow
+                Stop-ProcessTree $proc
+                return -99
             }
+            $r = Read-FfmpegProgressFile $progPath
+            $curSec = $r.OutTimeSec
+            $pct = if ($r.IsEnd) { 100.0 } elseif ($totalSeconds -gt 0) { [Math]::Min(99.9, ($curSec / $totalSeconds) * 100.0) } else { 0.0 }
+            $spdDisp = if ($r.SpeedNum -gt 0.01) { ('速度 {0:F1}x' -f $r.SpeedNum) } else { '编码中' }
+            $etaText = if ($r.SpeedNum -gt 0.01 -and $totalSeconds -gt $curSec) { "剩余 $(Format-Duration (($totalSeconds - $curSec) / $r.SpeedNum))" } else { '剩余 --:--' }
+            $curDisp = if ($curSec -gt 0.5) { Format-Duration $curSec } else { '00:00' }
+            $detail  = "$curDisp/$totalDisp | $spdDisp | $etaText | Esc急停"
+
+            $now = [DateTime]::UtcNow
+            if ([Console]::IsOutputRedirected) {
+                $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
+                if ($bucket -gt $lastRedirected) {
+                    $lastRedirected = $bucket
+                    Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                }
+            } else {
+                $barActive = $true
+                Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                if (($now - $lastTick).TotalMilliseconds -ge 200) {
+                    $lastTick = $now
+                    Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}% 压制] {1}" -f $pct, $origTitle)
+                }
+            }
+            Start-Sleep -Milliseconds 100
         }
-        $exitCode = $LASTEXITCODE
-        if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        $exitCode = $proc.ExitCode
+        if ($exitCode -eq 0) {
+            $r = Read-FfmpegProgressFile $progPath
+            $spdDisp = if ($r.SpeedNum -gt 0.01) { ('速度 {0:F1}x' -f $r.SpeedNum) } else { '完成' }
+            Write-InlineProgressBar -label $barLabel -percent 100.0 -detailText "$totalDisp/$totalDisp | $spdDisp | 完成" -Completed
+            $barActive = $false
+        } else {
+            if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barActive = $false }
+            $errTxt = (Read-SharedTextTail $errLog 2048).Trim()
+            if ($errTxt) { Write-Host $errTxt -ForegroundColor Red }
+        }
         return $exitCode
     } finally {
+        Exit-CancelCapture
+        if ($proc -and -not $proc.HasExited) { Stop-ProcessTree $proc }
         Set-TerminalProgressState 0 0 $origTitle
+        foreach ($tf in @($progPath, $outLog, $errLog)) {
+            if (Test-Path -LiteralPath $tf) { Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue }
+        }
     }
 }
 
@@ -2591,6 +2779,7 @@ function Invoke-SplitBurnOnVideo(
         $args1 = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog_01.txt', '-y') + $preIn + @('-i', $segs[1].Name, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=seg_01.ass') + $vArgs + $audioArgs + @('out_01.mp4')
 
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Enter-CancelCapture
         $p0 = Start-ManagedProcess $FfmpegExe $args0 $splitDir (Join-Path $splitDir 'o0.log') (Join-Path $splitDir 'e0.log')
         $p1 = Start-ManagedProcess $FfmpegExe $args1 $splitDir (Join-Path $splitDir 'o1.log') (Join-Path $splitDir 'e1.log')
         $procs = @($p0, $p1)
@@ -2600,6 +2789,13 @@ function Invoke-SplitBurnOnVideo(
         $lastRedirected = -25; $lastTick = [DateTime]::MinValue; $barActive = $false
 
         while (-not ($p0.HasExited -and $p1.HasExited)) {
+            if (Test-CancelKeyPressed) {
+                if ($barActive) { Clear-InlineProgressLine; $barActive = $false }
+                Write-Host "[已急停] 收到急停指令，正在立即终止双路分段压制（无字幕原片已完好保留）..." -ForegroundColor Yellow
+                Stop-ProcessTree $p0
+                Stop-ProcessTree $p1
+                return $false
+            }
             $r0 = Read-FfmpegProgressFile $prog0
             $r1 = Read-FfmpegProgressFile $prog1
             $done0 = if ($p0.HasExited -or $r0.IsEnd) { $d0 } else { [Math]::Min($d0, $r0.OutTimeSec) }
@@ -2614,7 +2810,7 @@ function Invoke-SplitBurnOnVideo(
             $spdDisp = if ($combSpd -gt 0.05) { ('合计 {0:F1}x' -f $combSpd) } else { '双路编码中' }
             $etaText = if ($combSpd -gt 0.05 -and $sumDur -gt $doneSum) { "剩余 $(Format-Duration (($sumDur - $doneSum) / $combSpd))" } else { '剩余 --:--' }
             $doneDisp = if ($doneSum -gt 0.5) { Format-Duration $doneSum } else { '00:00' }
-            $detail  = "$doneDisp/$totalDisp | $spdDisp | $etaText"
+            $detail  = "$doneDisp/$totalDisp | $spdDisp | $etaText | Esc急停"
 
             $now = [DateTime]::UtcNow
             if ([Console]::IsOutputRedirected) {
@@ -2631,7 +2827,7 @@ function Invoke-SplitBurnOnVideo(
                     Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}% 双路分段] {1}" -f $pct, $origTitle)
                 }
             }
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 100
         }
         $sw.Stop()
 
@@ -2674,9 +2870,8 @@ function Invoke-SplitBurnOnVideo(
         Write-Host ("[双路成片完成] {0}  (总耗时 {1:F1}s，等效 {2:F1}x)" -f $outFile, $sw.Elapsed.TotalSeconds, $avgSpd) -ForegroundColor Green
         return $true
     } finally {
-        foreach ($pr in $procs) {
-            if ($pr -and -not $pr.HasExited) { try { $pr.Kill() } catch {} }
-        }
+        Exit-CancelCapture
+        foreach ($pr in $procs) { Stop-ProcessTree $pr }
         Set-TerminalProgressState 0 0 $origTitle
         if (Test-Path -LiteralPath $splitDir) { Remove-Item -LiteralPath $splitDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
@@ -2721,6 +2916,11 @@ function Invoke-BurnSubtitleOnVideo(
             if (Invoke-SplitBurnOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -totalSec $totalSec -outFile $outFile -outDir $outDir -outBase $outBase -tag $tag -encObj $encObj -audioArgs $audioArgs -audioNote $audioNote -SourceUrl $SourceUrl -State $State) {
                 return $true
             }
+            if ($script:CancelRequested) {
+                Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+                Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
+                return $false
+            }
             Write-Host "[提示] 分段并行压制未通过，自动回退为标准单路压制..." -ForegroundColor Yellow
         }
     }
@@ -2762,7 +2962,7 @@ function Invoke-BurnSubtitleOnVideo(
                 $preIn  = if ($curEnc.IsGpu) { @('-hwaccel', 'auto') } else { @() }
                 $ffArgs = @('-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $curAud + $metaArgs + @('-movflags', '+faststart', $outFile)
                 $ffExit = Invoke-FfmpegWithProgress -ffArgs $ffArgs -totalSeconds $totalSec -barLabel "$($curEnc.Short)压制"
-                if ($ffExit -eq 0) { break }
+                if ($ffExit -eq 0 -or $ffExit -eq -99 -or $script:CancelRequested) { break }
             }
         } else {
             $mkvArgs = @('-hide_banner', '-loglevel', 'warning', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $outFile)
@@ -2771,6 +2971,11 @@ function Invoke-BurnSubtitleOnVideo(
         }
     } finally { Pop-Location }
 
+    if ($ffExit -eq -99 -or $script:CancelRequested) {
+        if ($videoPath -ne $outFile -and (Test-Path -LiteralPath $outFile)) { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
+        Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
+        return $false
+    }
     if ($ffExit -ne 0 -or -not (Test-Path -LiteralPath $outFile)) {
         Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
         Write-Host "[失败] FFmpeg 压制字幕失败（无字幕原片已保留: $videoPath）。" -ForegroundColor Red
@@ -2876,16 +3081,24 @@ function Wait-BurnPipelineSlot($pipe) {
     try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
     $lastTick = [DateTime]::MinValue
     $barShown = $false
-    Write-Host "[背压控流] 后台 $($pipe.MaxSlots) 路压制槽位已满，等待任一成片释放槽位与磁盘空间..." -ForegroundColor DarkCyan
+    Write-Host "[背压控流] 后台 $($pipe.MaxSlots) 路压制槽位已满，等待任一成片释放槽位与磁盘空间（按 Esc/Ctrl+C 可急停）..." -ForegroundColor DarkCyan
+    Enter-CancelCapture
     try {
         while ($pipe.ActiveJobs.Count -ge $pipe.MaxSlots) {
+            if (Test-CancelKeyPressed) {
+                if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
+                Write-Host "[已急停] 正在立即终止全部后台压制进程（无字幕原片已保留）..." -ForegroundColor Yellow
+                Stop-BurnPipeline -pipe $pipe -PreserveRaw
+                return
+            }
             Show-BurnPipelineProgress -pipe $pipe -barLabel '并行压制' -origTitle $origTitle -lastTickRef ([ref]$lastTick)
             $barShown = $true
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 100
             if (Poll-BurnPipeline $pipe -BreakLineBeforeLog) { $barShown = $false }
         }
-        if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        if ($barShown) { Clear-InlineProgressLine }
     } finally {
+        Exit-CancelCapture
         Set-TerminalProgressState 0 0 $origTitle
     }
 }
@@ -3002,28 +3215,42 @@ function Complete-BurnPipeline($pipe) {
     [void](Poll-BurnPipeline $pipe)
     if ($pipe.ActiveJobs.Count -eq 0) { return }
 
-    Write-Host "`n所有视频已下载完成，正在等待剩余 $($pipe.ActiveJobs.Count) 路后台压制收尾..." -ForegroundColor Cyan
+    Write-Host "`n所有视频已下载完成，正在等待剩余 $($pipe.ActiveJobs.Count) 路后台压制收尾（按 Esc/Ctrl+C 可急停）..." -ForegroundColor Cyan
     $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
     try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
     $lastTick = [DateTime]::MinValue
     $barShown = $false
+    Enter-CancelCapture
     try {
         while ($pipe.ActiveJobs.Count -gt 0) {
+            if (Test-CancelKeyPressed) {
+                if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
+                Write-Host "[已急停] 正在立即终止剩余后台压制进程（无字幕原片已保留）..." -ForegroundColor Yellow
+                Stop-BurnPipeline -pipe $pipe -PreserveRaw
+                return
+            }
             Show-BurnPipelineProgress -pipe $pipe -barLabel '后台收尾' -origTitle $origTitle -lastTickRef ([ref]$lastTick)
             $barShown = $true
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 100
             if (Poll-BurnPipeline $pipe -BreakLineBeforeLog) { $barShown = $false }
         }
-        if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        if ($barShown) { Clear-InlineProgressLine }
     } finally {
+        Exit-CancelCapture
         Set-TerminalProgressState 0 0 $origTitle
     }
 }
 
-function Stop-BurnPipeline($pipe) {
+function Stop-BurnPipeline($pipe, [switch]$PreserveRaw) {
     if ($null -eq $pipe) { return }
     foreach ($j in $pipe.ActiveJobs) {
-        if ($j.Proc -and -not $j.Proc.HasExited) { try { $j.Proc.Kill() } catch {} }
+        Stop-ProcessTree $j.Proc
+        if ($PreserveRaw) {
+            if ($j.OutFile -and ($j.OutFile -ne $j.VideoPath) -and (Test-Path -LiteralPath $j.OutFile)) {
+                Remove-Item -LiteralPath $j.OutFile -Force -ErrorAction SilentlyContinue
+            }
+            Write-UrlShortcutForMedia -mediaPath $j.VideoPath -sourceUrl $j.SourceUrl -state $pipe.State
+        }
         if ($j.SlotDir -and (Test-Path -LiteralPath $j.SlotDir)) { Remove-Item -LiteralPath $j.SlotDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     $pipe.ActiveJobs.Clear()
@@ -3037,24 +3264,40 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
     $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
     try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
 
-    $active   = [System.Collections.Generic.List[object]]::new()
-    $okCount  = 0
-    $failKeys = [System.Collections.Generic.List[string]]::new()
-    $nextIdx  = 0
-    $total    = $tasks.Count
-    $halted   = $false
-    $barShown = $false
-    $lastTick = [DateTime]::MinValue
+    $active      = [System.Collections.Generic.List[object]]::new()
+    $okCount     = 0
+    $failKeys    = [System.Collections.Generic.List[string]]::new()
+    $touchedDirs = [System.Collections.Generic.List[string]]::new()
+    $nextIdx     = 0
+    $total       = $tasks.Count
+    $halted      = $false
+    $canceled    = $false
+    $barShown    = $false
+    $lastTick    = [DateTime]::MinValue
 
-    Write-Host "`n已启动双路并发下载（最多 $maxWorkers 并发，每路自动限 4 线程分片防风控，共 $total 项）..." -ForegroundColor Cyan
+    Write-Host "`n已启动双路并发下载（最多 $maxWorkers 并发，每路限 4 线程分片防风控，共 $total 项 | 按 Esc/Ctrl+C 急停）..." -ForegroundColor Cyan
+    Enter-CancelCapture
     try {
         while (($nextIdx -lt $total -and -not $halted) -or $active.Count -gt 0) {
+            if (Test-CancelKeyPressed) {
+                if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
+                Write-Host "[已急停] 收到急停指令，正在立即终止全部并发下载进程..." -ForegroundColor Yellow
+                $canceled = $true; $halted = $true
+                foreach ($w in $active) {
+                    Stop-ProcessTree $w.Proc
+                    Dispose-YtDlpContext $w.Ctx
+                }
+                $active.Clear()
+                break
+            }
+
             while ($active.Count -lt $maxWorkers -and $nextIdx -lt $total -and -not $halted) {
                 $t = $tasks[$nextIdx]
                 $wId = $nextIdx
                 $nextIdx++
                 $ovSub = if ($null -ne $t.PSObject.Properties['SiteSubfolder']) { $t.SiteSubfolder } else { $null }
                 $wCtx = New-YtDlpContext -site $t.Site -state $state -workerSuffix "w$wId" -url $t.Url -overrideSiteSubfolder $ovSub
+                $touchedDirs.Add($wCtx.EffectiveDownloadDir)
                 $wOut = Join-Path $dlRoot "w_${wId}_out.log"
                 $wErr = Join-Path $dlRoot "w_${wId}_err.log"
                 $wRec = Join-Path $dlRoot "w_${wId}_rec.txt"
@@ -3112,7 +3355,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
             if ($active.Count -gt 0 -and -not [Console]::IsOutputRedirected) {
                 $doneTotal  = $okCount + $failKeys.Count
                 $overallPct = [Math]::Min(99.5, (($doneTotal * 100.0) + $pctSum) / [Math]::Max(1, $total))
-                $detail = "完成 $doneTotal/$total | " + ($progTags -join '  +  ')
+                $detail = "完成 $doneTotal/$total | " + ($progTags -join '  +  ') + ' | Esc急停'
                 Write-InlineProgressBar -label '双路下载' -percent $overallPct -detailText $detail
                 $barShown = $true
                 $now = [DateTime]::UtcNow
@@ -3121,27 +3364,31 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     Set-TerminalProgressState 1 ([int][Math]::Round($overallPct)) ("[{0:F1}% 双路下载] {1}" -f $overallPct, $origTitle)
                 }
             }
-            if ($active.Count -gt 0) { Start-Sleep -Milliseconds 250 }
+            if ($active.Count -gt 0) { Start-Sleep -Milliseconds 100 }
         }
         if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
-        $finalDetail = "完成 $okCount/$total$(if ($failKeys.Count -gt 0) { " (失败 $($failKeys.Count))" }) | 全部结束"
-        Write-InlineProgressBar -label '双路下载' -percent 100.0 -detailText $finalDetail -Completed
+        if (-not $canceled) {
+            $finalDetail = "完成 $okCount/$total$(if ($failKeys.Count -gt 0) { " (失败 $($failKeys.Count))" }) | 全部结束"
+            Write-InlineProgressBar -label '双路下载' -percent 100.0 -detailText $finalDetail -Completed
+        }
     } finally {
+        Exit-CancelCapture
         foreach ($w in $active) {
-            if ($w.Proc -and -not $w.Proc.HasExited) { try { $w.Proc.Kill() } catch {} }
+            Stop-ProcessTree $w.Proc
             Dispose-YtDlpContext $w.Ctx
         }
         Set-TerminalProgressState 0 0 $origTitle
         if (Test-Path -LiteralPath $dlRoot) { Remove-Item -LiteralPath $dlRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    return [PSCustomObject]@{ OkCount = $okCount; FailedKeys = @($failKeys) }
+    return [PSCustomObject]@{ OkCount = $okCount; FailedKeys = @($failKeys); Canceled = $canceled; TouchedDirs = @($touchedDirs) }
 }
 
 function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
-    Write-Host "`n正在解析视频画质、分 P 与字幕信息，请稍候..." -ForegroundColor Cyan
+    Write-Host "`n正在解析视频画质、分 P 与字幕信息，请稍候（按 Esc/Ctrl+C 可取消）..." -ForegroundColor Cyan
 
     # Single-call probe for single videos (gets formats + subtitles + multi-P status in one round-trip!)
     $flatInfo = Fetch-YtDlpJson $ctx @('--yes-playlist', '--flat-playlist', '--write-subs', '--write-auto-subs') $url
+    if ($script:CancelRequested) { return $null }
     if (-not $flatInfo) {
         Write-Host "[失败] 无法解析视频信息，请检查网络、代理或链接。" -ForegroundColor Red
         return $false
@@ -3153,8 +3400,9 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
 
     $detailInfo = $flatInfo
     if ($isMultiP -or (-not $flatInfo.formats)) {
-        Write-Host "检测到多 P / 合集（共 $($entries.Count) 集），正在读取第 1 集的画质与字幕详情..." -ForegroundColor DarkCyan
+        Write-Host "检测到多 P / 合集（共 $($entries.Count) 集），正在读取第 1 集的画质与字幕详情（按 Esc/Ctrl+C 可取消）..." -ForegroundColor DarkCyan
         $detailInfo = Fetch-YtDlpJson $ctx @('--yes-playlist', '-I', '1', '--write-subs', '--write-auto-subs') $url
+        if ($script:CancelRequested) { return $null }
         if (-not $detailInfo) {
             Write-Host "[失败] 无法读取剧集画质与字幕信息。" -ForegroundColor Red
             return $false
@@ -3235,6 +3483,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 })
             }
             $poolRes = Invoke-ParallelDownloadPool -tasks $poolTasks.ToArray() -state $state -maxWorkers 2 -stopOnError $false
+            if ($poolRes.Canceled -or $script:CancelRequested) { return $null }
             return ($poolRes.FailedKeys.Count -eq 0)
         }
     }
@@ -3293,6 +3542,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
     $workDir = Join-Path $BaseDir ("_sub_work_{0}" -f $PID)
     try {
         foreach ($ep in $epBatches) {
+            if ($script:CancelRequested) { break }
             if ($burnPipe) { [void](Poll-BurnPipeline $burnPipe) }
             $priSrt = $null; $secSrt = $null
             if ($burnSubs) {
@@ -3311,8 +3561,9 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
             }
 
             for ($j = 0; $j -lt $jobs.Count; $j++) {
+                if ($script:CancelRequested) { break }
                 $job = $jobs[$j]
-                Write-Host "`n[$($ep.Label) | 任务 $($j + 1)/$($jobs.Count)] $($job.Label)" -ForegroundColor Cyan
+                Write-Host "`n[$($ep.Label) | 任务 $($j + 1)/$($jobs.Count)] $($job.Label)  (按 Esc/Ctrl+C 可急停取消)" -ForegroundColor Cyan
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 
                 $dl = [System.Collections.Generic.List[string]]::new()
@@ -3342,6 +3593,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 
+                if ($dlExit -eq -99 -or $script:CancelRequested) { break }
                 if ($dlExit -ne 0) {
                     $allOk = $false
                     if (-not $job.IsAudioOnly) { $doneBurnOps++ }
@@ -3355,8 +3607,10 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                         $remAfter = [Math]::Max(0, $totalBurnOps - $doneBurnOps)
                         if ($burnPipe) {
                             Submit-BurnPipelineJob -pipe $burnPipe -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -itemLabel "$($ep.Label) · $($job.Label)" -failKey "$($ep.Label)" -remainingAfterThis $remAfter -SourceUrl $lastEnt.SourceUrl
+                            if ($script:CancelRequested) { break }
                         } else {
                             if (-not (Invoke-BurnSubtitleOnVideo -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -SplitDecision $singleSplitDecision -SourceUrl $lastEnt.SourceUrl -State $state)) {
+                                if ($script:CancelRequested) { break }
                                 $allOk = $false
                             }
                         }
@@ -3365,19 +3619,23 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     Write-UrlShortcutsFromRecord -recordFile $pathRecord -fallbackUrl $url -state $state
                 }
             }
+            if ($script:CancelRequested) { break }
         }
-        if ($burnPipe) {
+        if ($burnPipe -and -not $script:CancelRequested) {
             Complete-BurnPipeline $burnPipe
             if ($burnPipe.FailedCount -gt 0) { $allOk = $false }
         }
     } finally {
-        if ($burnPipe) { Stop-BurnPipeline $burnPipe }
+        if ($burnPipe) { Stop-BurnPipeline -pipe $burnPipe -PreserveRaw:$script:CancelRequested }
         if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
+    if ($script:CancelRequested) { return $null }
     return $allOk
 }
 
 function Invoke-Download([string]$url, $state) {
+    $script:CancelRequested = $false
+    $sessionStart = [DateTime]::Now
     $site = Detect-Site $url
     if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
 
@@ -3421,17 +3679,21 @@ function Invoke-Download([string]$url, $state) {
                     default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
                 }
                 $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
-                Write-Host "`n开始下载..." -ForegroundColor Cyan
+                Write-Host "`n开始下载（过程中随时按 Esc 或 Ctrl+C 可立即急停并取消）..." -ForegroundColor Cyan
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-                $result = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
+                $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-                if ($result) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
+                $result = if ($dlExit -eq -99 -or $script:CancelRequested) { $null } else { ($dlExit -eq 0) }
+                if ($result -eq $true) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
             } finally {
                 if (Test-Path -LiteralPath $recFile) { Remove-Item -LiteralPath $recFile -Force -ErrorAction SilentlyContinue }
             }
         }
 
-        if ($result -eq $true) {
+        if ($script:CancelRequested) {
+            Clear-PartialDownloadFiles -dirs @($ctx.EffectiveDownloadDir) -sinceTime $sessionStart
+            Write-Host "[已取消] 当前任务已急停取消，已安全返回主界面。" -ForegroundColor Yellow
+        } elseif ($result -eq $true) {
             Write-Host "[完成] 已保存到: $($ctx.EffectiveDownloadDir)" -ForegroundColor Green
         } elseif ($result -eq $false) {
             Write-Host "[失败] 下载未成功完成。" -ForegroundColor Red
@@ -4209,6 +4471,8 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
 }
 
 function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0) {
+    $script:CancelRequested = $false
+    $sessionStart = [DateTime]::Now
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host "  检测到批量下载：共 $($urls.Count) 个独立视频链接$(if ($duplicateCount -gt 0) { "（已自动去除 $duplicateCount 条重复）" })" -ForegroundColor Cyan
@@ -4233,18 +4497,23 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
 
     if ($mode -eq '3') {
         for ($i = 0; $i -lt $urls.Count; $i++) {
+            $script:CancelRequested = $false
             $u = $urls[$i]; $s = Detect-Site $u
             Write-Host "`n================ [逐个工作台 $($i + 1)/$($urls.Count)] [$s] ================" -ForegroundColor Cyan
             Write-Host "链接: $u" -ForegroundColor White
             $ctx = New-YtDlpContext -site $s -state $state -url $u
             try {
                 $r = Invoke-StudioDownload -url $u -site $s -state $state -ctx $ctx
-                if ($r -eq $true) { Write-Host "[完成] 第 $($i + 1) 个链接处理完成。" -ForegroundColor Green }
+                if ($script:CancelRequested) {
+                    Clear-PartialDownloadFiles -dirs @($ctx.EffectiveDownloadDir) -sinceTime $sessionStart
+                    Write-Host "[已急停] 已终止第 $($i + 1) 个任务。" -ForegroundColor Yellow
+                    if (($i + 1) -lt $urls.Count -and -not (Read-YesNoPrompt '是否继续处理下一个链接？（选 n 返回主界面）' $false)) { break }
+                } elseif ($r -eq $true) { Write-Host "[完成] 第 $($i + 1) 个链接处理完成。" -ForegroundColor Green }
                 elseif ($r -eq $false) { Write-Host "[失败] 第 $($i + 1) 个链接处理失败。" -ForegroundColor Red; Show-DownloadFailureHint $s $state }
             } finally { Dispose-YtDlpContext $ctx }
         }
         Write-Host ""
-        Read-Host "全部链接处理结束，按回车键返回主界面"
+        Read-Host "处理结束，按回车键返回主界面"
         return
     }
 
@@ -4323,14 +4592,22 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             $okCount = $poolRes.OkCount
             foreach ($fk in $poolRes.FailedKeys) { $failList.Add($fk) }
 
-            Write-Host "`n============================================================" -ForegroundColor Cyan
-            Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedItems.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
-            Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
-            if ($failList.Count -gt 0) {
-                Write-Host "  失败链接：" -ForegroundColor Red
-                foreach ($fu in $failList) { Write-Host "    - $fu" -ForegroundColor Red }
+            if ($poolRes.Canceled -or $script:CancelRequested) {
+                Clear-PartialDownloadFiles -dirs $poolRes.TouchedDirs -sinceTime $sessionStart
+                Write-Host "`n============================================================" -ForegroundColor Yellow
+                Write-Host "  批量下载已急停取消：已完成 $okCount / $($cfg.SelectedItems.Count)（已完成的成片不受影响）" -ForegroundColor Yellow
+                Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
+                Write-Host "============================================================" -ForegroundColor Yellow
+            } else {
+                Write-Host "`n============================================================" -ForegroundColor Cyan
+                Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedItems.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
+                Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
+                if ($failList.Count -gt 0) {
+                    Write-Host "  失败链接：" -ForegroundColor Red
+                    foreach ($fu in $failList) { Write-Host "    - $fu" -ForegroundColor Red }
+                }
+                Write-Host "============================================================" -ForegroundColor Cyan
             }
-            Write-Host "============================================================" -ForegroundColor Cyan
             Write-Host ""
             Read-Host "按回车键继续"
             return
@@ -4348,18 +4625,21 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
         }
     }
 
-    $workDir = Join-Path $BaseDir ("_sub_work_{0}" -f $PID)
+    $workDir     = Join-Path $BaseDir ("_sub_work_{0}" -f $PID)
+    $touchedDirs = [System.Collections.Generic.List[string]]::new()
 
     try {
         for ($i = 0; $i -lt $cfg.SelectedItems.Count; $i++) {
+            if ($script:CancelRequested) { break }
             if ($burnPipe) { [void](Poll-BurnPipeline $burnPipe) }
             $it = $cfg.SelectedItems[$i]
             $u = $it.Url; $s = $it.Site
-            Write-Host "`n================ [批量 $($i + 1)/$($cfg.SelectedItems.Count)] [$s] ================" -ForegroundColor Cyan
+            Write-Host "`n================ [批量 $($i + 1)/$($cfg.SelectedItems.Count)] [$s] (Esc/Ctrl+C急停) ================" -ForegroundColor Cyan
             Write-Host "链接: $u" -ForegroundColor White
             if ($it.TrackLabel) { Write-Host "轨道: $($it.TrackLabel)" -ForegroundColor DarkCyan }
 
             $ctx = New-YtDlpContext -site $s -state $state -url $u -overrideSiteSubfolder $cfg.SiteSubfolder
+            $touchedDirs.Add($ctx.EffectiveDownloadDir)
             try {
                 $priSrt = $null; $secSrt = $null
                 $doSubHere = ($cfg.SubEnabled -and -not $it.IsAudioOnly)
@@ -4368,6 +4648,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
                     Write-Host "正在探测该视频可用字幕..." -ForegroundColor DarkCyan
                     $subInfo = Fetch-YtDlpJson $ctx @('--no-playlist', '--playlist-items', '1', '--write-subs', '--write-auto-subs') $u
+                    if ($script:CancelRequested) { break }
                     if ($subInfo) {
                         if (-not $subInfo.formats -and $subInfo.entries -and $subInfo.entries.Count -gt 0) { $subInfo = $subInfo.entries[0] }
                         $avail = Get-AvailableSubtitleTracks $subInfo
@@ -4410,6 +4691,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $rc = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel ("批量$($i + 1)/$($cfg.SelectedItems.Count)")
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 
+                if ($rc -eq -99 -or $script:CancelRequested) { break }
                 $itemOk = ($rc -eq 0)
                 $submittedToPipe = $false
                 if ($itemOk) {
@@ -4421,8 +4703,10 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                                 $remAfter = $cfg.SelectedItems.Count - 1 - $i
                                 Submit-BurnPipelineJob -pipe $burnPipe -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -itemLabel "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]" -failKey $u -remainingAfterThis $remAfter -SourceUrl $lastEnt.SourceUrl
                                 $submittedToPipe = $true
+                                if ($script:CancelRequested) { break }
                             } else {
                                 $itemOk = Invoke-BurnSubtitleOnVideo -videoPath $lastEnt.FilePath -priSrt $priSrt -secSrt $secSrt -choice $cfg -workDir $workDir -SourceUrl $lastEnt.SourceUrl -State $state
+                                if ($script:CancelRequested) { break }
                             }
                         }
                     } else {
@@ -4443,23 +4727,31 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             }
         }
         if ($burnPipe) {
-            Complete-BurnPipeline $burnPipe
+            if (-not $script:CancelRequested) { Complete-BurnPipeline $burnPipe }
             $okCount += $burnPipe.CompletedCount
             foreach ($fl in $burnPipe.FailedLabels) { $failList.Add($fl) }
         }
     } finally {
-        if ($burnPipe) { Stop-BurnPipeline $burnPipe }
+        if ($burnPipe) { Stop-BurnPipeline -pipe $burnPipe -PreserveRaw:$script:CancelRequested }
         if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
-    Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedItems.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
-    Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
-    if ($failList.Count -gt 0) {
-        Write-Host "  失败链接：" -ForegroundColor Red
-        foreach ($fu in $failList) { Write-Host "    - $fu" -ForegroundColor Red }
+    if ($script:CancelRequested) {
+        Clear-PartialDownloadFiles -dirs $touchedDirs.ToArray() -sinceTime $sessionStart
+        Write-Host "`n============================================================" -ForegroundColor Yellow
+        Write-Host "  批量任务已急停取消：已完成 $okCount / $($cfg.SelectedItems.Count)（已完成成片均已保留）" -ForegroundColor Yellow
+        Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
+        Write-Host "============================================================" -ForegroundColor Yellow
+    } else {
+        Write-Host "`n============================================================" -ForegroundColor Cyan
+        Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedItems.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
+        Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
+        if ($failList.Count -gt 0) {
+            Write-Host "  失败链接：" -ForegroundColor Red
+            foreach ($fu in $failList) { Write-Host "    - $fu" -ForegroundColor Red }
+        }
+        Write-Host "============================================================" -ForegroundColor Cyan
     }
-    Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ""
     Read-Host "按回车键继续"
 }
