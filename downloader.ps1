@@ -1,0 +1,4161 @@
+﻿#Requires -Version 5.1
+$ErrorActionPreference = 'Continue'
+
+# ============================================================================
+# 1. Environment & Portable Paths
+# ============================================================================
+if (-not [Console]::IsOutputRedirected) {
+    try { & chcp.com 65001 > $null 2>&1 } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)' } catch {}
+}
+[Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
+
+$BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
+$YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
+$DenoExe            = Join-Path $BaseDir 'deno.exe'
+$FfmpegExe          = Join-Path $BaseDir 'ffmpeg.exe'
+$FfprobeExe         = Join-Path $BaseDir 'ffprobe.exe'
+$IconFile           = Join-Path $BaseDir 'app.ico'
+$ConfFile           = Join-Path $BaseDir 'yt-dlp.conf'
+$StateFile          = Join-Path $BaseDir 'launcher.json'
+$DefaultDownloadDir = Join-Path $BaseDir 'Downloads'
+
+# Prepend BaseDir to PATH so portable ffmpeg/ffprobe/deno always resolve cleanly
+$env:PATH = "$BaseDir;$env:PATH"
+
+$script:VersionStatus     = ''
+$script:DenoLocalVer      = ''
+$script:FfmpegLocalVer    = ''
+$script:BiliAccount       = $null
+$script:YtCookieStatus    = $null
+$script:AvailableEncoders = $null
+$script:LastBarLen        = 0
+$script:IsFirstRunSession = (-not (Test-Path -LiteralPath $StateFile))
+
+function Clear-OrphanedTempFiles {
+    # Remove leftover runtime cookie copies, subtitle work folders & parallel download folders from previously killed sessions
+    foreach ($item in (Get-ChildItem -LiteralPath $BaseDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_runtime_cookies_|_sub_work_|_dl_work_)(\d+)(_[A-Za-z0-9]+)?(\.txt)?$' })) {
+        $ownerPid = [int]$Matches[2]
+        if ($ownerPid -eq $PID) { continue }
+        $alive = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if (-not $alive) {
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# ============================================================================
+# 2. Persistent State Management (launcher.json)
+# ============================================================================
+function Load-LauncherState {
+    $hasExisting = (Test-Path -LiteralPath $StateFile)
+    $state = [PSCustomObject]@{
+        Proxy                  = ''
+        DownloadDir            = $DefaultDownloadDir
+        AutoUpdate             = $true
+        CookieMode             = 'file'      # 'file' | 'browser'
+        CookieBrowser          = 'firefox'   # 'firefox' | 'chrome' | 'edge' | 'brave'
+        PreferredEncoder       = ''          # '' (auto best) | 'hevc_nvenc_dual' | 'hevc_nvenc' | 'h264_nvenc' | 'libx264' | ...
+        GuideShown             = $hasExisting
+        DenoLastCheck          = ''
+        DenoAvailableVersion   = ''
+        DenoPendingUpdate      = $false
+        FfmpegLastCheck        = ''
+        FfmpegAvailableVersion = ''
+        FfmpegPendingUpdate    = $false
+    }
+    if ($hasExisting) {
+        try {
+            $loaded = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($prop in @('Proxy', 'DownloadDir', 'CookieMode', 'CookieBrowser', 'PreferredEncoder', 'DenoLastCheck', 'DenoAvailableVersion', 'FfmpegLastCheck', 'FfmpegAvailableVersion')) {
+                if ($null -ne $loaded.$prop -and ($prop -ne 'DownloadDir' -or -not [string]::IsNullOrWhiteSpace([string]$loaded.$prop))) {
+                    $state.$prop = [string]$loaded.$prop
+                }
+            }
+            foreach ($prop in @('AutoUpdate', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate')) {
+                if ($null -ne $loaded.$prop) { $state.$prop = [bool]$loaded.$prop }
+            }
+        } catch {}
+    }
+    if ($state.CookieMode -notin @('file', 'browser')) { $state.CookieMode = 'file' }
+    if ([string]::IsNullOrWhiteSpace($state.CookieBrowser)) { $state.CookieBrowser = 'firefox' }
+    return $state
+}
+
+function Save-LauncherState($state) {
+    $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+}
+
+function Get-SystemProxyAddress {
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$reg.ProxyServer)) {
+            $srv = ([string]$reg.ProxyServer).Trim()
+            if ($srv -match '(?i)https?=([^;\s]+)') { return "http://$($Matches[1])" }
+            if ($srv -notmatch '^[a-zA-Z]+://') { return "http://$srv" }
+            return $srv
+        }
+    } catch {}
+    return ''
+}
+
+# ============================================================================
+# 3. Utility & Formatting Helpers
+# ============================================================================
+function New-CurlArgs($state, [string[]]$extraArgs) {
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) {
+        $argsList.Add('-x')
+        $argsList.Add($state.Proxy)
+    }
+    if ($extraArgs) { $argsList.AddRange($extraArgs) }
+    return $argsList
+}
+
+function Extract-Urls([string]$text) {
+    $res = [PSCustomObject]@{ Urls = @(); RawCount = 0; DuplicateCount = 0 }
+    if ([string]::IsNullOrWhiteSpace($text)) { return $res }
+    # Negative lookahead splits even glued-together pastes like "https://a...https://b..."
+    $ms = [regex]::Matches($text, 'https?://(?:(?!https?://)[^\s"''<>])+')
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($m in $ms) {
+        $u = $m.Value.TrimEnd(')', ']', '}', ',', '.', ';', '。', '！', '，', '；')
+        if ([string]::IsNullOrWhiteSpace($u)) { continue }
+        $res.RawCount++
+        if ($seen.Add($u)) { $list.Add($u) } else { $res.DuplicateCount++ }
+    }
+    $res.Urls = @($list)
+    return $res
+}
+
+function Detect-Site([string]$url) {
+    if ($url -match '(?i)(bilibili\.com|b23\.tv)')      { return 'Bilibili' }
+    if ($url -match '(?i)(youtube\.com|youtu\.be)')     { return 'YouTube' }
+    if ($url -match '(?i)(douyin\.com|iesdouyin\.com)') { return 'Douyin' }
+    if ($url -match '(?i)(twitter\.com|x\.com)')        { return 'X/Twitter' }
+    return '通用站点'
+}
+
+function Format-FileSize($bytes) {
+    if ($null -eq $bytes -or $bytes -le 0) { return '未知' }
+    if ($bytes -ge 1GB) { return ('{0:N2} GB' -f ($bytes / 1GB)) }
+    if ($bytes -ge 1MB) { return ('{0:N1} MB' -f ($bytes / 1MB)) }
+    if ($bytes -ge 1KB) { return ('{0:N0} KB' -f ($bytes / 1KB)) }
+    return "$bytes B"
+}
+
+function Format-Duration($seconds) {
+    if ($null -eq $seconds -or $seconds -le 0) { return '' }
+    $ts = [TimeSpan]::FromSeconds([int]$seconds)
+    if ($ts.TotalHours -ge 1) { return ('{0:D2}:{1:D2}:{2:D2}' -f [int]$ts.TotalHours, $ts.Minutes, $ts.Seconds) }
+    return ('{0:D2}:{1:D2}' -f $ts.Minutes, $ts.Seconds)
+}
+
+function Format-CompactDate([string]$yyyymmdd) {
+    if ($yyyymmdd -match '^(\d{4})(\d{2})(\d{2})$') { return "$($Matches[1])-$($Matches[2])-$($Matches[3])" }
+    return $yyyymmdd
+}
+
+function Test-CheckIntervalDue([string]$lastCheckIso, [int]$intervalDays) {
+    if ([string]::IsNullOrWhiteSpace($lastCheckIso)) { return $true }
+    try { return (([DateTimeOffset]::Now - [DateTimeOffset]::Parse($lastCheckIso)).TotalDays -ge $intervalDays) }
+    catch { return $true }
+}
+
+function Parse-RangeExpression([string]$expr, [int]$maxIndex) {
+    $set = [System.Collections.Generic.HashSet[int]]::new()
+    if ([string]::IsNullOrWhiteSpace($expr)) { return @() }
+    $normalized = $expr -replace '[，、;\s]+', ',' -replace '[~～—–]', '-'
+    foreach ($part in ($normalized -split ',')) {
+        $p = $part.Trim()
+        if ($p -match '^(\d+)-(\d+)$') {
+            $a = [int]$Matches[1]; $b = [int]$Matches[2]
+            if ($a -gt $b) { $tmp = $a; $a = $b; $b = $tmp }
+            for ($k = [Math]::Max(1, $a); $k -le [Math]::Min($maxIndex, $b); $k++) { [void]$set.Add($k) }
+        } elseif ($p -match '^(\d+)$') {
+            $n = [int]$Matches[1]
+            if ($n -ge 1 -and $n -le $maxIndex) { [void]$set.Add($n) }
+        }
+    }
+    return @($set | Sort-Object)
+}
+
+function Format-CompactIndexSpec([int[]]$indices) {
+    if (-not $indices -or $indices.Count -eq 0) { return '' }
+    $sorted = @($indices | Sort-Object -Unique)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $start = $sorted[0]; $prev = $sorted[0]
+    for ($i = 1; $i -lt $sorted.Count; $i++) {
+        if ($sorted[$i] -eq ($prev + 1)) { $prev = $sorted[$i] }
+        else {
+            $parts.Add($(if ($start -eq $prev) { "$start" } else { "$start-$prev" }))
+            $start = $sorted[$i]; $prev = $sorted[$i]
+        }
+    }
+    $parts.Add($(if ($start -eq $prev) { "$start" } else { "$start-$prev" }))
+    return ($parts -join ',')
+}
+
+# ============================================================================
+# 4. Component Version, First-Run Bootstrap & Update Engine
+# ============================================================================
+function Get-LocalYtDlpVersion {
+    if (-not (Test-Path -LiteralPath $YtDlpExe)) { return '' }
+    try { return (& $YtDlpExe --version 2>$null | Select-Object -First 1).Trim() } catch { return '' }
+}
+
+function Get-LocalDenoVersion {
+    if (-not (Test-Path -LiteralPath $DenoExe)) { return '' }
+    try {
+        $line = (& $DenoExe --version 2>$null | Select-Object -First 1)
+        if ($line -match 'deno\s+([^\s]+)') { return $Matches[1].Trim() }
+    } catch {}
+    return ''
+}
+
+function Get-LocalFfmpegVersion {
+    if (-not (Test-Path -LiteralPath $FfmpegExe)) { return '' }
+    try {
+        $line = (& $FfmpegExe -version 2>$null | Select-Object -First 1)
+        if ($line -match '-(\d{8})\b') { return $Matches[1] }
+    } catch {}
+    return ''
+}
+
+function Expand-PortableZip([string]$zipPath, [string]$destDir) {
+    if (Test-Path -LiteralPath $destDir) { Remove-Item -LiteralPath $destDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    if (Get-Command 'tar.exe' -ErrorAction SilentlyContinue) {
+        & tar.exe -xf $zipPath -C $destDir
+        if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $destDir)
+        return $true
+    } catch { return $false }
+}
+
+function Invoke-GitHubDownload($state, [string]$url, [string]$destPath, [int]$connectTimeout = 10) {
+    if (Test-Path -LiteralPath $destPath) { Remove-Item -LiteralPath $destPath -Force -ErrorAction SilentlyContinue }
+    if (Get-Command 'curl.exe' -ErrorAction SilentlyContinue) {
+        $cArgs = New-CurlArgs $state @('-fL', '--retry', '2', '--connect-timeout', "$connectTimeout", '-#', '-o', $destPath, $url)
+        & curl.exe @cArgs | Out-Host
+        return ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $destPath))
+    }
+    # Fallback for older Windows 10 builds without built-in curl.exe
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $wc = New-Object System.Net.WebClient
+        if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) {
+            $wc.Proxy = New-Object System.Net.WebProxy($state.Proxy)
+        }
+        Write-Host "  正在下载（兼容模式，请耐心等待）..." -ForegroundColor DarkCyan
+        $wc.DownloadFile($url, $destPath)
+        $wc.Dispose()
+        return (Test-Path -LiteralPath $destPath)
+    } catch { return $false }
+}
+
+function Install-YtDlpBinary($state, [string]$banner = '更新') {
+    Write-Host "`n[$banner] 正在下载 yt-dlp 核心程序（约 23MB）..." -ForegroundColor Yellow
+    $tmpExe = Join-Path $BaseDir 'yt-dlp.exe.new'
+    if (-not (Invoke-GitHubDownload $state 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' $tmpExe)) {
+        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+        Write-Host "[失败] yt-dlp 下载失败，请检查网络或代理设置。" -ForegroundColor Red
+        return $false
+    }
+    $newVer = ''
+    try { $newVer = (& $tmpExe --version 2>$null | Select-Object -First 1).Trim() } catch {}
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($newVer)) {
+        try {
+            Move-Item -LiteralPath $tmpExe -Destination $YtDlpExe -Force
+            $script:VersionStatus = "$newVer (已$banner)"
+            Write-Host "[完成] yt-dlp $newVer 已就绪！" -ForegroundColor Green
+            return $true
+        } catch {
+            Write-Host "[失败] 替换 yt-dlp.exe 失败: $_" -ForegroundColor Red
+        }
+    } else {
+        Write-Host "[失败] 新下载的 yt-dlp.exe 校验未通过。" -ForegroundColor Red
+    }
+    Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+    return $false
+}
+
+function Invoke-YtDlpUpdate($state, [switch]$OnStartup) {
+    $localVer = Get-LocalYtDlpVersion
+    if ($OnStartup) { Write-Host "正在自动检查 yt-dlp 更新..." -ForegroundColor DarkCyan }
+    else            { Write-Host "`n正在检查 yt-dlp 最新版本（当前: $localVer）..." -ForegroundColor Cyan }
+
+    $cArgs = New-CurlArgs $state @('-sI', '-L', '--max-time', '6', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/yt-dlp/yt-dlp/releases/latest')
+    $effectiveUrl = (& curl.exe @cArgs 2>$null) -join ''
+    if ($effectiveUrl -notmatch '/releases/tag/([^/\s]+)$') {
+        $script:VersionStatus = "$localVer (检查超时，按 U 重试)"
+        if (-not $OnStartup) { Write-Host "[提示] 无法连接 GitHub（若网络受限，可按 P 配置代理）。" -ForegroundColor Yellow }
+        return
+    }
+    $remoteVer = $Matches[1].Trim()
+    if ($remoteVer -eq $localVer) {
+        $script:VersionStatus = "$localVer (最新)"
+        if (-not $OnStartup) { Write-Host "[最新] yt-dlp 已是最新版本 ($localVer)。" -ForegroundColor Green }
+        return
+    }
+
+    Write-Host "[发现新版本] yt-dlp: $localVer -> $remoteVer" -ForegroundColor Yellow
+    if (Install-YtDlpBinary $state '自动更新') {
+        if ($OnStartup) { Start-Sleep -Milliseconds 1000 }
+    } else {
+        $script:VersionStatus = "$localVer (发现新版 $remoteVer，下载失败)"
+    }
+}
+
+function Check-DenoUpdate($state, [switch]$VerboseOutput) {
+    $script:DenoLocalVer = Get-LocalDenoVersion
+    if (-not $script:DenoLocalVer) { return }
+    if ($VerboseOutput) { Write-Host "正在检测 Deno 最新版本（当前: $($script:DenoLocalVer)）..." -ForegroundColor DarkCyan }
+
+    $cArgs = New-CurlArgs $state @('-sI', '-L', '--max-time', '6', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/denoland/deno/releases/latest')
+    $effectiveUrl = (& curl.exe @cArgs 2>$null) -join ''
+    if ($effectiveUrl -match '/releases/tag/v?([^/\s]+)$') {
+        $remoteVer = $Matches[1].Trim()
+        $state.DenoLastCheck = [DateTimeOffset]::Now.ToString('o')
+        $state.DenoAvailableVersion = if ($remoteVer -ne $script:DenoLocalVer) { $remoteVer } else { '' }
+        Save-LauncherState $state
+        if ($VerboseOutput) {
+            if ($state.DenoAvailableVersion) { Write-Host "[Deno] 发现新版本: $remoteVer（可在 [U] 中预约下次启动更新）。" -ForegroundColor Yellow }
+            else                             { Write-Host "[Deno] 已是最新版本 ($($script:DenoLocalVer))。" -ForegroundColor Green }
+        }
+    } elseif ($VerboseOutput) { Write-Host "[Deno] 检测超时或网络不可达。" -ForegroundColor Yellow }
+}
+
+function Check-FfmpegUpdate($state, [switch]$VerboseOutput) {
+    $script:FfmpegLocalVer = Get-LocalFfmpegVersion
+    if (-not $script:FfmpegLocalVer) { return }
+    if ($VerboseOutput) { Write-Host "正在检测 FFmpeg 最新构建（当前: $(Format-CompactDate $script:FfmpegLocalVer)）..." -ForegroundColor DarkCyan }
+
+    $cArgs = New-CurlArgs $state @('-sI', '-L', '--max-time', '6', 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip')
+    $headers = (& curl.exe @cArgs 2>$null) -join "`n"
+    $matchesAll = [regex]::Matches($headers, '(?im)^last-modified:\s*(.+?)\s*$')
+    if ($matchesAll.Count -gt 0) {
+        try {
+            $lastMod = $matchesAll[$matchesAll.Count - 1].Groups[1].Value.Trim()
+            $remoteDate = [DateTimeOffset]::Parse($lastMod, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime().ToString('yyyyMMdd')
+            $state.FfmpegLastCheck = [DateTimeOffset]::Now.ToString('o')
+            $state.FfmpegAvailableVersion = if ($remoteDate -gt $script:FfmpegLocalVer) { $remoteDate } else { '' }
+            Save-LauncherState $state
+            if ($VerboseOutput) {
+                if ($state.FfmpegAvailableVersion) { Write-Host "[FFmpeg] 发现新构建: $(Format-CompactDate $remoteDate)（可在 [U] 中预约下次启动更新）。" -ForegroundColor Yellow }
+                else                               { Write-Host "[FFmpeg] 已是最新构建 ($(Format-CompactDate $script:FfmpegLocalVer))。" -ForegroundColor Green }
+            }
+        } catch {
+            if ($VerboseOutput) { Write-Host "[FFmpeg] 解析远端日期失败。" -ForegroundColor Yellow }
+        }
+    } elseif ($VerboseOutput) { Write-Host "[FFmpeg] 检测超时或网络不可达。" -ForegroundColor Yellow }
+}
+
+function Invoke-DenoInstallUpdate($state, [string]$BannerLabel = '预约更新') {
+    Write-Host "`n[$BannerLabel] 正在下载并部署 Deno（约 42MB）..." -ForegroundColor Yellow
+    $tmpZip = Join-Path $BaseDir '_tmp_deno.zip'
+    $tmpDir = Join-Path $BaseDir '_tmp_deno'
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    if (-not (Invoke-GitHubDownload $state 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip' $tmpZip 8)) {
+        if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        Write-Host "[失败] Deno 下载失败（预约状态已保留，下次启动重试或在 [U] 取消）。" -ForegroundColor Red
+        Start-Sleep -Milliseconds 1000
+        return
+    }
+    [void](Expand-PortableZip $tmpZip $tmpDir)
+    $newExe = Join-Path $tmpDir 'deno.exe'
+    $ok = $false
+    if (Test-Path -LiteralPath $newExe) {
+        $verLine = (& $newExe --version 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $verLine -match 'deno\s+([^\s]+)') {
+            try {
+                Move-Item -LiteralPath $newExe -Destination $DenoExe -Force
+                $script:DenoLocalVer = $Matches[1].Trim()
+                $state.DenoPendingUpdate = $false
+                $state.DenoAvailableVersion = ''
+                $state.DenoLastCheck = [DateTimeOffset]::Now.ToString('o')
+                Save-LauncherState $state
+                Write-Host "[完成] Deno 已部署/升级至 $($script:DenoLocalVer)！" -ForegroundColor Green
+                $ok = $true
+            } catch { Write-Host "[失败] 替换 deno.exe 失败: $_" -ForegroundColor Red }
+        }
+    }
+    if (-not $ok) { Write-Host "[失败] Deno 校验未通过，已保留原状态。" -ForegroundColor Red }
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 800
+}
+
+function Invoke-FfmpegInstallUpdate($state, [string]$BannerLabel = '预约更新') {
+    Write-Host "`n[$BannerLabel] 正在下载并部署 FFmpeg（约 200MB，请稍候）..." -ForegroundColor Yellow
+    $tmpZip = Join-Path $BaseDir '_tmp_ffmpeg.zip'
+    $tmpDir = Join-Path $BaseDir '_tmp_ffmpeg'
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    if (-not (Invoke-GitHubDownload $state 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' $tmpZip 10)) {
+        if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        Write-Host "[失败] FFmpeg 下载失败（预约状态已保留，下次启动重试或在 [U] 取消）。" -ForegroundColor Red
+        Start-Sleep -Milliseconds 1000
+        return
+    }
+    Write-Host "正在解压 FFmpeg..." -ForegroundColor DarkCyan
+    [void](Expand-PortableZip $tmpZip $tmpDir)
+    $newFfmpeg  = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'ffmpeg.exe'  -ErrorAction SilentlyContinue | Select-Object -First 1
+    $newFfprobe = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'ffprobe.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $ok = $false
+    if ($newFfmpeg -and $newFfprobe) {
+        $verLine = (& $newFfmpeg.FullName -version 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $verLine) {
+            try {
+                Move-Item -LiteralPath $newFfmpeg.FullName  -Destination $FfmpegExe  -Force
+                Move-Item -LiteralPath $newFfprobe.FullName -Destination $FfprobeExe -Force
+                $script:FfmpegLocalVer = Get-LocalFfmpegVersion
+                $state.FfmpegPendingUpdate = $false
+                $state.FfmpegAvailableVersion = ''
+                $state.FfmpegLastCheck = [DateTimeOffset]::Now.ToString('o')
+                Save-LauncherState $state
+                Write-Host "[完成] FFmpeg 已部署/升级至 $(Format-CompactDate $script:FfmpegLocalVer)！" -ForegroundColor Green
+                $ok = $true
+            } catch { Write-Host "[失败] 替换 FFmpeg 失败: $_" -ForegroundColor Red }
+        }
+    }
+    if (-not $ok) { Write-Host "[失败] FFmpeg 校验未通过，已保留原状态。" -ForegroundColor Red }
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 800
+}
+
+function Initialize-MissingDependencies($state) {
+    $needYtDlp  = -not (Test-Path -LiteralPath $YtDlpExe)
+    $needDeno   = -not (Test-Path -LiteralPath $DenoExe)
+    $needFfmpeg = (-not (Test-Path -LiteralPath $FfmpegExe)) -or (-not (Test-Path -LiteralPath $FfprobeExe))
+    if (-not ($needYtDlp -or $needDeno -or $needFfmpeg)) { return $false }
+
+    if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "          首次运行自动部署 - 正在准备下载所需组件" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "  只需首次联网下载一次，全部来自开源项目官方源，免费无广告：" -ForegroundColor Gray
+    Write-Host "  程序目录 : $BaseDir" -ForegroundColor Gray
+    Write-Host "  待下载项 :" -ForegroundColor Yellow
+    if ($needYtDlp)  { Write-Host "    - yt-dlp.exe (视频下载核心，约 23 MB)" -ForegroundColor White }
+    if ($needDeno)   { Write-Host "    - deno.exe   (YouTube 解析加速组件，约 42 MB)" -ForegroundColor White }
+    if ($needFfmpeg) { Write-Host "    - FFmpeg     (高清音视频合并与字幕压制工具，约 200 MB)" -ForegroundColor White }
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+
+    $sysProxy = Get-SystemProxyAddress
+    if ([string]::IsNullOrWhiteSpace($state.Proxy)) {
+        if ($sysProxy) {
+            Write-Host "[已自动检测到系统代理] $sysProxy（直接回车即可自动使用）" -ForegroundColor Green
+        } else {
+            Write-Host "提示：组件托管在 GitHub，国内直连若较慢可输入代理地址（常见如 http://127.0.0.1:7890 或 7897 / 10809）。" -ForegroundColor Gray
+        }
+        $initProxy = (Read-Host "代理地址（直接回车使用$(if ($sysProxy) { '系统代理' } else { '直连/默认网络' })）").Trim()
+        if (-not [string]::IsNullOrWhiteSpace($initProxy)) {
+            $state.Proxy = $initProxy
+            Save-LauncherState $state
+        }
+    }
+
+    if ($needYtDlp) {
+        while (-not (Install-YtDlpBinary $state '首次部署')) {
+            Write-Host "`n[提示] 可能是 GitHub 暂时连接超时。" -ForegroundColor Yellow
+            $retry = (Read-Host "输入新的代理地址立即重试（如 http://127.0.0.1:7890），输入 R 直接重试，或直接回车退出").Trim()
+            if ([string]::IsNullOrWhiteSpace($retry)) { exit 1 }
+            if ($retry -inotmatch '^(r|retry)$') {
+                $state.Proxy = $retry
+                Save-LauncherState $state
+            }
+        }
+    }
+    if ($needDeno)   { Invoke-DenoInstallUpdate   -state $state -BannerLabel '首次部署' }
+    if ($needFfmpeg) { Invoke-FfmpegInstallUpdate -state $state -BannerLabel '首次部署' }
+    if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
+
+    Write-Host "`n自动部署完成！接下来进入极速上手引导..." -ForegroundColor Green
+    Start-Sleep -Milliseconds 1000
+    return $needYtDlp
+}
+
+function Get-ComponentStatusLine($state) {
+    $denoPart = if (-not $script:DenoLocalVer) { 'Deno 未安装' }
+        elseif ($state.DenoPendingUpdate)      { "Deno $($script:DenoLocalVer) [已预约下次启动更新]" }
+        elseif ($state.DenoAvailableVersion)   { "Deno $($script:DenoLocalVer) [发现新版 $($state.DenoAvailableVersion)]" }
+        else                                   { "Deno $($script:DenoLocalVer) (最新)" }
+
+    $ffPart = if (-not $script:FfmpegLocalVer) { 'FFmpeg 未安装' }
+        else {
+            $d = Format-CompactDate $script:FfmpegLocalVer
+            if ($state.FfmpegPendingUpdate)      { "FFmpeg $d [已预约下次启动更新]" }
+            elseif ($state.FfmpegAvailableVersion) { "FFmpeg $d [发现新版 $(Format-CompactDate $state.FfmpegAvailableVersion)]" }
+            else                                   { "FFmpeg $d (最新)" }
+        }
+    return "$denoPart  |  $ffPart"
+}
+
+# ============================================================================
+# 5. Account & Cookie Verification / Browser Direct-Read / Quick Import
+# ============================================================================
+function Resolve-CookieFile([string]$site) {
+    if ($site -eq 'Bilibili') {
+        $p = Join-Path $BaseDir 'bilibili_cookies.txt'
+        if (Test-Path -LiteralPath $p) { return $p }
+    } elseif ($site -eq 'YouTube') {
+        $p = Join-Path $BaseDir 'youtube_cookies.txt'
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    $common = Join-Path $BaseDir 'cookies.txt'
+    if (Test-Path -LiteralPath $common) { return $common }
+    return $null
+}
+
+function Inspect-CookieFileAuth([string]$filePath, [string[]]$keyNames) {
+    if (-not $filePath -or -not (Test-Path -LiteralPath $filePath)) {
+        return [PSCustomObject]@{ Exists = $false; HasAuth = $false; ValidAuth = $false; NearestExpiry = $null }
+    }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $hasAuth = $false; $validAuth = $false; $minExp = [long]::MaxValue
+    foreach ($line in (Get-Content -LiteralPath $filePath -ErrorAction SilentlyContinue)) {
+        $cleanLine = if ($line -and $line.StartsWith('#HttpOnly_')) { $line.Substring(10) } else { $line }
+        if ([string]::IsNullOrWhiteSpace($cleanLine) -or $cleanLine.StartsWith('#')) { continue }
+        $cols = $cleanLine -split "`t"
+        if ($cols.Count -lt 7) { continue }
+        if ($cols[5] -in $keyNames) {
+            $hasAuth = $true
+            $exp = 0L
+            [void][long]::TryParse($cols[4], [ref]$exp)
+            if ($exp -eq 0 -or $exp -gt $now) {
+                $validAuth = $true
+                if ($exp -gt 0 -and $exp -lt $minExp) { $minExp = $exp }
+            }
+        }
+    }
+    $expStr = if ($minExp -lt [long]::MaxValue) { [DateTimeOffset]::FromUnixTimeSeconds($minExp).ToLocalTime().ToString('yyyy-MM-dd') } else { '' }
+    return [PSCustomObject]@{ Exists = $true; HasAuth = $hasAuth; ValidAuth = $validAuth; NearestExpiry = $expStr }
+}
+
+function Test-BilibiliLoginStatus($state) {
+    if ($state.CookieMode -eq 'browser') {
+        $browser = $state.CookieBrowser
+        return [PSCustomObject]@{
+            Mode     = 'browser'
+            IsLogin  = $null
+            IsVip    = $false
+            Summary  = "实时直读浏览器 ($browser) — 下载时自动读取当前登录态"
+            Color    = 'Cyan'
+            ShortTag = "浏览器直读 ($browser)"
+        }
+    }
+
+    $cookieFile = Resolve-CookieFile 'Bilibili'
+    if (-not $cookieFile) {
+        return [PSCustomObject]@{
+            Mode     = 'file'
+            IsLogin  = $false
+            IsVip    = $false
+            Summary  = "未配置 Cookie（未登录常限 480P/720P，按 K 一键导入或切换浏览器直读）"
+            Color    = 'DarkYellow'
+            ShortTag = '未登录'
+        }
+    }
+
+    $leaf = Split-Path -Leaf $cookieFile
+    $cArgs = New-CurlArgs $state @('-s', '--max-time', '5', '-b', $cookieFile, '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'https://api.bilibili.com/x/web-interface/nav')
+    $raw = (& curl.exe @cArgs 2>$null) -join ''
+    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+        try {
+            $j = $raw | ConvertFrom-Json
+            if ($j.code -eq 0 -and $j.data.isLogin -eq $true) {
+                $uname = [string]$j.data.uname
+                $isVip = ($j.data.vipStatus -eq 1)
+                $vipLabel = if ($isVip) {
+                    if ($j.data.vipType -eq 2) { '年度大会员 · 可下4K/高码率' } else { '大会员 · 可下4K/高码率' }
+                } else { '普通账号 · 最高1080P' }
+                return [PSCustomObject]@{
+                    Mode     = 'file'
+                    IsLogin  = $true
+                    IsVip    = $isVip
+                    Uname    = $uname
+                    Summary  = "已登录 [$uname] ($vipLabel)  [$leaf]"
+                    Color    = 'Green'
+                    ShortTag = "已登录: $uname ($vipLabel)"
+                }
+            }
+            return [PSCustomObject]@{
+                Mode     = 'file'
+                IsLogin  = $false
+                IsVip    = $false
+                Summary  = "Cookie 已失效或未登录！($leaf) — 将被限制低画质，请按 K 重新导入"
+                Color    = 'Red'
+                ShortTag = 'Cookie已失效!'
+            }
+        } catch {}
+    }
+
+    # Offline/API fallback: inspect SESSDATA locally
+    $meta = Inspect-CookieFileAuth $cookieFile @('SESSDATA')
+    if ($meta.ValidAuth) {
+        return [PSCustomObject]@{
+            Mode     = 'file'
+            IsLogin  = $true
+            IsVip    = $false
+            Summary  = "已加载 $leaf（联网验活超时，本地 SESSDATA 有效$(if ($meta.NearestExpiry) { "至 $($meta.NearestExpiry)" })）"
+            Color    = 'Yellow'
+            ShortTag = "已加载 $leaf"
+        }
+    }
+    return [PSCustomObject]@{
+        Mode     = 'file'
+        IsLogin  = $false
+        IsVip    = $false
+        Summary  = "$leaf 缺少有效 SESSDATA（未登录或已过期，请按 K 更新）"
+        Color    = 'Red'
+        ShortTag = 'Cookie无效!'
+    }
+}
+
+function Test-YouTubeCookieStatus($state) {
+    if ($state.CookieMode -eq 'browser') {
+        return [PSCustomObject]@{
+            Summary = "实时直读浏览器 ($($state.CookieBrowser))"
+            Color   = 'Cyan'
+        }
+    }
+    $cookieFile = Resolve-CookieFile 'YouTube'
+    if (-not $cookieFile) {
+        return [PSCustomObject]@{
+            Summary = "未配置（多数公开视频免登录可下；需登录视频按 K 导入）"
+            Color   = 'Gray'
+        }
+    }
+    $leaf = Split-Path -Leaf $cookieFile
+    $meta = Inspect-CookieFileAuth $cookieFile @('SAPISID', '__Secure-3PAPISID', 'LOGIN_INFO', 'SID')
+    if ($meta.ValidAuth) {
+        $expNote = if ($meta.NearestExpiry) { "有效至 $($meta.NearestExpiry)" } else { '含有效登录态' }
+        return [PSCustomObject]@{ Summary = "已加载 $leaf（$expNote）"; Color = 'Green' }
+    }
+    if ($meta.HasAuth) {
+        return [PSCustomObject]@{ Summary = "$leaf 登录 Cookie 已过期，请按 K 重新导入"; Color = 'Red' }
+    }
+    return [PSCustomObject]@{ Summary = "$leaf 未含 YouTube 登录态（按 K 导入 youtube_cookies.txt）"; Color = 'DarkYellow' }
+}
+
+function Refresh-AccountStatuses($state) {
+    $script:BiliAccount    = Test-BilibiliLoginStatus $state
+    $script:YtCookieStatus = Test-YouTubeCookieStatus $state
+}
+
+function Test-BrowserCookieReadable([string]$browserName) {
+    Write-Host "`n正在实测读取 $browserName 浏览器 Cookie..." -ForegroundColor Cyan
+    $out = (& $YtDlpExe --cookies-from-browser $browserName --no-playlist --simulate --no-warnings --print '%(id)s' 'https://www.bilibili.com/video/BV1kjyYYjE3i/' 2>&1) | Out-String
+    if ($LASTEXITCODE -eq 0) {
+        return [PSCustomObject]@{ Ok = $true; Message = "实测通过！可以直接实时读取 $browserName 浏览器中的登录态。" }
+    }
+    $reason = if ($out -match 'Could not copy.*cookie database') {
+        "$browserName 正在运行并锁定了 Cookie 数据库（且 Windows 版 Chrome/Edge 启用了 App-Bound 加密，外部程序通常无法解密）。"
+    } elseif ($out -match 'DPAPI|decrypt') {
+        "Windows 版 $browserName 启用了 App-Bound Encryption 加密保护，拒绝外部程序直接解密 Cookie。"
+    } else {
+        ($out -split "`r?`n" | Where-Object { $_ -match 'ERROR:' } | Select-Object -First 1)
+    }
+    return [PSCustomObject]@{ Ok = $false; Message = $reason }
+}
+
+function Import-CookieContent([string]$rawText, [string]$sourceLabel, $state) {
+    if ([string]::IsNullOrWhiteSpace($rawText)) {
+        Write-Host "[失败] $sourceLabel 内容为空。" -ForegroundColor Red
+        return $false
+    }
+    $lines = @(
+        $rawText -split "`r?`n" | ForEach-Object {
+            if ($_ -and $_.StartsWith('#HttpOnly_')) { $_.Substring(10) } else { $_ }
+        } | Where-Object { $_ -and -not $_.StartsWith('#') -and ($_ -split "`t").Count -ge 7 }
+    )
+    if ($lines.Count -eq 0) {
+        Write-Host "[失败] $sourceLabel 不是有效的 Netscape cookies.txt 格式（请使用 Get cookies.txt LOCALLY 插件导出/复制）。" -ForegroundColor Red
+        return $false
+    }
+
+    $hasBili = $false; $hasYt = $false
+    foreach ($l in $lines) {
+        $dom = ($l -split "`t")[0].ToLowerInvariant()
+        if ($dom -like '*bilibili.com*') { $hasBili = $true }
+        if ($dom -like '*youtube.com*' -or $dom -like '*google.com*') { $hasYt = $true }
+    }
+
+    $targetName = if ($hasBili -and -not $hasYt) { 'bilibili_cookies.txt' }
+        elseif ($hasYt -and -not $hasBili)       { 'youtube_cookies.txt' }
+        else                                     { 'cookies.txt' }
+
+    $targetPath = Join-Path $BaseDir $targetName
+    [System.IO.File]::WriteAllText($targetPath, $rawText.Trim() + "`r`n", [System.Text.UTF8Encoding]::new($false))
+    $state.CookieMode = 'file'
+    Save-LauncherState $state
+    Write-Host "[已导入] 已保存到 $targetName（共 $($lines.Count) 条 Cookie），正在验证登录状态..." -ForegroundColor Green
+    Refresh-AccountStatuses $state
+    Write-Host "  B站账号 : $($script:BiliAccount.Summary)" -ForegroundColor $script:BiliAccount.Color
+    Write-Host "  YouTube : $($script:YtCookieStatus.Summary)" -ForegroundColor $script:YtCookieStatus.Color
+    return $true
+}
+
+function Import-LatestCookieFromDownloads($state) {
+    $dlFolder = Join-Path $env:USERPROFILE 'Downloads'
+    if (-not (Test-Path $dlFolder)) {
+        Write-Host "[提示] 未找到系统下载目录: $dlFolder" -ForegroundColor Yellow
+        return
+    }
+    $candidates = @(
+        Get-ChildItem -Path $dlFolder -Filter '*cookie*.txt' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 8
+    )
+    if ($candidates.Count -eq 0) {
+        Write-Host "`n[提示] 在 $dlFolder 中未找到名称含 cookie 的 .txt 文件。" -ForegroundColor Yellow
+        Write-Host "请先在浏览器点 Get cookies.txt LOCALLY 插件的 Export 导出后再试。" -ForegroundColor Gray
+        return
+    }
+
+    Write-Host "`n在系统「下载」目录找到以下最新 Cookie 文件：" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $candidates.Count; $i++) {
+        $f = $candidates[$i]
+        Write-Host ("  [{0}] {1}  ({2:yyyy-MM-dd HH:mm})" -f ($i + 1), $f.Name, $f.LastWriteTime)
+    }
+    $pick = (Read-Host "输入编号导入（直接回车导入最新第 [1] 个，输入 0 取消）").Trim()
+    if ($pick -eq '0') { return }
+    if ([string]::IsNullOrEmpty($pick)) { $pick = '1' }
+    $idx = 0
+    if (-not [int]::TryParse($pick, [ref]$idx) -or $idx -lt 1 -or $idx -gt $candidates.Count) {
+        Write-Host "无效编号。" -ForegroundColor Red
+        return
+    }
+    $chosen = $candidates[$idx - 1]
+    $raw = [System.IO.File]::ReadAllText($chosen.FullName, [System.Text.UTF8Encoding]::new($false))
+    Import-CookieContent -rawText $raw -sourceLabel $chosen.Name -state $state | Out-Null
+}
+
+function Show-CookieManager($state) {
+    while ($true) {
+        Write-Host ""
+        Write-Host "================ 账号与 Cookie 管理 ================" -ForegroundColor Cyan
+        $modeLabel = if ($state.CookieMode -eq 'browser') { "实时直读浏览器 ($($state.CookieBrowser))" } else { '本地 Cookie 文件' }
+        Write-Host "  当前模式 : $modeLabel" -ForegroundColor White
+        Write-Host "  B站状态  : $($script:BiliAccount.Summary)" -ForegroundColor $script:BiliAccount.Color
+        Write-Host "  YouTube  : $($script:YtCookieStatus.Summary)" -ForegroundColor $script:YtCookieStatus.Color
+        Write-Host "----------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  [1] 立即刷新并联网验证 B 站 / YouTube 登录状态"
+        Write-Host "  [2] 一键从系统「下载」目录导入最新 Cookie（Chrome/Edge 推荐）" -ForegroundColor Green
+        Write-Host "  [3] 一键从剪贴板导入 Cookie（插件点 Copy 后按此项）" -ForegroundColor Green
+        Write-Host "  [4] 开启「浏览器实时直读」（推荐 Firefox；自动读取当前登录网页）" -ForegroundColor Cyan
+        Write-Host "  [5] 切回「本地 Cookie 文件」模式"
+        Write-Host "  [6] 查看导出 Cookie 简明步骤"
+        Write-Host "  [0] 返回主界面"
+        Write-Host ""
+
+        $sel = (Read-Host "请选择操作 [0-6]").Trim()
+        switch ($sel) {
+            '1' {
+                Write-Host "`n正在验证账号状态..." -ForegroundColor Cyan
+                Refresh-AccountStatuses $state
+                Write-Host "  B站状态 : $($script:BiliAccount.Summary)" -ForegroundColor $script:BiliAccount.Color
+                Write-Host "  YouTube : $($script:YtCookieStatus.Summary)" -ForegroundColor $script:YtCookieStatus.Color
+            }
+            '2' { Import-LatestCookieFromDownloads $state }
+            '3' {
+                $clip = ''
+                try { $clip = Get-Clipboard -Format Text -ErrorAction SilentlyContinue } catch {}
+                Import-CookieContent -rawText $clip -sourceLabel '剪贴板' -state $state | Out-Null
+            }
+            '4' {
+                Write-Host "`n请选择要直读的浏览器（Windows 下 Firefox 支持开着网页直接读取；Chrome/Edge 可能受系统加密限制）：" -ForegroundColor Yellow
+                Write-Host "  [1] firefox（强烈推荐，开着浏览器即可实时同步登录态）"
+                Write-Host "  [2] chrome"
+                Write-Host "  [3] edge"
+                Write-Host "  [4] brave"
+                $bSel = (Read-Host "选择浏览器 [默认 1]").Trim()
+                $browser = switch ($bSel) {
+                    ''  { 'firefox' }
+                    '1' { 'firefox' }
+                    '2' { 'chrome' }
+                    '3' { 'edge' }
+                    '4' { 'brave' }
+                    default { $null }
+                }
+                if (-not $browser) { Write-Host "无效选项。" -ForegroundColor Red; continue }
+                $check = Test-BrowserCookieReadable $browser
+                if ($check.Ok) {
+                    $state.CookieMode = 'browser'
+                    $state.CookieBrowser = $browser
+                    Save-LauncherState $state
+                    Refresh-AccountStatuses $state
+                    Write-Host "[成功] $($check.Message)" -ForegroundColor Green
+                } else {
+                    Write-Host "[不可用] $($check.Message)" -ForegroundColor Red
+                    Write-Host "建议：改用 Firefox 实时直读，或在 Chrome/Edge 用插件导出后按本菜单 [2]/[3] 一键导入。" -ForegroundColor Yellow
+                }
+            }
+            '5' {
+                $state.CookieMode = 'file'
+                Save-LauncherState $state
+                Refresh-AccountStatuses $state
+                Write-Host "[已切换] 已切回本地 Cookie 文件模式。" -ForegroundColor Green
+            }
+            '6' {
+                Write-Host "`n--- 获取 Cookie 极简步骤 ---" -ForegroundColor Cyan
+                Write-Host "1. 方案 A（全自动）：在 Firefox 浏览器登录 B 站 / YouTube，在本菜单选 [4] 开启 Firefox 直读。"
+                Write-Host "2. 方案 B（Chrome/Edge）：安装开源扩展「Get cookies.txt LOCALLY」："
+                Write-Host "   - 打开已登录的 B 站网页，点插件上方单独的「Copy」或「Export」（切勿点 Export All Cookies）。"
+                Write-Host "   - 回到本菜单按 [3]（剪贴板导入）或 [2]（下载目录导入），即可自动识别并验活。"
+                Write-Host "   - YouTube 建议在无痕窗口登录后访问 https://www.youtube.com/robots.txt 导出并立刻关窗。"
+            }
+            '0' { return }
+            ''  { return }
+            default { Write-Host "无效选项。" -ForegroundColor Red }
+        }
+    }
+}
+
+# ============================================================================
+# 6. Media Format Translation & Parser
+# ============================================================================
+function Get-VideoCodecInfo([string]$vcodec) {
+    if ([string]::IsNullOrWhiteSpace($vcodec) -or $vcodec -eq 'none') { return @{ Family = 'none'; Short = '无视频'; Desc = '纯音频' } }
+    $v = $vcodec.ToLowerInvariant()
+    if ($v -like 'avc1*' -or $v -like 'h264*')                              { return @{ Family = 'H264'; Short = 'H.264'; Desc = 'H.264 (兼容性最好，全设备/剪辑软件通吃)' } }
+    if ($v -like 'hev1*' -or $v -like 'hvc1*' -or $v -like 'hevc*' -or $v -like 'h265*') { return @{ Family = 'H265'; Short = 'H.265'; Desc = 'H.265 (画质高、体积省一半，主流播放器支持)' } }
+    if ($v -like 'av01*' -or $v -like 'av1*')                               { return @{ Family = 'AV1';  Short = 'AV1';   Desc = 'AV1 (最新编码、压缩率最高，适合新设备观看)' } }
+    if ($v -like 'vp9*'  -or $v -like 'vp09*')                              { return @{ Family = 'VP9';  Short = 'VP9';   Desc = 'VP9 (YouTube常用高清编码，兼容性良好)' } }
+    if ($v -like 'vp8*')                                                    { return @{ Family = 'VP8';  Short = 'VP8';   Desc = 'VP8 (旧版网页视频编码)' } }
+    return @{ Family = $vcodec; Short = $vcodec; Desc = "$vcodec (其他视频编码)" }
+}
+
+function Get-AudioCodecInfo([string]$acodec, [string]$ext) {
+    if ([string]::IsNullOrWhiteSpace($acodec) -or $acodec -eq 'none') { return @{ Short = '无音频'; Desc = '纯视频流' } }
+    $a = $acodec.ToLowerInvariant()
+    if ($a -like 'flac*')                              { return @{ Short = 'FLAC';   Desc = 'FLAC 无损音质 (收藏首选)' } }
+    if ($a -like 'ec-3*' -or $a -like 'ac-3*' -or $a -like 'eac3*') { return @{ Short = 'Dolby';  Desc = '杜比全景声 / 多声道环绕音' } }
+    if ($a -like 'opus*')                              { return @{ Short = 'Opus';   Desc = 'Opus 高效高音质 (YouTube 推荐音轨)' } }
+    if ($a -like 'mp4a.40.2*')                         { return @{ Short = 'AAC-LC'; Desc = 'AAC 标准音质 (MP4 最兼容)' } }
+    if ($a -like 'mp4a.40.5*')                         { return @{ Short = 'HE-AAC'; Desc = 'HE-AAC 低码率省流量音质' } }
+    if ($a -like 'mp4a*' -or $a -like 'aac*')          { return @{ Short = 'AAC';    Desc = 'AAC 音频 (通用兼容)' } }
+    return @{ Short = $acodec; Desc = "$acodec ($ext)" }
+}
+
+function Get-ResolutionLabel($width, $height) {
+    if (-not $width -or -not $height) { return @{ Rank = 0; Label = '未知分辨率'; Detail = '未知' } }
+    $w = [int]$width; $h = [int]$height
+    $shortSide = [Math]::Min($w, $h)
+    $longSide  = [Math]::Max($w, $h)
+    $orient = if ($h -gt $w) { ' 竖屏' } elseif (($w / [double]$h) -ge 2.05) { ' 超宽屏' } else { '' }
+
+    if     ($shortSide -ge 4300 -or $longSide -ge 7600) { $rank = 4320; $tier = '8K 超高清' }
+    elseif ($shortSide -ge 2100 -or $longSide -ge 3800) { $rank = 2160; $tier = '4K 超清' }
+    elseif ($shortSide -ge 1400 -or $longSide -ge 2500) { $rank = 1440; $tier = '2K 高清' }
+    elseif ($shortSide -ge 1050 -or $longSide -ge 1900) { $rank = 1080; $tier = '1080P 全高清' }
+    elseif ($shortSide -ge 700  -or $longSide -ge 1260) { $rank = 720;  $tier = '720P 高清' }
+    elseif ($shortSide -ge 460  -or $longSide -ge 840)  { $rank = 480;  $tier = '480P 清晰' }
+    elseif ($shortSide -ge 340  -or $longSide -ge 620)  { $rank = 360;  $tier = '360P 流畅' }
+    else                                                { $rank = $shortSide; $tier = "${shortSide}P" }
+
+    return @{ Rank = $rank; Label = "${tier}${orient}"; Detail = "${w}x${h}" }
+}
+
+function Parse-MediaFormats($infoJson) {
+    $videoItems = [System.Collections.Generic.List[object]]::new()
+    $audioItems = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($f in $infoJson.formats) {
+        $ext    = [string]$f.ext
+        $vcodec = if ($f.vcodec) { [string]$f.vcodec } else { 'none' }
+        $acodec = if ($f.acodec) { [string]$f.acodec } else { 'none' }
+        if ($ext -eq 'mhtml' -or ($vcodec -eq 'none' -and $acodec -eq 'none')) { continue }
+
+        $sizeBytes = if ($f.filesize) { [double]$f.filesize } elseif ($f.filesize_approx) { [double]$f.filesize_approx } else { 0 }
+        $vbr = if ($f.vbr) { [double]$f.vbr } elseif ($f.tbr -and $acodec -eq 'none') { [double]$f.tbr } else { 0 }
+        $abr = if ($f.abr) { [double]$f.abr } elseif ($f.tbr -and $vcodec -eq 'none') { [double]$f.tbr } else { 0 }
+        $tbr = if ($f.tbr) { [double]$f.tbr } else { $vbr + $abr }
+        $fps = if ($f.fps) { [int][Math]::Round([double]$f.fps) } else { 0 }
+
+        if ($vcodec -ne 'none') {
+            $res = Get-ResolutionLabel $f.width $f.height
+            $vc  = Get-VideoCodecInfo $vcodec
+            $hasAudio = ($acodec -ne 'none')
+            $videoItems.Add([PSCustomObject]@{
+                FormatId     = [string]$f.format_id
+                Ext          = $ext
+                QualityRank  = $res.Rank
+                ResLabel     = $res.Label
+                ResDetail    = $res.Detail
+                Fps          = $fps
+                CodecFamily  = $vc.Family
+                CodecShort   = $vc.Short
+                CodecRaw     = $vcodec
+                CodecDesc    = if ($hasAudio) { "$($vc.Desc) [已含音频]" } else { $vc.Desc }
+                BitrateKbps  = [int][Math]::Round($tbr)
+                SizeBytes    = $sizeBytes
+                SizeText     = Format-FileSize $sizeBytes
+                HasAudio     = $hasAudio
+                TierTag      = ''
+                DynamicRange = if ($f.dynamic_range -and $f.dynamic_range -ne 'SDR') { [string]$f.dynamic_range } else { '' }
+            })
+        } elseif ($acodec -ne 'none') {
+            $ac = Get-AudioCodecInfo $acodec $ext
+            $audioItems.Add([PSCustomObject]@{
+                FormatId    = [string]$f.format_id
+                Ext         = $ext
+                CodecShort  = $ac.Short
+                CodecRaw    = $acodec
+                CodecDesc   = $ac.Desc
+                BitrateKbps = [int][Math]::Round($(if ($abr -gt 0) { $abr } else { $tbr }))
+                SizeBytes   = $sizeBytes
+                SizeText    = Format-FileSize $sizeBytes
+                Lang        = if ($f.language) { [string]$f.language } else { '' }
+            })
+        }
+    }
+
+    foreach ($g in ($videoItems | Group-Object { "$($_.QualityRank)|$($_.CodecFamily)" })) {
+        if ($g.Count -ge 2) {
+            $sorted = $g.Group | Sort-Object BitrateKbps -Descending
+            if ($sorted[1].BitrateKbps -gt 0 -and ($sorted[0].BitrateKbps / $sorted[1].BitrateKbps) -ge 1.35) {
+                $sorted[0].TierTag = '高码率'
+            }
+        }
+    }
+    foreach ($v in $videoItems) {
+        $tags = [System.Collections.Generic.List[string]]::new()
+        if ($v.TierTag)      { $tags.Add($v.TierTag) }
+        if ($v.DynamicRange) { $tags.Add($v.DynamicRange) }
+        if ($v.Fps -ge 50)   { $tags.Add("$($v.Fps)帧") }
+        $tagStr = if ($tags.Count -gt 0) { " [$($tags -join '/')]" } else { '' }
+        $v | Add-Member -NotePropertyName 'DisplayQuality' -NotePropertyValue "$($v.ResLabel)$tagStr ($($v.ResDetail)$(if ($v.Fps) { " $($v.Fps)fps" }))" -Force
+    }
+
+    $codecRank = @{ 'H264' = 3; 'H265' = 2; 'VP9' = 2; 'AV1' = 1 }
+    $sortedVideos = @($videoItems | Sort-Object `
+        @{ Expression = { $_.QualityRank }; Descending = $true }, `
+        @{ Expression = { if ($_.TierTag) { 1 } else { 0 } }; Descending = $true }, `
+        @{ Expression = { $_.BitrateKbps }; Descending = $true }, `
+        @{ Expression = { if ($codecRank.ContainsKey($_.CodecFamily)) { $codecRank[$_.CodecFamily] } else { 0 } }; Descending = $true })
+
+    $sortedAudios = @($audioItems | Sort-Object `
+        @{ Expression = { if ($_.CodecShort -eq 'FLAC') { 3 } elseif ($_.CodecShort -eq 'Dolby') { 2 } else { 1 } }; Descending = $true }, `
+        @{ Expression = { $_.BitrateKbps }; Descending = $true }, `
+        @{ Expression = { $_.SizeBytes }; Descending = $true })
+
+    return [PSCustomObject]@{
+        Title          = [string]$infoJson.title
+        Uploader       = [string]$infoJson.uploader
+        Duration       = Format-Duration $infoJson.duration
+        MaxQualityRank = if ($sortedVideos.Count -gt 0) { $sortedVideos[0].QualityRank } else { 0 }
+        Videos         = $sortedVideos
+        Audios         = $sortedAudios
+    }
+}
+
+# ============================================================================
+# 7. Shared WinForms UI Helpers & Visual Pickers
+# ============================================================================
+$script:DpiScale = 1.0
+
+function Initialize-WinForms {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'Win32DpiHelper').Type) {
+            Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class Win32DpiHelper { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
+        }
+        [void][Win32DpiHelper]::SetProcessDPIAware()
+    } catch {}
+    try {
+        $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+        $script:DpiScale = [Math]::Max(1.0, ($g.DpiX / 96.0))
+        $g.Dispose()
+    } catch {
+        $script:DpiScale = 1.0
+    }
+}
+
+function Scale-Px([int]$px) {
+    return [int][Math]::Round($px * $script:DpiScale)
+}
+
+function New-StyledForm([string]$title, [int]$width, [int]$height, [int]$minW, [int]$minH) {
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $w  = [Math]::Min((Scale-Px $width),  [int]([Math]::Floor($wa.Width  * 0.92)))
+    $h  = [Math]::Min((Scale-Px $height), [int]([Math]::Floor($wa.Height * 0.90)))
+    $mw = [Math]::Min((Scale-Px $minW),   $w)
+    $mh = [Math]::Min((Scale-Px $minH),   $h)
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $title
+    $form.Size = New-Object System.Drawing.Size($w, $h)
+    $form.MinimumSize = New-Object System.Drawing.Size($mw, $mh)
+    $form.StartPosition = 'CenterScreen'
+    $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+    $form.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    if (Test-Path -LiteralPath $IconFile) {
+        try { $form.Icon = New-Object System.Drawing.Icon($IconFile) } catch {}
+    }
+    $form.TopMost = $true
+    $form.Add_Shown({ $form.TopMost = $false; $form.Activate() })
+    return $form
+}
+
+function New-StyledGrid($columnsSpec) {
+    $grid = New-Object System.Windows.Forms.DataGridView
+    $grid.Dock = 'Fill'
+    $grid.AllowUserToAddRows = $false
+    $grid.AllowUserToDeleteRows = $false
+    $grid.AllowUserToResizeRows = $false
+    $grid.RowHeadersVisible = $false
+    $grid.SelectionMode = 'FullRowSelect'
+    $grid.MultiSelect = $false
+    $grid.BackgroundColor = [System.Drawing.Color]::White
+    $grid.BorderStyle = 'FixedSingle'
+    $grid.GridColor = [System.Drawing.Color]::FromArgb(230, 234, 240)
+    $grid.AlternatingRowsDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(247, 250, 253)
+    $grid.DefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(214, 234, 255)
+    $grid.DefaultCellStyle.SelectionForeColor = [System.Drawing.Color]::FromArgb(20, 35, 55)
+    $grid.DefaultCellStyle.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 2), (Scale-Px 4), (Scale-Px 2))
+    $grid.RowTemplate.Height = Scale-Px 30
+    $grid.ColumnHeadersHeight = Scale-Px 34
+    $grid.ColumnHeadersHeightSizeMode = 'DisableResizing'
+    $grid.EnableHeadersVisualStyles = $false
+    $grid.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(236, 242, 248)
+    $grid.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(30, 45, 65)
+    $grid.ColumnHeadersDefaultCellStyle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $grid.AutoSizeColumnsMode = 'Fill'
+
+    $colChk = New-Object System.Windows.Forms.DataGridViewCheckBoxColumn
+    $colChk.HeaderText = '选'
+    $colChk.AutoSizeMode = 'None'
+    $colChk.Width = Scale-Px 42
+    $colChk.MinimumWidth = Scale-Px 38
+    $colChk.Resizable = 'False'
+    $colChk.ReadOnly = $false
+    [void]$grid.Columns.Add($colChk)
+
+    foreach ($def in $columnsSpec) {
+        $c = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+        $c.Name = $def.Name; $c.HeaderText = $def.Header
+        $c.ReadOnly = $true; $c.SortMode = 'NotSortable'
+        if ($def.Fit) {
+            $c.AutoSizeMode = 'AllCells'
+            $c.MinimumWidth = Scale-Px $(if ($def.MinW) { $def.MinW } else { 64 })
+        } else {
+            $c.AutoSizeMode = 'Fill'
+            $c.FillWeight = $def.Weight
+        }
+        [void]$grid.Columns.Add($c)
+    }
+    return $grid
+}
+
+function Bind-GridCheckboxToggle($grid, [scriptblock]$onChanged) {
+    $grid.Add_CellClick({
+        param($sender, $e)
+        if ($e.RowIndex -lt 0 -or $e.ColumnIndex -eq 0) { return }
+        $cell = $sender.Rows[$e.RowIndex].Cells[0]
+        $cell.Value = -not ([bool]$cell.Value)
+        $sender.EndEdit() | Out-Null
+        & $onChanged
+    }.GetNewClosure())
+    $grid.Add_CurrentCellDirtyStateChanged({
+        param($sender, $e)
+        if ($sender.IsCurrentCellDirty) {
+            $sender.CommitEdit([System.Windows.Forms.DataGridViewDataErrorContexts]::Commit) | Out-Null
+            & $onChanged
+        }
+    }.GetNewClosure())
+}
+
+# ============================================================================
+# 7B. Subtitle Parser, Bilingual ASS Builder & Unified Download Studio GUI
+# ============================================================================
+function Get-SubtitleLangLabel([string]$code, [string]$rawName) {
+    $map = @{
+        'zh-hans' = '简体中文'; 'zh-cn' = '简体中文'; 'zh' = '简体中文'; 'ai-zh' = '中文 (AI)'
+        'zh-hant' = '繁体中文'; 'zh-tw' = '繁体中文 (台湾)'; 'zh-hk' = '繁体中文 (香港)'
+        'en' = '英语'; 'en-us' = '英语 (美式)'; 'en-gb' = '英语 (英式)'; 'en-orig' = '英语 (原声)'; 'ai-en' = '英语 (AI)'
+        'ja' = '日语'; 'ja-jp' = '日语'; 'ai-ja' = '日语 (AI)'
+        'ko' = '韩语'; 'ko-kr' = '韩语'; 'ai-ko' = '韩语 (AI)'
+        'fr' = '法语'; 'ai-fr' = '法语 (AI)'
+        'de' = '德语'; 'ai-de' = '德语 (AI)'
+        'es' = '西班牙语'; 'ai-es' = '西班牙语 (AI)'
+        'ru' = '俄语'; 'ai-ru' = '俄语 (AI)'
+        'pt' = '葡萄牙语'; 'ai-pt' = '葡萄牙语 (AI)'
+        'it' = '意大利语'; 'ai-it' = '意大利语 (AI)'
+        'ar' = '阿拉伯语'; 'ai-ar' = '阿拉伯语 (AI)'
+        'th' = '泰语'; 'ai-th' = '泰语 (AI)'
+        'id' = '印尼语'; 'ai-id' = '印尼语 (AI)'
+        'vi' = '越南语'; 'ai-vi' = '越南语 (AI)'
+    }
+    $lc = $code.ToLowerInvariant()
+    if ($map.ContainsKey($lc)) { return $map[$lc] }
+    if (-not [string]::IsNullOrWhiteSpace($rawName)) { return $rawName }
+    return $code
+}
+
+function Get-SubtitleLangPriority([string]$code, [string]$source) {
+    $lc = $code.ToLowerInvariant()
+    $base = if     ($lc -in @('zh-hans', 'zh-cn', 'zh'))                           { 10 }
+            elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*')                   { 12 }
+            elseif ($lc -eq 'ai-zh')                                               { 16 }
+            elseif ($lc -in @('zh-hant', 'zh-tw', 'zh-hk') -or $lc -like 'zh*')    { 20 }
+            elseif ($lc -in @('en', 'en-orig', 'en-us', 'en-gb'))                  { 30 }
+            elseif ($lc -like 'en*')                                               { 33 }
+            elseif ($lc -eq 'ai-en')                                               { 36 }
+            elseif ($lc -in @('ja', 'ja-jp') -or $lc -like 'ja*')                  { 40 }
+            elseif ($lc -eq 'ai-ja')                                               { 46 }
+            elseif ($lc -in @('ko', 'ko-kr') -or $lc -like 'ko*')                  { 50 }
+            elseif ($lc -eq 'ai-ko')                                               { 56 }
+            elseif ($lc -match '^(ai-)?(fr|de|es|ru|pt|it)\b')                     { 70 }
+            else                                                                   { 100 }
+    if ($source -eq 'auto') { $base += 500 }
+    return $base
+}
+
+function Get-AvailableSubtitleTracks($infoJson) {
+    $tracks = [System.Collections.Generic.List[object]]::new()
+    foreach ($pair in @(@{ Dict = $infoJson.subtitles; Source = 'official'; Tag = '官方/人工' }, @{ Dict = $infoJson.automatic_captions; Source = 'auto'; Tag = '自动/机翻' })) {
+        if (-not $pair.Dict) { continue }
+        foreach ($prop in $pair.Dict.PSObject.Properties) {
+            $code = [string]$prop.Name
+            if ($code -ieq 'danmaku' -or $code -ieq 'live_chat') { continue }
+            $fmts = @($prop.Value)
+            $exts = @($fmts | ForEach-Object { [string]$_.ext } | Where-Object { $_ })
+            if ($exts.Count -gt 0 -and ($exts | Where-Object { $_ -notin @('xml', 'live_chat') }).Count -eq 0) { continue }
+            $rawName = ''
+            foreach ($f in $fmts) { if ($f.name) { $rawName = [string]$f.name; break } }
+            $label = Get-SubtitleLangLabel $code $rawName
+            $tag   = if ($pair.Source -eq 'official' -and $code -like 'ai-*') { '平台AI' } else { $pair.Tag }
+            $prio  = Get-SubtitleLangPriority $code $pair.Source
+            $tracks.Add([PSCustomObject]@{
+                Code        = $code
+                Source      = $pair.Source
+                SourceTag   = $tag
+                LangLabel   = $label
+                Priority    = $prio
+                DisplayText = "$label [$tag] ($code)"
+            })
+        }
+    }
+    return @($tracks | Sort-Object Priority, Code)
+}
+
+function Convert-SrtTimeToMs([string]$t) {
+    if ($t -match '^(\d+):(\d{2}):(\d{2})[,\.](\d{1,3})$') {
+        $ms = $Matches[4].PadRight(3, '0')
+        return ([int]$Matches[1] * 3600000L) + ([int]$Matches[2] * 60000L) + ([int]$Matches[3] * 1000L) + [int]$ms
+    }
+    return 0L
+}
+
+function Format-AssTime([long]$ms) {
+    if ($ms -lt 0) { $ms = 0 }
+    $cs = [int][Math]::Round($ms / 10.0)
+    $h  = [int][Math]::Floor($cs / 360000); $cs = $cs % 360000
+    $m  = [int][Math]::Floor($cs / 6000);   $cs = $cs % 6000
+    $s  = [int][Math]::Floor($cs / 100);    $c  = $cs % 100
+    return ('{0}:{1:D2}:{2:D2}.{3:D2}' -f $h, $m, $s, $c)
+}
+
+function Parse-SrtFile([string]$srtPath) {
+    $raw = [System.IO.File]::ReadAllText($srtPath, [System.Text.UTF8Encoding]::new($false))
+    $raw = $raw.TrimStart([char]0xFEFF) -replace "`r`n", "`n" -replace "`r", "`n"
+    $rawCues = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($blk in ($raw -split "\n\n+")) {
+        $lines = @($blk -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        if ($lines.Count -lt 2) { continue }
+        $timeIdx = -1
+        for ($i = 0; $i -lt [Math]::Min(2, $lines.Count); $i++) {
+            if ($lines[$i] -match '(\d+:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d+:\d{2}:\d{2}[,\.]\d{1,3})') { $timeIdx = $i; break }
+        }
+        if ($timeIdx -lt 0 -or $timeIdx + 1 -ge $lines.Count) { continue }
+        $startMs = Convert-SrtTimeToMs $Matches[1]
+        $endMs   = Convert-SrtTimeToMs $Matches[2]
+        if ($endMs -le $startMs) { continue }
+
+        $textLines = [System.Collections.Generic.List[string]]::new()
+        for ($j = $timeIdx + 1; $j -lt $lines.Count; $j++) {
+            $clean = ($lines[$j] -replace '<[^>]+>', '') -replace '&amp;', '&' -replace '&lt;', '<' -replace '&gt;', '>' -replace '&quot;', '"' -replace '&#39;', "'" -replace '&nbsp;', ' '
+            $clean = $clean.Trim()
+            if ($clean -ne '') { $textLines.Add($clean) }
+        }
+        if ($textLines.Count -gt 0) { $rawCues.Add([PSCustomObject]@{ StartMs = $startMs; EndMs = $endMs; Lines = $textLines }) }
+    }
+
+    # Deduplicate YouTube rolling auto-caption overlap lines and micro-glitches
+    $cleaned = [System.Collections.Generic.List[object]]::new()
+    foreach ($cue in $rawCues) {
+        $curLines = [System.Collections.Generic.List[string]]::new($cue.Lines)
+        if ($cleaned.Count -gt 0) {
+            $prev = $cleaned[$cleaned.Count - 1]
+            if (($curLines -join "`n") -eq ($prev.Lines -join "`n") -and ($cue.StartMs - $prev.EndMs) -le 150) {
+                if ($cue.EndMs -gt $prev.EndMs) { $prev.EndMs = $cue.EndMs }
+                continue
+            }
+            if (($cue.EndMs - $cue.StartMs) -lt 45 -and $curLines.Count -eq 1 -and $prev.Lines.Contains($curLines[0])) { continue }
+            if ($curLines.Count -ge 2 -and $prev.Lines.Count -ge 1 -and $curLines[0] -eq $prev.Lines[$prev.Lines.Count - 1] -and ($cue.StartMs - $prev.EndMs) -le 180) {
+                $curLines.RemoveAt(0)
+            }
+        }
+        if ($curLines.Count -gt 0) { $cleaned.Add([PSCustomObject]@{ StartMs = $cue.StartMs; EndMs = $cue.EndMs; Lines = $curLines }) }
+    }
+    return $cleaned
+}
+
+function Get-VideoDimensions([string]$videoPath) {
+    try {
+        $dim = (& $FfprobeExe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x $videoPath 2>$null | Select-Object -First 1).Trim()
+        if ($dim -match '^(\d+)x(\d+)$') { return [PSCustomObject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] } }
+    } catch {}
+    return [PSCustomObject]@{ Width = 1920; Height = 1080 }
+}
+
+function Build-MergedAssFile(
+    [string]$primarySrt,
+    [string]$secondarySrt,
+    [string]$outAssPath,
+    [int]$videoW,
+    [int]$videoH,
+    [double]$fontScale = 1.0,
+    [double]$clipStartSec = -1.0,
+    [double]$clipEndSec = -1.0,
+    [double]$shiftSec = 0.0
+) {
+    if ($videoH -gt $videoW) {
+        $playX = 1080; $playY = [int][Math]::Round(1080.0 * $videoH / [Math]::Max(1, $videoW))
+        $priSize = [int][Math]::Round(52 * $fontScale); $secSize = [int][Math]::Round(38 * $fontScale)
+        $marginLR = 54; $secMarginV = 88
+    } else {
+        $playY = 1080; $playX = [int][Math]::Round(1080.0 * $videoW / [Math]::Max(1, $videoH))
+        $priSize = [int][Math]::Round(58 * $fontScale); $secSize = [int][Math]::Round(42 * $fontScale)
+        $marginLR = 48; $secMarginV = 28
+    }
+
+    $hasDual    = (-not [string]::IsNullOrWhiteSpace($secondarySrt) -and (Test-Path -LiteralPath $secondarySrt))
+    $priMarginV = if ($hasDual) { $secMarginV + $secSize + 14 } else { $secMarginV + 8 }
+    $doSlice    = ($clipStartSec -ge 0.0 -or $clipEndSec -gt 0.0 -or $shiftSec -ne 0.0)
+    $winStartMs = if ($clipStartSec -ge 0.0) { [long][Math]::Round($clipStartSec * 1000.0) } else { 0L }
+    $winEndMs   = if ($clipEndSec -gt 0.0)   { [long][Math]::Round($clipEndSec * 1000.0) }   else { [long]::MaxValue }
+    $shiftMs    = [long][Math]::Round($shiftSec * 1000.0)
+
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.AppendLine('[Script Info]')
+    [void]$sb.AppendLine('ScriptType: v4.00+')
+    [void]$sb.AppendLine("PlayResX: $playX")
+    [void]$sb.AppendLine("PlayResY: $playY")
+    [void]$sb.AppendLine('WrapStyle: 0')
+    [void]$sb.AppendLine('ScaledBorderAndShadow: yes')
+    [void]$sb.AppendLine('Collisions: Normal')
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('[V4+ Styles]')
+    [void]$sb.AppendLine('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
+    [void]$sb.AppendLine("Style: SubPrimary,Microsoft YaHei,$priSize,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,$marginLR,$marginLR,$priMarginV,1")
+    [void]$sb.AppendLine("Style: SubSecondary,Microsoft YaHei,$secSize,&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.4,1.2,2,$marginLR,$marginLR,$secMarginV,1")
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('[Events]')
+    [void]$sb.AppendLine('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
+
+    $appendCue = {
+        param($c, [int]$layer, [string]$styleName)
+        $s = $c.StartMs; $e = $c.EndMs
+        if ($doSlice) {
+            $s = [Math]::Max($s, $winStartMs)
+            $e = [Math]::Min($e, $winEndMs)
+            if (($e - $s) -lt 20L) { return }
+            $s = [Math]::Max(0L, $s + $shiftMs)
+            $e = [Math]::Max($s + 20L, $e + $shiftMs)
+        }
+        $txt = ($c.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        [void]$sb.AppendLine("Dialogue: $layer,$(Format-AssTime $s),$(Format-AssTime $e),$styleName,,0,0,0,,$txt")
+    }
+
+    if ($hasDual) {
+        foreach ($c in (Parse-SrtFile $secondarySrt)) { & $appendCue $c 0 'SubSecondary' }
+    }
+    foreach ($c in (Parse-SrtFile $primarySrt)) { & $appendCue $c 1 'SubPrimary' }
+    [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+}
+
+function Test-HasDualNvenc {
+    return (@(Get-AvailableEncoders | Where-Object { $_.Id -eq 'hevc_nvenc_dual' }).Count -gt 0)
+}
+
+function Test-SupportsDualSegmentBurn($encObj) {
+    if ($null -eq $encObj) { return $false }
+    return ((Test-HasDualNvenc) -and ($encObj.Id -in @('hevc_nvenc_dual', 'h264_nvenc')))
+}
+
+function Get-AvailableEncoders {
+    if ($null -ne $script:AvailableEncoders) { return $script:AvailableEncoders }
+    $list = [System.Collections.Generic.List[object]]::new()
+
+    if (Test-Path -LiteralPath $FfmpegExe) {
+        $probeBase = @('-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.1', '-frames:v', '2')
+
+        # 1. NVIDIA NVENC (probe Dual-NVENC HEVC -> Single-NVENC HEVC -> H.264 NVENC)
+        $hasNvenc = $false; $hasDualHevc = $false
+        & $FfmpegExe @($probeBase + @('-c:v','hevc_nvenc','-preset','p2','-split_encode_mode','forced','-rc','vbr','-cq','23','-b:v','0','-pix_fmt','yuv420p','-f','null','-')) 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $hasNvenc = $true; $hasDualHevc = $true
+            $list.Add([PSCustomObject]@{ Id = 'hevc_nvenc_dual'; IsGpu = $true; Label = '极速双芯 GPU：NVIDIA HEVC 双引擎（H.265，最快且省体积）'; Short = '双NVENC' })
+        }
+        if (-not $hasDualHevc) {
+            & $FfmpegExe @($probeBase + @('-c:v','hevc_nvenc','-preset','p2','-rc','vbr','-cq','23','-b:v','0','-pix_fmt','yuv420p','-f','null','-')) 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $hasNvenc = $true
+                $list.Add([PSCustomObject]@{ Id = 'hevc_nvenc'; IsGpu = $true; Label = '省空间 GPU：NVIDIA HEVC (H.265 高画质小体积)'; Short = 'NVENC' })
+            }
+        }
+        & $FfmpegExe @($probeBase + @('-c:v','h264_nvenc','-preset','p2','-rc','vbr','-cq','21','-b:v','0','-pix_fmt','yuv420p','-f','null','-')) 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $hasNvenc = $true
+            $list.Add([PSCustomObject]@{ Id = 'h264_nvenc'; IsGpu = $true; Label = '高兼容 GPU：NVIDIA H.264 极速档（全设备/老剪辑软件通吃）'; Short = 'NVENC' })
+        }
+
+        # 2. Intel QSV / AMD AMF (probe if no NVIDIA discrete GPU present)
+        if (-not $hasNvenc) {
+            & $FfmpegExe @($probeBase + @('-c:v','hevc_qsv','-global_quality','23','-pix_fmt','nv12','-f','null','-')) 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $list.Add([PSCustomObject]@{ Id = 'hevc_qsv'; IsGpu = $true; Label = 'GPU 加速：Intel QSV HEVC 核显编码 (H.265 省体积)'; Short = 'QSV' })
+            }
+            & $FfmpegExe @($probeBase + @('-c:v','h264_qsv','-global_quality','21','-pix_fmt','nv12','-f','null','-')) 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $list.Add([PSCustomObject]@{ Id = 'h264_qsv'; IsGpu = $true; Label = 'GPU 加速：Intel QSV H.264 核显编码 (高兼容)'; Short = 'QSV' })
+            }
+            & $FfmpegExe @($probeBase + @('-c:v','hevc_amf','-quality','balanced','-rc','cqp','-qp_i','23','-qp_p','23','-pix_fmt','yuv420p','-f','null','-')) 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $list.Add([PSCustomObject]@{ Id = 'hevc_amf'; IsGpu = $true; Label = 'GPU 加速：AMD AMF HEVC (H.265 省体积)'; Short = 'AMF' })
+            }
+            & $FfmpegExe @($probeBase + @('-c:v','h264_amf','-quality','balanced','-rc','cqp','-qp_i','21','-qp_p','21','-pix_fmt','yuv420p','-f','null','-')) 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $list.Add([PSCustomObject]@{ Id = 'h264_amf'; IsGpu = $true; Label = 'GPU 加速：AMD AMF H.264 (高兼容)'; Short = 'AMF' })
+            }
+        }
+    }
+
+    $list.Add([PSCustomObject]@{ Id = 'libx264'; IsGpu = $false; Label = 'CPU 软件压制（libx264，全电脑通用/最稳兜底）'; Short = 'CPU' })
+    $script:AvailableEncoders = @($list)
+    return $script:AvailableEncoders
+}
+
+function Get-AudioCodecName([string]$videoPath) {
+    try {
+        return (& $FfprobeExe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 $videoPath 2>$null | Select-Object -First 1).Trim().ToLowerInvariant()
+    } catch { return '' }
+}
+
+function Get-EncoderFfmpegArgs([string]$encoderId, [int]$qualityTier, [switch]$SingleEngineWorker) {
+    switch ($encoderId) {
+        'hevc_nvenc_dual' {
+            $cq = @(23, 19, 27)[$qualityTier]
+            $splitMode = if ($SingleEngineWorker) { 'disabled' } else { 'forced' }
+            if ($qualityTier -eq 1) {
+                return @('-c:v', 'hevc_nvenc', '-preset', 'p5', '-tune', 'hq', '-split_encode_mode', $splitMode, '-rc', 'vbr', '-cq', "$cq", '-b:v', '0', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p')
+            }
+            return @('-c:v', 'hevc_nvenc', '-preset', 'p2', '-split_encode_mode', $splitMode, '-rc', 'vbr', '-cq', "$cq", '-b:v', '0', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p')
+        }
+        'hevc_nvenc' {
+            $cq = @(23, 19, 27)[$qualityTier]
+            if ($qualityTier -eq 1) {
+                return @('-c:v', 'hevc_nvenc', '-preset', 'p5', '-tune', 'hq', '-rc', 'vbr', '-cq', "$cq", '-b:v', '0', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p')
+            }
+            return @('-c:v', 'hevc_nvenc', '-preset', 'p2', '-rc', 'vbr', '-cq', "$cq", '-b:v', '0', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p')
+        }
+        'h264_nvenc' {
+            $cq = @(21, 17, 25)[$qualityTier]
+            if ($qualityTier -eq 1) {
+                return @('-c:v', 'h264_nvenc', '-preset', 'p5', '-tune', 'hq', '-rc', 'vbr', '-cq', "$cq", '-b:v', '0', '-pix_fmt', 'yuv420p')
+            }
+            return @('-c:v', 'h264_nvenc', '-preset', 'p2', '-rc', 'vbr', '-cq', "$cq", '-b:v', '0', '-pix_fmt', 'yuv420p')
+        }
+        'hevc_qsv' {
+            $q = @(23, 19, 27)[$qualityTier]
+            return @('-c:v', 'hevc_qsv', '-preset', 'medium', '-global_quality', "$q", '-tag:v', 'hvc1', '-pix_fmt', 'nv12')
+        }
+        'h264_qsv' {
+            $q = @(21, 17, 25)[$qualityTier]
+            return @('-c:v', 'h264_qsv', '-preset', 'medium', '-global_quality', "$q", '-pix_fmt', 'nv12')
+        }
+        'hevc_amf' {
+            $q = @(23, 19, 27)[$qualityTier]; $qual = @('balanced', 'quality', 'speed')[$qualityTier]
+            return @('-c:v', 'hevc_amf', '-quality', $qual, '-rc', 'cqp', '-qp_i', "$q", '-qp_p', "$q", '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p')
+        }
+        'h264_amf' {
+            $q = @(21, 17, 25)[$qualityTier]; $qual = @('balanced', 'quality', 'speed')[$qualityTier]
+            return @('-c:v', 'h264_amf', '-quality', $qual, '-rc', 'cqp', '-qp_i', "$q", '-qp_p', "$q", '-pix_fmt', 'yuv420p')
+        }
+        default {
+            $crf = @(19, 16, 23)[$qualityTier]; $preset = @('fast', 'medium', 'veryfast')[$qualityTier]
+            return @('-c:v', 'libx264', '-preset', $preset, '-crf', "$crf", '-pix_fmt', 'yuv420p')
+        }
+    }
+}
+
+function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTitle, [string]$site, $state) {
+    Initialize-WinForms
+    $encoders  = Get-AvailableEncoders
+    $isMultiP  = ($entries -and $entries.Count -gt 1)
+    $epTotal   = if ($isMultiP) { $entries.Count } else { 1 }
+    $hasSubs   = ($tracks -and $tracks.Count -gt 0)
+    $offCnt    = @($tracks | Where-Object { $_.Source -eq 'official' }).Count
+    $autoCnt   = @($tracks | Where-Object { $_.Source -eq 'auto' }).Count
+
+    $form = New-StyledForm "可视化下载工作台 - $site" 1180 820 960 680
+
+    $root = New-Object System.Windows.Forms.TableLayoutPanel
+    $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
+    $root.ColumnCount = 1; $root.RowCount = 3
+    [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $form.Controls.Add($root)
+
+    # ---- Top Header Banner ----
+    $hdr = New-Object System.Windows.Forms.FlowLayoutPanel
+    $hdr.Dock = 'Fill'; $hdr.FlowDirection = 'TopDown'; $hdr.AutoSize = $true; $hdr.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.AutoSize = $true; $lblTitle.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 48)), 0)
+    $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
+    $displayTitle = if ($isMultiP -and -not [string]::IsNullOrWhiteSpace($playlistTitle)) { $playlistTitle } else { $parsed.Title }
+    $meta = @()
+    if ($isMultiP)        { $meta += "共 $epTotal P / 集" }
+    if ($parsed.Uploader) { $meta += "作者: $($parsed.Uploader)" }
+    if ($parsed.Duration) { $meta += "时长: $($parsed.Duration)" }
+    $lblTitle.Text = "$displayTitle$(if ($meta.Count -gt 0) { "   ($($meta -join ' | '))" })"
+    $hdr.Controls.Add($lblTitle)
+
+    if ($site -eq 'Bilibili' -and $script:BiliAccount) {
+        $lblAuth = New-Object System.Windows.Forms.Label
+        $lblAuth.AutoSize = $true; $lblAuth.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
+        $extraNote = ''
+        if ($parsed.MaxQualityRank -gt 0 -and $parsed.MaxQualityRank -le 720) {
+            $extraNote = if ($script:BiliAccount.IsLogin -eq $true) { '  |  提示：账号登录有效，本视频原片最高仅提供 720P' }
+                         else { '  |  警告：当前未登录/Cookie失效，B站限制在 480P/720P，请返回按 K 修复' }
+        }
+        $lblAuth.Text = "账号状态：$($script:BiliAccount.ShortTag)$extraNote"
+        $lblAuth.ForeColor = if ($script:BiliAccount.IsLogin -eq $false) { [System.Drawing.Color]::FromArgb(190, 40, 40) } else { [System.Drawing.Color]::FromArgb(30, 120, 60) }
+        $hdr.Controls.Add($lblAuth)
+    }
+    $root.Controls.Add($hdr, 0, 0)
+
+    # ---- Center 3-Tab Studio ----
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'
+    $tabs.Padding = New-Object System.Drawing.Point((Scale-Px 14), (Scale-Px 6))
+    $tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+
+    $tabFmt = New-Object System.Windows.Forms.TabPage
+    $tabFmt.Text = "1. 画质与格式 ($($parsed.Videos.Count)视频 / $($parsed.Audios.Count)音频)"
+    $tabFmt.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+
+    $tabSub = New-Object System.Windows.Forms.TabPage
+    $tabSub.Text = if ($hasSubs) { "2. 字幕与双语压制 ($($tracks.Count)条可用)" } else { "2. 字幕与双语压制 (无内置字幕)" }
+    $tabSub.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+
+    $tabEp = New-Object System.Windows.Forms.TabPage
+    $tabEp.Text = if ($isMultiP) { "3. 分 P / 合集选集 (共 $epTotal 集)" } else { "3. 分 P / 合集选集 (单 P)" }
+    $tabEp.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+
+    [void]$tabs.TabPages.Add($tabFmt)
+    [void]$tabs.TabPages.Add($tabSub)
+    [void]$tabs.TabPages.Add($tabEp)
+    $root.Controls.Add($tabs, 0, 1)
+
+    # ================= TAB 1: 画质与格式 =================
+    $fmtLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $fmtLayout.Dock = 'Fill'; $fmtLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 8), (Scale-Px 10), (Scale-Px 8))
+    $fmtLayout.ColumnCount = 1; $fmtLayout.RowCount = 4
+    [void]$fmtLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    foreach ($rs in @(@('Percent', 57), @('Percent', 43), @('AutoSize', 0), @('AutoSize', 0))) {
+        [void]$fmtLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::$($rs[0]), $rs[1])))
+    }
+    $tabFmt.Controls.Add($fmtLayout)
+
+    $grpVideo = New-Object System.Windows.Forms.GroupBox
+    $grpVideo.Text = "视频轨（可单选或多选；已按清晰度从高到低排列，点击行即可勾选）"
+    $grpVideo.Dock = 'Fill'; $grpVideo.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8))
+    $grpVideo.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $gridVideo = New-StyledGrid @(
+        @{ Name = 'Quality'; Header = '画质与帧率'; Weight = 48 },
+        @{ Name = 'Codec';   Header = '视频编码说明（悬停看原始编码）'; Weight = 52 },
+        @{ Name = 'Size';    Header = '预估体积'; Fit = $true; MinW = 86 },
+        @{ Name = 'Bitrate'; Header = '码率';     Fit = $true; MinW = 72 },
+        @{ Name = 'Id';      Header = 'ID';       Fit = $true; MinW = 72 }
+    )
+    $defV = 0
+    for ($i = 0; $i -lt $parsed.Videos.Count; $i++) { if ($parsed.Videos[$i].CodecFamily -eq 'H264') { $defV = $i; break } }
+    for ($i = 0; $i -lt $parsed.Videos.Count; $i++) {
+        $v = $parsed.Videos[$i]
+        $br = if ($v.BitrateKbps -gt 0) { "$($v.BitrateKbps)k" } else { '-' }
+        $ri = $gridVideo.Rows.Add(($i -eq $defV), $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $br, $v.FormatId)
+        $gridVideo.Rows[$ri].Tag = $v
+        $gridVideo.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($v.CodecRaw) | 容器: $($v.Ext)"
+    }
+    $grpVideo.Controls.Add($gridVideo)
+    $fmtLayout.Controls.Add($grpVideo, 0, 0)
+
+    $grpAudio = New-Object System.Windows.Forms.GroupBox
+    $grpAudio.Text = "音频轨（下载视频时自动合并所选最高音轨；不选视频仅勾音频则只下纯音频）"
+    $grpAudio.Dock = 'Fill'; $grpAudio.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 8)
+    $grpAudio.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $gridAudio = New-StyledGrid @(
+        @{ Name = 'Codec';   Header = '音轨编码与说明'; Weight = 100 },
+        @{ Name = 'Ext';     Header = '封装';     Fit = $true; MinW = 64 },
+        @{ Name = 'Size';    Header = '预估体积'; Fit = $true; MinW = 86 },
+        @{ Name = 'Bitrate'; Header = '码率';     Fit = $true; MinW = 72 },
+        @{ Name = 'Id';      Header = 'ID';       Fit = $true; MinW = 72 }
+    )
+    for ($i = 0; $i -lt $parsed.Audios.Count; $i++) {
+        $a = $parsed.Audios[$i]
+        $lbl = "$(if ($i -eq 0) { '[推荐最高音质] ' })$($a.CodecDesc)$(if ($a.Lang) { " (语言: $($a.Lang))" })"
+        $br = if ($a.BitrateKbps -gt 0) { "$($a.BitrateKbps)k" } else { '-' }
+        $ri = $gridAudio.Rows.Add(($i -eq 0), $lbl, $a.Ext, $a.SizeText, $br, $a.FormatId)
+        $gridAudio.Rows[$ri].Tag = $a
+        $gridAudio.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($a.CodecRaw) | 容器: $($a.Ext)"
+    }
+    $grpAudio.Controls.Add($gridAudio)
+    $fmtLayout.Controls.Add($grpAudio, 0, 1)
+
+    $fmtTools = New-Object System.Windows.Forms.FlowLayoutPanel; $fmtTools.Dock = 'Fill'; $fmtTools.AutoSize = $true; $fmtTools.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, (Scale-Px 2))
+    $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
+    $btnH264  = New-Object System.Windows.Forms.Button; $btnH264.Text = '一键选最佳 H.264'; $btnH264.AutoSize = $true; $btnH264.Padding = $bPad
+    $btnH265  = New-Object System.Windows.Forms.Button; $btnH265.Text = '一键选最佳 H.265/AV1'; $btnH265.AutoSize = $true; $btnH265.Padding = $bPad
+    $btnAudio = New-Object System.Windows.Forms.Button; $btnAudio.Text = '仅选最高音轨'; $btnAudio.AutoSize = $true; $btnAudio.Padding = $bPad
+    $btnClear = New-Object System.Windows.Forms.Button; $btnClear.Text = '清空勾选'; $btnClear.AutoSize = $true; $btnClear.Padding = $bPad
+    $chkAudioMp3 = New-Object System.Windows.Forms.CheckBox; $chkAudioMp3.Text = '纯音频模式转为 MP3'; $chkAudioMp3.AutoSize = $true; $chkAudioMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 6), 0, 0)
+    $fmtTools.Controls.AddRange(@($btnH264, $btnH265, $btnAudio, $btnClear, $chkAudioMp3))
+    $fmtLayout.Controls.Add($fmtTools, 0, 2)
+
+    $lblGuide = New-Object System.Windows.Forms.Label
+    $lblGuide.AutoSize = $true; $lblGuide.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 80)), 0)
+    $lblGuide.ForeColor = [System.Drawing.Color]::FromArgb(90, 100, 115)
+    $lblGuide.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5); $lblGuide.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 4), (Scale-Px 4), (Scale-Px 2))
+    $lblGuide.Text = "编码速查：H.264 = 兼容性最强（剪辑/老设备首选，体积大）  |  H.265 = 画质相当体积省一半  |  AV1 = 压缩率最高（新硬件推荐）"
+    $fmtLayout.Controls.Add($lblGuide, 0, 3)
+
+    # ================= TAB 2: 字幕与双语压制 =================
+    $tabSub.AutoScroll = $true
+    $subLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $subLayout.Dock = 'Top'; $subLayout.AutoSize = $true; $subLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 14), (Scale-Px 16), (Scale-Px 14))
+    $subLayout.ColumnCount = 1; $subLayout.RowCount = 5
+    [void]$subLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    for ($i = 0; $i -lt 5; $i++) {
+        [void]$subLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    }
+    $tabSub.Controls.Add($subLayout)
+
+    $chkSubEnable = New-Object System.Windows.Forms.CheckBox
+    $chkSubEnable.AutoSize = $true
+    $chkSubEnable.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+    $chkSubEnable.ForeColor = if ($hasSubs) { [System.Drawing.Color]::FromArgb(20, 95, 180) } else { [System.Drawing.Color]::Gray }
+    $chkSubEnable.Text = if ($hasSubs) { "启用字幕压制 / 封装（共检测到 $($tracks.Count) 条字幕：官方/AI $offCnt 条，自动/机翻 $autoCnt 条）" } else { "当前视频未检测到内置或自动字幕（无法启用压制）" }
+    $chkSubEnable.Enabled = $hasSubs
+    $chkSubEnable.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
+    $subLayout.Controls.Add($chkSubEnable, 0, 0)
+
+    $subQuickBar = New-Object System.Windows.Forms.FlowLayoutPanel; $subQuickBar.Dock = 'Fill'; $subQuickBar.AutoSize = $true; $subQuickBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 12))
+    $lblSubQ = New-Object System.Windows.Forms.Label; $lblSubQ.Text = '快捷组合:'; $lblSubQ.AutoSize = $true; $lblSubQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
+    $btnZhEn   = New-Object System.Windows.Forms.Button; $btnZhEn.Text = '一键中英双语'; $btnZhEn.AutoSize = $true; $btnZhEn.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhEn.Enabled = $hasSubs
+    $btnZhJa   = New-Object System.Windows.Forms.Button; $btnZhJa.Text = '一键中日双语'; $btnZhJa.AutoSize = $true; $btnZhJa.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhJa.Enabled = $hasSubs
+    $btnZhOnly = New-Object System.Windows.Forms.Button; $btnZhOnly.Text = '仅简体中文'; $btnZhOnly.AutoSize = $true; $btnZhOnly.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhOnly.Enabled = $hasSubs
+    $btnSubOff = New-Object System.Windows.Forms.Button; $btnSubOff.Text = '关闭压制'; $btnSubOff.AutoSize = $true; $btnSubOff.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnSubOff.Enabled = $hasSubs
+    $subQuickBar.Controls.AddRange(@($lblSubQ, $btnZhEn, $btnZhJa, $btnZhOnly, $btnSubOff))
+    $subLayout.Controls.Add($subQuickBar, 0, 1)
+
+    $grpSub = New-Object System.Windows.Forms.GroupBox
+    $grpSub.Text = '单语 / 双语字幕压制参数（勾选上方「启用字幕压制」或点快捷组合后生效）'
+    $grpSub.Dock = 'Fill'; $grpSub.AutoSize = $true; $grpSub.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 10), (Scale-Px 14), (Scale-Px 12))
+    $grpSub.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $subTbl = New-Object System.Windows.Forms.TableLayoutPanel
+    $subTbl.Dock = 'Fill'; $subTbl.AutoSize = $true; $subTbl.ColumnCount = 2; $subTbl.RowCount = 6
+    [void]$subTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$subTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    for ($i = 0; $i -lt 6; $i++) { [void]$subTbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
+
+    function Add-SubRow($rowIdx, [string]$lblText, $ctrl) {
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $lblText; $l.AutoSize = $true; $l.Anchor = 'Left'
+        $l.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 8), (Scale-Px 14), (Scale-Px 8))
+        $l.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
+        $ctrl.Dock = 'Fill'; $ctrl.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 6))
+        $subTbl.Controls.Add($l, 0, $rowIdx); $subTbl.Controls.Add($ctrl, 1, $rowIdx)
+    }
+
+    $cmbPri = New-Object System.Windows.Forms.ComboBox; $cmbPri.DropDownStyle = 'DropDownList'
+    $cmbSec = New-Object System.Windows.Forms.ComboBox; $cmbSec.DropDownStyle = 'DropDownList'
+    [void]$cmbSec.Items.Add('（无 — 仅压制单语字幕）')
+    if ($hasSubs) {
+        foreach ($t in $tracks) { [void]$cmbPri.Items.Add($t.DisplayText); [void]$cmbSec.Items.Add($t.DisplayText) }
+        $cmbPri.SelectedIndex = 0
+    } else {
+        [void]$cmbPri.Items.Add('（无可用字幕）')
+        $cmbPri.SelectedIndex = 0
+    }
+    $cmbSec.SelectedIndex = 0
+
+    $cmbBurnMode = New-Object System.Windows.Forms.ComboBox; $cmbBurnMode.DropDownStyle = 'DropDownList'
+    $cmbBurnMode.Items.AddRange(@(
+        '硬压入画面 MP4（推荐 — 手机/微信/剪辑软件直接可见）',
+        '软封装为 MKV（不重编码秒完成，PotPlayer/VLC 可自由开关）'
+    ))
+    $cmbBurnMode.SelectedIndex = 0
+
+    $cmbFontSize = New-Object System.Windows.Forms.ComboBox; $cmbFontSize.DropDownStyle = 'DropDownList'
+    $cmbFontSize.Items.AddRange(@('小 (0.85x)', '标准（推荐 1.0x）', '大 (1.2x)'))
+    $cmbFontSize.SelectedIndex = 1
+
+    $cmbCrf = New-Object System.Windows.Forms.ComboBox; $cmbCrf.DropDownStyle = 'DropDownList'
+    $cmbCrf.Items.AddRange(@('均衡快速（推荐）', '极高画质（码率更高）', '省体积（高压缩）'))
+    $cmbCrf.SelectedIndex = 0
+
+    $cmbHwAccel = New-Object System.Windows.Forms.ComboBox; $cmbHwAccel.DropDownStyle = 'DropDownList'
+    $defEncIdx = 0
+    for ($i = 0; $i -lt $encoders.Count; $i++) {
+        [void]$cmbHwAccel.Items.Add($encoders[$i].Label)
+        if ($state -and $state.PreferredEncoder -and $encoders[$i].Id -eq $state.PreferredEncoder) { $defEncIdx = $i }
+    }
+    $cmbHwAccel.SelectedIndex = $defEncIdx
+
+    Add-SubRow 0 '主字幕（上行 · 白色粗体）:' $cmbPri
+    Add-SubRow 1 '副字幕（下行 · 淡黄小字）:' $cmbSec
+    Add-SubRow 2 '字幕写入方式:' $cmbBurnMode
+    Add-SubRow 3 '字幕字号:' $cmbFontSize
+    Add-SubRow 4 '硬压画质档位:' $cmbCrf
+    Add-SubRow 5 '硬件加速引擎:' $cmbHwAccel
+    $grpSub.Controls.Add($subTbl)
+    $subLayout.Controls.Add($grpSub, 0, 2)
+
+    $subChkPanel = New-Object System.Windows.Forms.FlowLayoutPanel; $subChkPanel.Dock = 'Fill'; $subChkPanel.AutoSize = $true; $subChkPanel.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 10), 0, (Scale-Px 6))
+    $chkDelRaw   = New-Object System.Windows.Forms.CheckBox; $chkDelRaw.Text = '压制成功后删除无字幕原视频（仅保留成片）'; $chkDelRaw.AutoSize = $true; $chkDelRaw.Checked = $true; $chkDelRaw.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkKeepAss  = New-Object System.Windows.Forms.CheckBox; $chkKeepAss.Text = '同时保留合并后的 .ass 字幕文件'; $chkKeepAss.AutoSize = $true; $chkKeepAss.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkExtraSub = New-Object System.Windows.Forms.CheckBox; $chkExtraSub.Text = '额外下载外挂全部字幕 / B站弹幕 (.xml)'; $chkExtraSub.AutoSize = $true; $chkExtraSub.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
+    $subChkPanel.Controls.AddRange(@($chkDelRaw, $chkKeepAss, $chkExtraSub))
+    $subLayout.Controls.Add($subChkPanel, 0, 3)
+
+    $lblSubTip = New-Object System.Windows.Forms.Label
+    $lblSubTip.AutoSize = $true; $lblSubTip.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 90)), 0)
+    $lblSubTip.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120)
+    $lblSubTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8); $lblSubTip.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 8))
+    $lblSubTip.Text = "提示：若在「3. 分 P 选集」里勾选了多集且启用字幕压制，脚本会自动为每一集分别匹配并压制对应的字幕；若只勾选纯音频，将自动跳过视频压制。"
+    $subLayout.Controls.Add($lblSubTip, 0, 4)
+
+    # ================= TAB 3: 分 P / 合集选集 =================
+    $gridEp = $null
+    $chkSubfolder = New-Object System.Windows.Forms.CheckBox
+    $chkSubfolder.Text = '按合集/多 P 标题新建子文件夹并加 P 号前缀（推荐）'
+    $chkSubfolder.AutoSize = $true; $chkSubfolder.Checked = $true
+
+    if ($isMultiP) {
+        $epLayout = New-Object System.Windows.Forms.TableLayoutPanel
+        $epLayout.Dock = 'Fill'; $epLayout.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+        $epLayout.ColumnCount = 1; $epLayout.RowCount = 3
+        [void]$epLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+        [void]$epLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+        [void]$epLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+        [void]$epLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+        $tabEp.Controls.Add($epLayout)
+
+        $epBar = New-Object System.Windows.Forms.FlowLayoutPanel; $epBar.Dock = 'Fill'; $epBar.AutoSize = $true; $epBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+        $lblR = New-Object System.Windows.Forms.Label; $lblR.Text = '按范围勾选:'; $lblR.AutoSize = $true; $lblR.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 4), 0)
+        $txtRange = New-Object System.Windows.Forms.TextBox; $txtRange.Width = Scale-Px 155; $txtRange.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 4), 0)
+        $btnRange = New-Object System.Windows.Forms.Button; $btnRange.Text = '应用 (如 1-5,8)'; $btnRange.AutoSize = $true; $btnRange.Padding = $bPad
+        $btnEpAll  = New-Object System.Windows.Forms.Button; $btnEpAll.Text = '全选'; $btnEpAll.AutoSize = $true; $btnEpAll.Padding = $bPad
+        $btnEpNone = New-Object System.Windows.Forms.Button; $btnEpNone.Text = '全不选'; $btnEpNone.AutoSize = $true; $btnEpNone.Padding = $bPad
+        $btnEpInv  = New-Object System.Windows.Forms.Button; $btnEpInv.Text = '反选'; $btnEpInv.AutoSize = $true; $btnEpInv.Padding = $bPad
+        $lblFind = New-Object System.Windows.Forms.Label; $lblFind.Text = '  标题筛选:'; $lblFind.AutoSize = $true; $lblFind.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 6), (Scale-Px 6), (Scale-Px 4), 0)
+        $txtFind = New-Object System.Windows.Forms.TextBox; $txtFind.Width = Scale-Px 170; $txtFind.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, 0)
+        $epBar.Controls.AddRange(@($lblR, $txtRange, $btnRange, $btnEpAll, $btnEpNone, $btnEpInv, $lblFind, $txtFind))
+        $epLayout.Controls.Add($epBar, 0, 0)
+
+        $gridEp = New-StyledGrid @(
+            @{ Name = 'PNum';     Header = 'P 号';           Fit = $true; MinW = 66 },
+            @{ Name = 'EpTitle';  Header = '分 P / 单集标题'; Weight = 100 },
+            @{ Name = 'Duration'; Header = '时长';           Fit = $true; MinW = 76 }
+        )
+        for ($i = 0; $i -lt $epTotal; $i++) {
+            $ep = $entries[$i]
+            $idxNum = if ($ep.playlist_index) { [int]$ep.playlist_index } else { $i + 1 }
+            $epTitle = if ($ep.title) { [string]$ep.title } else { "第 $idxNum 集" }
+            $dur = if ($ep.duration) { Format-Duration $ep.duration } else { '-' }
+            $ri = $gridEp.Rows.Add($true, "P$idxNum", $epTitle, $dur)
+            $gridEp.Rows[$ri].Tag = $idxNum
+        }
+        $epLayout.Controls.Add($gridEp, 0, 1)
+
+        $epOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $epOpt.Dock = 'Fill'; $epOpt.AutoSize = $true; $epOpt.Margin = New-Object System.Windows.Forms.Padding(0, 6, 0, 0)
+        $epOpt.Controls.Add($chkSubfolder)
+        $epLayout.Controls.Add($epOpt, 0, 2)
+    } else {
+        $lblSingle = New-Object System.Windows.Forms.Label
+        $lblSingle.Dock = 'Fill'; $lblSingle.TextAlign = 'MiddleCenter'
+        $lblSingle.ForeColor = [System.Drawing.Color]::FromArgb(100, 110, 125)
+        $lblSingle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+        $lblSingle.Text = "当前链接为单 P 视频（共 1 集），无需选集。`r`n若粘贴 B 站多 P / 合集或 YouTube 播放列表链接，此处会自动列出全部剧集供点选。"
+        $tabEp.Controls.Add($lblSingle)
+    }
+
+    # ---- Shared Bottom Action Bar ----
+    $bottomBar = New-Object System.Windows.Forms.TableLayoutPanel
+    $bottomBar.Dock = 'Fill'; $bottomBar.AutoSize = $true; $bottomBar.ColumnCount = 2; $bottomBar.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 10), 0, 0)
+    [void]$bottomBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$bottomBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $lblSummary = New-Object System.Windows.Forms.Label
+    $lblSummary.Dock = 'Fill'; $lblSummary.TextAlign = 'MiddleLeft'
+    $lblSummary.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+    $lblSummary.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.2, [System.Drawing.FontStyle]::Bold)
+
+    $rightBtns = New-Object System.Windows.Forms.FlowLayoutPanel; $rightBtns.Dock = 'Fill'; $rightBtns.FlowDirection = 'RightToLeft'; $rightBtns.WrapContents = $false; $rightBtns.AutoSize = $true
+    $btnCancel = New-Object System.Windows.Forms.Button; $btnCancel.Text = '取消'; $btnCancel.Size = New-Object System.Drawing.Size((Scale-Px 92), (Scale-Px 40)); $btnCancel.DialogResult = 'Cancel'
+    $btnOk = New-Object System.Windows.Forms.Button; $btnOk.Text = '开始下载'; $btnOk.Size = New-Object System.Drawing.Size((Scale-Px 220), (Scale-Px 40))
+    $btnOk.BackColor = [System.Drawing.Color]::FromArgb(25, 118, 210); $btnOk.ForeColor = [System.Drawing.Color]::White; $btnOk.FlatStyle = 'Flat'
+    $btnOk.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.8, [System.Drawing.FontStyle]::Bold)
+    $rightBtns.Controls.AddRange(@($btnCancel, $btnOk))
+
+    $bottomBar.Controls.Add($lblSummary, 0, 0); $bottomBar.Controls.Add($rightBtns, 1, 0)
+    $root.Controls.Add($bottomBar, 0, 2)
+
+    # ---- Reactive State Sync ----
+    $refreshAll = {
+        $vc = 0; $ac = 0
+        foreach ($r in $gridVideo.Rows) {
+            if ([bool]$r.Cells[0].Value) { $vc++; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
+            else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+        }
+        foreach ($r in $gridAudio.Rows) {
+            if ([bool]$r.Cells[0].Value) { $ac++; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
+            else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+        }
+        $epCnt = 1
+        if ($isMultiP -and $gridEp) {
+            $epCnt = 0
+            foreach ($r in $gridEp.Rows) {
+                if ([bool]$r.Cells[0].Value) { $epCnt++; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
+                else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+            }
+        }
+
+        $subOn = ($hasSubs -and $chkSubEnable.Checked)
+        $grpSub.Enabled = $subOn
+        $chkDelRaw.Enabled = $subOn
+        $chkKeepAss.Enabled = $subOn
+        $cmbCrf.Enabled = ($subOn -and $cmbBurnMode.SelectedIndex -eq 0)
+        $cmbHwAccel.Enabled = ($subOn -and $cmbBurnMode.SelectedIndex -eq 0)
+
+        $fmtPart = if ($vc -gt 0 -and $ac -gt 0) { "$vc 视频 + $ac 音频" }
+            elseif ($vc -gt 0) { "$vc 个视频" }
+            elseif ($ac -gt 0) { "$ac 个纯音频" }
+            else { "未选格式" }
+
+        $subPart = '不压制字幕'
+        if ($subOn -and $vc -gt 0) {
+            $pTr = $tracks[$cmbPri.SelectedIndex]
+            $sTr = if ($cmbSec.SelectedIndex -gt 0) { $tracks[$cmbSec.SelectedIndex - 1] } else { $null }
+            if ($sTr -and $sTr.Code -eq $pTr.Code -and $sTr.Source -eq $pTr.Source) { $sTr = $null }
+            $selEnc   = $encoders[$cmbHwAccel.SelectedIndex]
+            $modeWord = if ($cmbBurnMode.SelectedIndex -eq 0) { "硬压MP4·$($selEnc.Short)" } else { '软封MKV' }
+            $subPart = if ($sTr) { "双语$modeWord ($($pTr.LangLabel)+$($sTr.LangLabel))" } else { "单语$modeWord ($($pTr.LangLabel))" }
+        } elseif ($subOn -and $vc -eq 0) {
+            $subPart = '纯音频模式跳过字幕压制'
+        }
+
+        $epPart = if ($isMultiP) { "已选 $epCnt/$epTotal 集" } else { '单 P' }
+        $lblSummary.Text = "任务预览：$epPart  |  $fmtPart  |  $subPart"
+
+        $canRun = (($vc -gt 0 -or $ac -gt 0) -and $epCnt -gt 0)
+        $btnOk.Enabled = $canRun
+        $btnOk.Text = if (-not $canRun) { '请先勾选格式和分 P' }
+            elseif ($subOn -and $vc -gt 0) { '开始下载并压制字幕' }
+            elseif ($isMultiP) { "开始下载 ($epCnt 集)" }
+            else { '开始下载' }
+    }.GetNewClosure()
+
+    Bind-GridCheckboxToggle $gridVideo $refreshAll
+    Bind-GridCheckboxToggle $gridAudio $refreshAll
+    if ($isMultiP -and $gridEp) { Bind-GridCheckboxToggle $gridEp $refreshAll }
+
+    $btnH264.Add_Click({
+        $picked = $false
+        foreach ($r in $gridVideo.Rows) { $m = (-not $picked -and $r.Tag.CodecFamily -eq 'H264'); $r.Cells[0].Value = $m; if ($m) { $picked = $true } }
+        if (-not $picked -and $gridVideo.Rows.Count -gt 0) { $gridVideo.Rows[0].Cells[0].Value = $true }
+        for ($i = 0; $i -lt $gridAudio.Rows.Count; $i++) { $gridAudio.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $refreshAll
+    })
+    $btnH265.Add_Click({
+        $picked = $false
+        foreach ($r in $gridVideo.Rows) { $m = (-not $picked -and ($r.Tag.CodecFamily -in @('H265', 'AV1'))); $r.Cells[0].Value = $m; if ($m) { $picked = $true } }
+        if (-not $picked -and $gridVideo.Rows.Count -gt 0) { $gridVideo.Rows[0].Cells[0].Value = $true }
+        for ($i = 0; $i -lt $gridAudio.Rows.Count; $i++) { $gridAudio.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $refreshAll
+    })
+    $btnAudio.Add_Click({
+        foreach ($r in $gridVideo.Rows) { $r.Cells[0].Value = $false }
+        for ($i = 0; $i -lt $gridAudio.Rows.Count; $i++) { $gridAudio.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $refreshAll
+    })
+    $btnClear.Add_Click({
+        foreach ($r in $gridVideo.Rows) { $r.Cells[0].Value = $false }
+        foreach ($r in $gridAudio.Rows) { $r.Cells[0].Value = $false }
+        & $refreshAll
+    })
+
+    $findSubIdx = {
+        param([string]$pattern)
+        for ($i = 0; $i -lt $tracks.Count; $i++) { if ($tracks[$i].Code -match $pattern) { return $i } }
+        return -1
+    }.GetNewClosure()
+
+    $btnZhEn.Add_Click({
+        $zi = & $findSubIdx '(?i)^(zh-hans|zh-cn|zh|ai-zh)'
+        if ($zi -lt 0) { $zi = & $findSubIdx '(?i)^zh' }
+        $ei = & $findSubIdx '(?i)^(en|ai-en)'
+        if ($zi -ge 0) { $cmbPri.SelectedIndex = $zi }
+        if ($ei -ge 0) { $cmbSec.SelectedIndex = $ei + 1; $chkSubEnable.Checked = $true; & $refreshAll }
+        else { [System.Windows.Forms.MessageBox]::Show('当前视频未检测到英文字幕。', '提示', 'OK', 'Information') | Out-Null }
+    })
+    $btnZhJa.Add_Click({
+        $zi = & $findSubIdx '(?i)^(zh-hans|zh-cn|zh|ai-zh)'
+        if ($zi -lt 0) { $zi = & $findSubIdx '(?i)^zh' }
+        $ji = & $findSubIdx '(?i)^(ja|ai-ja)'
+        if ($zi -ge 0) { $cmbPri.SelectedIndex = $zi }
+        if ($ji -ge 0) { $cmbSec.SelectedIndex = $ji + 1; $chkSubEnable.Checked = $true; & $refreshAll }
+        else { [System.Windows.Forms.MessageBox]::Show('当前视频未检测到日文字幕。', '提示', 'OK', 'Information') | Out-Null }
+    })
+    $btnZhOnly.Add_Click({
+        $zi = & $findSubIdx '(?i)^(zh-hans|zh-cn|zh|ai-zh)'
+        if ($zi -lt 0) { $zi = & $findSubIdx '(?i)^zh' }
+        if ($zi -ge 0) { $cmbPri.SelectedIndex = $zi; $cmbSec.SelectedIndex = 0; $chkSubEnable.Checked = $true; & $refreshAll }
+        else { [System.Windows.Forms.MessageBox]::Show('当前视频未检测到中文字幕。', '提示', 'OK', 'Information') | Out-Null }
+    })
+    $btnSubOff.Add_Click({ $chkSubEnable.Checked = $false; & $refreshAll })
+    $chkSubEnable.Add_CheckedChanged($refreshAll)
+    $cmbPri.Add_SelectedIndexChanged($refreshAll)
+    $cmbSec.Add_SelectedIndexChanged($refreshAll)
+    $cmbBurnMode.Add_SelectedIndexChanged($refreshAll)
+    $cmbHwAccel.Add_SelectedIndexChanged($refreshAll)
+
+    if ($isMultiP -and $gridEp) {
+        $btnEpAll.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $true } }; & $refreshAll })
+        $btnEpNone.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $false } }; & $refreshAll })
+        $btnEpInv.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = -not ([bool]$r.Cells[0].Value) } }; & $refreshAll })
+        $btnRange.Add_Click({
+            $picked = Parse-RangeExpression $txtRange.Text $epTotal
+            if ($picked.Count -eq 0) {
+                [System.Windows.Forms.MessageBox]::Show("请输入有效范围，例如：1-5,8,10-12（1 ~ $epTotal）", "提示", 'OK', 'Information') | Out-Null
+                return
+            }
+            $set = [System.Collections.Generic.HashSet[int]]::new([int[]]$picked)
+            foreach ($r in $gridEp.Rows) { $r.Cells[0].Value = $set.Contains([int]$r.Tag) }
+            & $refreshAll
+        })
+        $txtFind.Add_TextChanged({
+            $kw = $txtFind.Text.Trim()
+            foreach ($r in $gridEp.Rows) {
+                $r.Visible = ([string]::IsNullOrEmpty($kw) -or
+                    ([string]$r.Cells['EpTitle'].Value).IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    ([string]$r.Cells['PNum'].Value).IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            }
+        })
+        # Start on Episode Selection tab when given a multi-P playlist
+        $tabs.SelectedTab = $tabEp
+    }
+
+    $btnOk.Add_Click({ $form.DialogResult = 'OK'; $form.Close() })
+    & $refreshAll
+
+    if ($form.ShowDialog() -ne 'OK') { $form.Dispose(); return $null }
+
+    $priTrack = if ($hasSubs -and $chkSubEnable.Checked) { $tracks[$cmbPri.SelectedIndex] } else { $null }
+    $secTrack = if ($priTrack -and $cmbSec.SelectedIndex -gt 0) { $tracks[$cmbSec.SelectedIndex - 1] } else { $null }
+    if ($secTrack -and $secTrack.Code -eq $priTrack.Code -and $secTrack.Source -eq $priTrack.Source) { $secTrack = $null }
+
+    $selectedEps = if ($isMultiP -and $gridEp) {
+        @($gridEp.Rows | Where-Object { [bool]$_.Cells[0].Value } | ForEach-Object { [int]$_.Tag })
+    } else { @() }
+
+    $chosenEncoder = $encoders[$cmbHwAccel.SelectedIndex]
+    if ($state -and $state.PreferredEncoder -ne $chosenEncoder.Id) {
+        $state.PreferredEncoder = $chosenEncoder.Id
+        Save-LauncherState $state
+    }
+
+    $result = [PSCustomObject]@{
+        Videos        = @($gridVideo.Rows | Where-Object { [bool]$_.Cells[0].Value } | ForEach-Object { $_.Tag })
+        Audios        = @($gridAudio.Rows | Where-Object { [bool]$_.Cells[0].Value } | ForEach-Object { $_.Tag })
+        AudioMp3      = $chkAudioMp3.Checked
+        IsMultiP      = $isMultiP
+        EpIndices     = $selectedEps
+        EpTotal       = $epTotal
+        UseSubfolder  = $chkSubfolder.Checked
+        SubEnabled    = ($null -ne $priTrack)
+        PrimarySub    = $priTrack
+        SecondarySub  = $secTrack
+        HardBurn      = ($cmbBurnMode.SelectedIndex -eq 0)
+        FontScale     = @(0.85, 1.0, 1.2)[$cmbFontSize.SelectedIndex]
+        QualityTier   = $cmbCrf.SelectedIndex
+        EncoderObj    = $chosenEncoder
+        DeleteRaw     = $chkDelRaw.Checked
+        KeepAss       = $chkKeepAss.Checked
+        WriteExtraSub = $chkExtraSub.Checked
+    }
+    $form.Dispose()
+    return $result
+}
+
+# ============================================================================
+# 8. Download Execution Engine (Protected Cookie Copy + Unified Studio Runner)
+# ============================================================================
+function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '') {
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('--encoding');        $argsList.Add('utf-8')
+    $argsList.Add('--ffmpeg-location'); $argsList.Add($BaseDir)
+    $argsList.Add('-P');                $argsList.Add($state.DownloadDir)
+    if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $argsList.Add('--proxy'); $argsList.Add($state.Proxy) }
+
+    $tempCookie = $null; $cookieLabel = '无'
+    if ($state.CookieMode -eq 'browser') {
+        $argsList.Add('--cookies-from-browser'); $argsList.Add($state.CookieBrowser)
+        $cookieLabel = "浏览器直读 ($($state.CookieBrowser))"
+    } else {
+        $srcCookie = Resolve-CookieFile $site
+        if ($srcCookie) {
+            $sfx = if ([string]::IsNullOrEmpty($workerSuffix)) { '' } else { "_$workerSuffix" }
+            $tempCookie = Join-Path $BaseDir ("_runtime_cookies_{0}{1}.txt" -f $PID, $sfx)
+            Copy-Item -LiteralPath $srcCookie -Destination $tempCookie -Force
+            $argsList.Add('--cookies'); $argsList.Add($tempCookie)
+            $cookieLabel = Split-Path -Leaf $srcCookie
+        }
+    }
+    return [PSCustomObject]@{ BaseArgs = $argsList; TempCookie = $tempCookie; CookieLabel = $cookieLabel }
+}
+
+function Dispose-YtDlpContext($ctx) {
+    if ($ctx -and $ctx.TempCookie -and (Test-Path -LiteralPath $ctx.TempCookie)) { Remove-Item -LiteralPath $ctx.TempCookie -Force -ErrorAction SilentlyContinue }
+}
+
+function Show-DownloadFailureHint([string]$site, $state) {
+    if ($site -eq 'YouTube' -and [string]::IsNullOrWhiteSpace($state.Proxy)) {
+        Write-Host "提示：下载 YouTube 若遇网络超时，可按 P 配置本地代理（如 http://127.0.0.1:7890）。" -ForegroundColor Yellow
+    } elseif ($site -eq 'Bilibili' -and $script:BiliAccount -and $script:BiliAccount.IsLogin -eq $false) {
+        Write-Host "提示：B 站当前未登录或 Cookie 已失效，请按 K 重新导入或开启 Firefox 直读。" -ForegroundColor Yellow
+    }
+}
+
+function Fetch-YtDlpJson($ctx, [string[]]$extraArgs, [string]$url) {
+    $jArgs = [System.Collections.Generic.List[string]]::new()
+    $jArgs.AddRange($ctx.BaseArgs)
+    if ($extraArgs) { $jArgs.AddRange($extraArgs) }
+    $jArgs.Add('-J')
+    $jArgs.Add($url)
+    $raw = (& $YtDlpExe @jArgs) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) { return $null }
+    try { return ($raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$prefix, [string]$url, [string]$playlistItem = '') {
+    $dl = [System.Collections.Generic.List[string]]::new()
+    $dl.AddRange($ctx.BaseArgs)
+    if (-not [string]::IsNullOrEmpty($playlistItem)) {
+        $dl.AddRange([string[]]@('--yes-playlist', '-I', $playlistItem))
+    } else {
+        $dl.Add('--no-playlist')
+    }
+    $dl.AddRange([string[]]@('--skip-download', '--no-embed-thumbnail', '--no-write-thumbnail'))
+    if ($track.Source -eq 'official') { $dl.Add('--write-subs') } else { $dl.Add('--write-auto-subs') }
+    $dl.AddRange([string[]]@('--sub-langs', $track.Code, '--convert-subs', 'srt', '-P', "home:$workDir", '-P', "subtitle:$workDir", '-o', "$prefix.%(ext)s", $url))
+    & $YtDlpExe @dl 2>&1 | ForEach-Object {
+        $l = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+        if ($l -match '^ERROR:')          { Write-Host $l -ForegroundColor Red }
+        elseif ($l -match '^WARNING:')    { Write-Host $l -ForegroundColor Yellow }
+        elseif ($l -match 'Downloading subtitles:|Writing video subtitles') { Write-Host $l -ForegroundColor DarkGray }
+    }
+    $found = Get-ChildItem -LiteralPath $workDir -Filter "$prefix*.srt" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.FullName }
+    return $null
+}
+
+function Get-VideoDurationSeconds([string]$videoPath) {
+    try {
+        $d = (& $FfprobeExe -v error -show_entries format=duration -of csv=p=0 $videoPath 2>$null | Select-Object -First 1).Trim()
+        $val = 0.0
+        if ([double]::TryParse($d, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and $val -gt 0) {
+            return $val
+        }
+    } catch {}
+    return 0.0
+}
+
+function Set-TerminalProgressState([int]$stateCode, [int]$percent, [string]$titleText = '') {
+    if ([Console]::IsOutputRedirected) { return }
+    if ($env:WT_SESSION) {
+        $p = [Math]::Max(0, [Math]::Min(100, $percent))
+        [Console]::Write("$([char]27)]9;4;$stateCode;$p$([char]7)")
+    }
+    if (-not [string]::IsNullOrEmpty($titleText)) {
+        try { $Host.UI.RawUI.WindowTitle = $titleText } catch {}
+    }
+}
+
+function Write-InlineProgressBar([string]$label, [double]$percent, [string]$detailText, [switch]$Completed) {
+    $pct = [Math]::Max(0.0, [Math]::Min(100.0, $percent))
+    if ([Console]::IsOutputRedirected) {
+        Write-Host ("[{0}] {1,5:F1}% | {2}" -f $label, $pct, $detailText)
+        return
+    }
+    $winW = 100
+    try { $winW = [Console]::WindowWidth } catch {}
+    $barLen = if ($winW -ge 96) { 20 } elseif ($winW -ge 76) { 14 } else { 10 }
+    $filled = [int][Math]::Round(($pct / 100.0) * $barLen)
+    $filled = [Math]::Max(0, [Math]::Min($barLen, $filled))
+    $empty  = $barLen - $filled
+
+    $barFilled = [string]::new([char]0x2588, $filled)
+    $barEmpty  = [string]::new([char]0x2591, $empty)
+    $pctStr    = ('{0,5:F1}%' -f $pct)
+
+    $origColor = [Console]::ForegroundColor
+    try {
+        [Console]::Write("`r")
+        [Console]::ForegroundColor = [ConsoleColor]::Cyan
+        [Console]::Write("[$label] ")
+        [Console]::ForegroundColor = [ConsoleColor]::DarkGray
+        [Console]::Write('[')
+        [Console]::ForegroundColor = if ($Completed -or $pct -ge 100.0) { [ConsoleColor]::Green } else { [ConsoleColor]::Cyan }
+        [Console]::Write($barFilled)
+        [Console]::ForegroundColor = [ConsoleColor]::DarkGray
+        [Console]::Write($barEmpty)
+        [Console]::Write('] ')
+        [Console]::ForegroundColor = [ConsoleColor]::White
+        [Console]::Write($pctStr)
+        [Console]::ForegroundColor = [ConsoleColor]::Gray
+        [Console]::Write(" | $detailText")
+        if ($env:WT_SESSION) {
+            [Console]::Write("$([char]27)[K")
+        } else {
+            $curLen = $label.Length + $barLen + $pctStr.Length + $detailText.Length + 12
+            $padCnt = [Math]::Max(4, ($script:LastBarLen - $curLen) + 2)
+            $script:LastBarLen = $curLen
+            [Console]::Write((' ' * [Math]::Min(40, $padCnt)))
+        }
+        if ($Completed) { $script:LastBarLen = 0; [Console]::WriteLine() }
+    } finally {
+        [Console]::ForegroundColor = $origColor
+    }
+}
+
+function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载') {
+    $runArgs = [System.Collections.Generic.List[string]]::new()
+    $runArgs.AddRange([string[]]@(
+        '--newline',
+        '--color', 'never',
+        '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s'
+    ))
+    $runArgs.AddRange($ytArgs)
+
+    $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+    try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
+
+    $barActive      = $false
+    $lastSpeed      = ''
+    $lastEta        = ''
+    $lastSpeedTime  = [DateTime]::MinValue
+    $lastTitleTick  = [DateTime]::MinValue
+    $lastRedirected = -25
+
+    try {
+        & $YtDlpExe @runArgs 2>&1 | ForEach-Object {
+            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+            if ([string]::IsNullOrWhiteSpace($line)) { return }
+
+            if ($line.StartsWith('@@PROG@@|')) {
+                $parts = $line -split '\|'
+                if ($parts.Count -ge 5) {
+                    $pctRaw = $parts[1].Trim().TrimEnd('%')
+                    $sizeStr = $parts[2].Trim()
+                    $spdStr  = $parts[3].Trim()
+                    $etaStr  = $parts[4].Trim()
+
+                    $pct = 0.0
+                    [void][double]::TryParse($pctRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pct)
+                    $now = [DateTime]::UtcNow
+
+                    if ($spdStr -and $spdStr -notmatch '(?i)Unknown|NA') {
+                        $lastSpeed = $spdStr; $lastSpeedTime = $now
+                    } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
+                        $lastSpeed = '缓冲中...'
+                    }
+                    if ($etaStr -and $etaStr -notmatch '(?i)Unknown|NA') {
+                        $lastEta = $etaStr
+                    } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
+                        $lastEta = '--:--'
+                    }
+
+                    $dispSize  = if ($sizeStr -and $sizeStr -notmatch '(?i)Unknown|NA') { $sizeStr } else { '计算中' }
+                    $dispSpeed = if ($lastSpeed) { $lastSpeed } else { '连接中...' }
+                    $dispEta   = if ($pct -ge 100.0) { '完成' } elseif ($lastEta) { "剩余 $lastEta" } else { '剩余 --:--' }
+                    $detail    = "$dispSize | $dispSpeed | $dispEta"
+
+                    if ([Console]::IsOutputRedirected) {
+                        $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
+                        if ($bucket -gt $lastRedirected -or $pct -ge 100.0) {
+                            $lastRedirected = $bucket
+                            Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                        }
+                    } else {
+                        $barActive = $true
+                        Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                        if (($now - $lastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
+                            $lastTitleTick = $now
+                            Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}%] {1}" -f $pct, $origTitle)
+                        }
+                    }
+                }
+                return
+            }
+
+            if ($barActive) {
+                if (-not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+                $barActive = $false
+                $lastSpeed = ''; $lastEta = ''; $lastSpeedTime = [DateTime]::MinValue; $lastRedirected = -25
+            }
+
+            if ($line -match '^ERROR:')        { Write-Host $line -ForegroundColor Red }
+            elseif ($line -match '^WARNING:')  { Write-Host $line -ForegroundColor Yellow }
+            elseif ($line -match '^\[Merger\]|^\[ExtractAudio\]|^\[EmbedThumbnail\]|^\[Metadata\]|^\[download\] Destination:') {
+                Write-Host $line -ForegroundColor DarkCyan
+            } else {
+                Write-Host $line -ForegroundColor DarkGray
+            }
+        }
+        $exitCode = $LASTEXITCODE
+        if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        return $exitCode
+    } finally {
+        Set-TerminalProgressState 0 0 $origTitle
+    }
+}
+
+function Invoke-FfmpegWithProgress([string[]]$ffArgs, [double]$totalSeconds, [string]$barLabel = '压制字幕') {
+    $runArgs = [System.Collections.Generic.List[string]]::new()
+    $runArgs.AddRange([string[]]@('-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1'))
+    $runArgs.AddRange($ffArgs)
+
+    $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+    try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
+
+    $curUs = 0L; $curSpeed = ''; $barActive = $false; $lastTick = [DateTime]::MinValue; $lastRedirected = -25
+    $totalDisp = if ($totalSeconds -gt 0) { Format-Duration $totalSeconds } else { '--:--' }
+
+    try {
+        & $FfmpegExe @runArgs 2>&1 | ForEach-Object {
+            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+            if ([string]::IsNullOrWhiteSpace($line)) { return }
+
+            if ($line -match '^out_time_us=(-?\d+)$') {
+                $curUs = [Math]::Max(0L, [long]$Matches[1])
+            } elseif ($line -match '^speed=\s*([^\s]+)') {
+                $curSpeed = $Matches[1].Trim()
+            } elseif ($line -match '^progress=(continue|end)$') {
+                $isEnd = ($Matches[1] -eq 'end')
+                $curSec = $curUs / 1000000.0
+                $pct = if ($isEnd) { 100.0 } elseif ($totalSeconds -gt 0) { [Math]::Min(99.9, ($curSec / $totalSeconds) * 100.0) } else { 0.0 }
+
+                $etaText = '完成'
+                if (-not $isEnd) {
+                    $spdNum = 0.0
+                    if ($curSpeed -match '^([0-9\.]+)x$' -and [double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$spdNum) -and $spdNum -gt 0.01 -and $totalSeconds -gt $curSec) {
+                        $etaText = "剩余 $(Format-Duration (($totalSeconds - $curSec) / $spdNum))"
+                    } else {
+                        $etaText = '剩余 --:--'
+                    }
+                }
+                $spdDisp = if ($curSpeed -and $curSpeed -ne 'N/A') { "速度 $curSpeed" } else { '编码中' }
+                $curDisp = if ($curSec -gt 0.5) { Format-Duration $curSec } else { '00:00' }
+                $detail  = "$curDisp/$totalDisp | $spdDisp | $etaText"
+
+                $now = [DateTime]::UtcNow
+                if ([Console]::IsOutputRedirected) {
+                    $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
+                    if ($bucket -gt $lastRedirected -or $isEnd) {
+                        $lastRedirected = $bucket
+                        Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                    }
+                } else {
+                    $barActive = -not $isEnd
+                    Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail -Completed:$isEnd
+                    if (($now - $lastTick).TotalMilliseconds -ge 200 -or $isEnd) {
+                        $lastTick = $now
+                        Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}% 压制] {1}" -f $pct, $origTitle)
+                    }
+                }
+            } elseif ($line -notmatch '^(frame|fps|stream_|bitrate|total_size|out_time|dup_frames|drop_frames|speed).*?=') {
+                if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barActive = $false }
+                Write-Host $line -ForegroundColor Red
+            }
+        }
+        $exitCode = $LASTEXITCODE
+        if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        return $exitCode
+    } finally {
+        Set-TerminalProgressState 0 0 $origTitle
+    }
+}
+
+function Format-WinArgList([string[]]$argArray) {
+    $quoted = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in $argArray) {
+        if ($null -eq $a -or $a.Length -eq 0) { $quoted.Add('""'); continue }
+        if ($a -notmatch '[\s"]') { $quoted.Add($a); continue }
+        $escaped = [regex]::Replace($a, '(\\*)"', '$1$1\"')
+        $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+        $quoted.Add('"' + $escaped + '"')
+    }
+    return ($quoted -join ' ')
+}
+
+function Start-ManagedProcess([string]$exePath, [string[]]$argList, [string]$workDir, [string]$stdoutFile, [string]$stderrFile) {
+    $proc = Start-Process -FilePath $exePath -ArgumentList (Format-WinArgList $argList) -WorkingDirectory $workDir -NoNewWindow -PassThru -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+    # Cache native OS handle immediately so ExitCode stays reliably readable in PowerShell 5.1
+    try { $null = $proc.Handle } catch {}
+    return $proc
+}
+
+function Read-SharedTextTail([string]$path, [int]$maxBytes = 8192) {
+    if (-not (Test-Path -LiteralPath $path)) { return '' }
+    $fs = $null; $sr = $null
+    try {
+        $fs = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -gt $maxBytes) { [void]$fs.Seek(-$maxBytes, [System.IO.SeekOrigin]::End) }
+        $sr = [System.IO.StreamReader]::new($fs, [System.Text.UTF8Encoding]::new($false))
+        return $sr.ReadToEnd()
+    } catch { return '' }
+    finally {
+        if ($sr) { $sr.Dispose() }
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+function Read-FfmpegProgressFile([string]$progPath) {
+    $res = [PSCustomObject]@{ OutTimeSec = 0.0; SpeedNum = 0.0; IsEnd = $false }
+    $txt = Read-SharedTextTail $progPath 4096
+    if ([string]::IsNullOrEmpty($txt)) { return $res }
+    foreach ($line in ($txt -split "`r?`n")) {
+        if ($line -match '^out_time_us=(-?\d+)$') {
+            $res.OutTimeSec = [Math]::Max(0.0, ([long]$Matches[1]) / 1000000.0)
+        } elseif ($line -match '^speed=\s*([0-9\.]+)x') {
+            $sv = 0.0
+            if ([double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sv)) {
+                $res.SpeedNum = $sv
+            }
+        } elseif ($line -eq 'progress=end') {
+            $res.IsEnd = $true
+        }
+    }
+    return $res
+}
+
+function Read-YtDlpProgressFile([string]$logPath) {
+    $res = [PSCustomObject]@{ Percent = 0.0; Speed = ''; HasProg = $false }
+    $txt = Read-SharedTextTail $logPath 6144
+    if ([string]::IsNullOrEmpty($txt)) { return $res }
+    $lines = $txt -split "`r?`n"
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        $l = $lines[$i]
+        if ($l.StartsWith('@@PROG@@|')) {
+            $parts = $l -split '\|'
+            if ($parts.Count -ge 4) {
+                $p = 0.0
+                [void][double]::TryParse($parts[1].Trim().TrimEnd('%'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$p)
+                $res.Percent = [Math]::Max(0.0, [Math]::Min(100.0, $p))
+                $spd = $parts[3].Trim()
+                if ($spd -and $spd -notmatch '(?i)Unknown|NA') { $res.Speed = $spd }
+                $res.HasProg = $true
+                break
+            }
+        }
+    }
+    return $res
+}
+
+function Read-YesNoPrompt([string]$promptText, [bool]$defaultYes = $true) {
+    $suffix = if ($defaultYes) { '[Y/n]' } else { '[y/N]' }
+    $ans = ''
+    try { $ans = (Read-Host "$promptText $suffix").Trim() } catch { return $defaultYes }
+    if ([string]::IsNullOrWhiteSpace($ans)) { return $defaultYes }
+    return ($ans -match '^(?i)(y|yes|1|是)$')
+}
+
+function Get-AudioArgsForVideo([string]$videoPath) {
+    $audioCodec = Get-AudioCodecName $videoPath
+    if ($audioCodec -in @('aac', 'mp3', 'ac3', 'eac3', 'opus', '')) {
+        return [PSCustomObject]@{ Args = @('-c:a', 'copy'); Note = '音轨无损直拷' }
+    }
+    return [PSCustomObject]@{ Args = @('-c:a', 'aac', '-b:a', '192k'); Note = '音轨转 AAC 192k' }
+}
+
+function Invoke-SplitBurnOnVideo(
+    [string]$videoPath,
+    [string]$priSrt,
+    [string]$secSrt,
+    $choice,
+    [string]$workDir,
+    [double]$totalSec,
+    [string]$outFile,
+    [string]$outDir,
+    [string]$outBase,
+    [string]$tag,
+    $encObj,
+    [string[]]$audioArgs,
+    [string]$audioNote
+) {
+    if ($totalSec -lt 8.0) { return $false }
+    $splitDir = Join-Path $workDir 'split_dual'
+    if (Test-Path -LiteralPath $splitDir) { Remove-Item -LiteralPath $splitDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $splitDir -Force | Out-Null
+
+    $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+    try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
+    $procs = @()
+
+    try {
+        # 1. Locate exact video keyframe nearest midpoint
+        $mid = $totalSec / 2.0
+        $rStart = [Math]::Max(0.0, $mid - 20.0)
+        $rEnd   = [Math]::Min($totalSec, $mid + 20.0)
+        $inv    = [System.Globalization.CultureInfo]::InvariantCulture
+        $ivSpec = ('{0:F2}%{1:F2}' -f $rStart, $rEnd).Replace(',', '.')
+        $bestPts = $mid; $bestDist = [double]::MaxValue
+
+        $kfLines = & $FfprobeExe -v error -read_intervals $ivSpec -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 $videoPath 2>$null
+        foreach ($kl in $kfLines) {
+            if ([string]::IsNullOrWhiteSpace($kl)) { continue }
+            $tok = ($kl.Trim().Split(',')[0]).Trim()
+            $val = 0.0
+            if ([double]::TryParse($tok, [System.Globalization.NumberStyles]::Float, $inv, [ref]$val)) {
+                if ($val -gt ($totalSec * 0.2) -and $val -lt ($totalSec * 0.8)) {
+                    $dist = [Math]::Abs($val - $mid)
+                    if ($dist -lt $bestDist) { $bestDist = $dist; $bestPts = $val }
+                }
+            }
+        }
+        $splitTimeStr = $bestPts.ToString('F3', $inv)
+
+        Write-Host "正在无损切分超长视频为 2 段（切分关键帧: $(Format-Duration $bestPts)），准备双 NVENC 并行硬压..." -ForegroundColor Cyan
+        $segListPath = Join-Path $splitDir 'seg_list.csv'
+        $segPattern  = Join-Path $splitDir 'seg_%02d.mkv'
+        & $FfmpegExe -hide_banner -loglevel error -y -i $videoPath -map '0:v:0' -map '0:a?' -c copy -f segment -segment_times $splitTimeStr -reset_timestamps 1 -segment_list $segListPath -segment_list_type csv $segPattern 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
+
+        $segs = @(Get-ChildItem -LiteralPath $splitDir -Filter 'seg_*.mkv' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        if ($segs.Count -ne 2 -or $segs[0].Length -lt 8192 -or $segs[1].Length -lt 8192) { return $false }
+
+        $d0 = Get-VideoDurationSeconds $segs[0].FullName
+        $d1 = Get-VideoDurationSeconds $segs[1].FullName
+        if ($d0 -lt 1.0 -or $d1 -lt 1.0) { return $false }
+
+        # Determine exact Segment-1 start PTS relative to Segment-0 start from FFmpeg's segment_list CSV
+        $splitActualSec = $d0
+        if (Test-Path -LiteralPath $segListPath) {
+            $csvLines = @(Get-Content -LiteralPath $segListPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($csvLines.Count -ge 2) {
+                $p0f = $csvLines[0] -split ','
+                $p1f = $csvLines[1] -split ','
+                $s0 = 0.0; $s1 = 0.0
+                if ($p0f.Count -ge 2 -and $p1f.Count -ge 2 -and
+                    [double]::TryParse($p0f[1], [System.Globalization.NumberStyles]::Float, $inv, [ref]$s0) -and
+                    [double]::TryParse($p1f[1], [System.Globalization.NumberStyles]::Float, $inv, [ref]$s1)) {
+                    $delta = $s1 - $s0
+                    if ($delta -gt 0.5 -and $delta -lt ($totalSec - 0.5)) { $splitActualSec = $delta }
+                }
+            }
+        }
+
+        # 2. Generate time-window-aligned ASS scripts for each segment (plus full ASS if KeepAss)
+        $dims = Get-VideoDimensions $videoPath
+        Build-MergedAssFile -primarySrt $priSrt -secondarySrt $secSrt -outAssPath (Join-Path $splitDir 'seg_00.ass') -videoW $dims.Width -videoH $dims.Height -fontScale $choice.FontScale -clipStartSec 0.0 -clipEndSec $splitActualSec -shiftSec 0.0
+        Build-MergedAssFile -primarySrt $priSrt -secondarySrt $secSrt -outAssPath (Join-Path $splitDir 'seg_01.ass') -videoW $dims.Width -videoH $dims.Height -fontScale $choice.FontScale -clipStartSec $splitActualSec -clipEndSec -1.0 -shiftSec (-$splitActualSec)
+        if ($choice.KeepAss) {
+            Build-MergedAssFile -primarySrt $priSrt -secondarySrt $secSrt -outAssPath (Join-Path $splitDir 'merged.ass') -videoW $dims.Width -videoH $dims.Height -fontScale $choice.FontScale
+        }
+
+        # 3. Launch 2 parallel single-engine NVENC processes with identical codec/GOP parameters
+        $vArgs = Get-EncoderFfmpegArgs $encObj.Id $choice.QualityTier -SingleEngineWorker
+        $preIn = if ($encObj.IsGpu) { @('-hwaccel', 'auto') } else { @() }
+
+        Write-Host "正在启动双 NVENC 并行分段压制（$($encObj.Short) × 2 路，每路独占 1 颗硬件引擎 + 独立字幕渲染，$audioNote）..." -ForegroundColor Cyan
+
+        $prog0 = Join-Path $splitDir 'prog_00.txt'; $prog1 = Join-Path $splitDir 'prog_01.txt'
+        $args0 = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog_00.txt', '-y') + $preIn + @('-i', $segs[0].Name, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=seg_00.ass') + $vArgs + $audioArgs + @('out_00.mp4')
+        $args1 = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog_01.txt', '-y') + $preIn + @('-i', $segs[1].Name, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=seg_01.ass') + $vArgs + $audioArgs + @('out_01.mp4')
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $p0 = Start-ManagedProcess $FfmpegExe $args0 $splitDir (Join-Path $splitDir 'o0.log') (Join-Path $splitDir 'e0.log')
+        $p1 = Start-ManagedProcess $FfmpegExe $args1 $splitDir (Join-Path $splitDir 'o1.log') (Join-Path $splitDir 'e1.log')
+        $procs = @($p0, $p1)
+
+        $sumDur = $d0 + $d1
+        $totalDisp = Format-Duration $sumDur
+        $lastRedirected = -25; $lastTick = [DateTime]::MinValue; $barActive = $false
+
+        while (-not ($p0.HasExited -and $p1.HasExited)) {
+            $r0 = Read-FfmpegProgressFile $prog0
+            $r1 = Read-FfmpegProgressFile $prog1
+            $done0 = if ($p0.HasExited -or $r0.IsEnd) { $d0 } else { [Math]::Min($d0, $r0.OutTimeSec) }
+            $done1 = if ($p1.HasExited -or $r1.IsEnd) { $d1 } else { [Math]::Min($d1, $r1.OutTimeSec) }
+            $doneSum = $done0 + $done1
+            $pct = [Math]::Min(99.9, ($doneSum / [Math]::Max(0.1, $sumDur)) * 100.0)
+
+            $combSpd = 0.0
+            if (-not $p0.HasExited) { $combSpd += $r0.SpeedNum }
+            if (-not $p1.HasExited) { $combSpd += $r1.SpeedNum }
+            if ($combSpd -le 0.05 -and $sw.Elapsed.TotalSeconds -gt 0.5) { $combSpd = $doneSum / $sw.Elapsed.TotalSeconds }
+            $spdDisp = if ($combSpd -gt 0.05) { ('合计 {0:F1}x' -f $combSpd) } else { '双路编码中' }
+            $etaText = if ($combSpd -gt 0.05 -and $sumDur -gt $doneSum) { "剩余 $(Format-Duration (($sumDur - $doneSum) / $combSpd))" } else { '剩余 --:--' }
+            $doneDisp = if ($doneSum -gt 0.5) { Format-Duration $doneSum } else { '00:00' }
+            $detail  = "$doneDisp/$totalDisp | $spdDisp | $etaText"
+
+            $now = [DateTime]::UtcNow
+            if ([Console]::IsOutputRedirected) {
+                $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
+                if ($bucket -gt $lastRedirected) {
+                    $lastRedirected = $bucket
+                    Write-InlineProgressBar -label '双路分段' -percent $pct -detailText $detail
+                }
+            } else {
+                $barActive = $true
+                Write-InlineProgressBar -label '双路分段' -percent $pct -detailText $detail
+                if (($now - $lastTick).TotalMilliseconds -ge 200) {
+                    $lastTick = $now
+                    Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}% 双路分段] {1}" -f $pct, $origTitle)
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        $sw.Stop()
+
+        $ok0 = ($p0.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $splitDir 'out_00.mp4')))
+        $ok1 = ($p1.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $splitDir 'out_01.mp4')))
+        if (-not ($ok0 -and $ok1)) {
+            if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+            return $false
+        }
+
+        $avgSpd = if ($sw.Elapsed.TotalSeconds -gt 0.05) { $sumDur / $sw.Elapsed.TotalSeconds } else { 0.0 }
+        Write-InlineProgressBar -label '双路分段' -percent 100.0 -detailText ("$totalDisp/$totalDisp | 均速 {0:F1}x | 正在无损拼接..." -f $avgSpd) -Completed
+        $barActive = $false
+
+        # 4. Lossless concat (UTF-8 without BOM is required by FFmpeg concat demuxer)
+        $concatList = Join-Path $splitDir 'concat_list.txt'
+        [System.IO.File]::WriteAllText($concatList, "file 'out_00.mp4'`nfile 'out_01.mp4'`n", [System.Text.UTF8Encoding]::new($false))
+        Push-Location -LiteralPath $splitDir
+        try {
+            & $FfmpegExe -hide_banner -loglevel error -y -f concat -safe 0 -i 'concat_list.txt' -c copy -movflags '+faststart' $outFile 2>$null | Out-Null
+            $catExit = $LASTEXITCODE
+        } finally { Pop-Location }
+
+        if ($catExit -ne 0 -or -not (Test-Path -LiteralPath $outFile) -or (Get-Item -LiteralPath $outFile).Length -lt 8192) {
+            Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+
+        if ($choice.KeepAss -and (Test-Path -LiteralPath (Join-Path $splitDir 'merged.ass'))) {
+            Copy-Item -LiteralPath (Join-Path $splitDir 'merged.ass') -Destination (Join-Path $outDir "$outBase [$tag].ass") -Force
+        }
+        if ($choice.DeleteRaw -and ($videoPath -ne $outFile)) {
+            Remove-Item -LiteralPath $videoPath -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host ("[双路成片完成] {0}  (总耗时 {1:F1}s，等效 {2:F1}x)" -f $outFile, $sw.Elapsed.TotalSeconds, $avgSpd) -ForegroundColor Green
+        return $true
+    } finally {
+        foreach ($pr in $procs) {
+            if ($pr -and -not $pr.HasExited) { try { $pr.Kill() } catch {} }
+        }
+        Set-TerminalProgressState 0 0 $origTitle
+        if (Test-Path -LiteralPath $splitDir) { Remove-Item -LiteralPath $splitDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-BurnSubtitleOnVideo(
+    [string]$videoPath,
+    [string]$priSrt,
+    [string]$secSrt,
+    $choice,
+    [string]$workDir,
+    [string]$SplitDecision = 'ask',
+    [int]$LongThresholdSec = 1800
+) {
+    $dims     = Get-VideoDimensions $videoPath
+    $totalSec = Get-VideoDurationSeconds $videoPath
+    $outDir   = Split-Path -Parent $videoPath
+    $outBase  = [System.IO.Path]::GetFileNameWithoutExtension($videoPath)
+    $tag      = if ($secSrt) { '双语字幕' } else { '字幕' }
+    $outExt   = if ($choice.HardBurn) { '.mp4' } else { '.mkv' }
+    $outFile  = Join-Path $outDir "$outBase [$tag]$outExt"
+
+    $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { (Get-AvailableEncoders)[0] }
+    $audInfo  = Get-AudioArgsForVideo $videoPath
+    $audioArgs = $audInfo.Args
+    $audioNote = $audInfo.Note
+
+    # Auto-detect long videos (>= 30 min) on Dual-NVENC hardware for 2-segment parallel burn
+    if ($choice.HardBurn -and (Test-SupportsDualSegmentBurn $encObj) -and $totalSec -ge $LongThresholdSec) {
+        $useSplit = $false
+        if ($SplitDecision -eq 'yes') {
+            $useSplit = $true
+        } elseif ($SplitDecision -eq 'ask') {
+            $minLabel = [Math]::Max(1, [int][Math]::Round($LongThresholdSec / 60.0))
+            Write-Host "`n[超长视频加速] 检测到视频时长 $(Format-Duration $totalSec)（≥ $minLabel 分钟），且当前显卡支持双 NVENC 硬件并行：" -ForegroundColor Yellow
+            Write-Host "  自动无损切分 2 段同时硬压字幕再无损拼接（同编码器零画质跳变，H.264 提速最高 1.9x / HEVC 提速约 1.3x）。" -ForegroundColor Gray
+            $useSplit = Read-YesNoPrompt '是否启用「超长视频双路分段并行压制」？' $true
+        }
+        if ($useSplit) {
+            if (Invoke-SplitBurnOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -totalSec $totalSec -outFile $outFile -outDir $outDir -outBase $outBase -tag $tag -encObj $encObj -audioArgs $audioArgs -audioNote $audioNote) {
+                return $true
+            }
+            Write-Host "[提示] 分段并行压制未通过，自动回退为标准单路压制..." -ForegroundColor Yellow
+        }
+    }
+
+    $assPath = Join-Path $workDir 'merged.ass'
+    Build-MergedAssFile -primarySrt $priSrt -secondarySrt $secSrt -outAssPath $assPath -videoW $dims.Width -videoH $dims.Height -fontScale $choice.FontScale
+
+    if ($choice.HardBurn) {
+        Write-Host "正在使用 $($encObj.Label) 硬压字幕（$audioNote），请稍候..." -ForegroundColor Cyan
+    } else {
+        Write-Host "正在软封装双语字幕到 MKV（不重编码秒完成）..." -ForegroundColor Cyan
+    }
+
+    Push-Location -LiteralPath $workDir
+    try {
+        if ($choice.HardBurn) {
+            # Build ordered fallback chain: Chosen Encoder -> H.264 same-vendor GPU (if HEVC fails) -> CPU libx264
+            $chain = [System.Collections.Generic.List[object]]::new()
+            $chain.Add($encObj)
+            $fallbackH264Map = @{ 'hevc_nvenc_dual' = 'h264_nvenc'; 'hevc_nvenc' = 'h264_nvenc'; 'hevc_qsv' = 'h264_qsv'; 'hevc_amf' = 'h264_amf' }
+            if ($fallbackH264Map.ContainsKey($encObj.Id)) {
+                $fbId = $fallbackH264Map[$encObj.Id]
+                $fbGpu = Get-AvailableEncoders | Where-Object { $_.Id -eq $fbId } | Select-Object -First 1
+                if ($fbGpu) { $chain.Add($fbGpu) }
+            }
+            if ($encObj.Id -ne 'libx264') {
+                $chain.Add([PSCustomObject]@{ Id = 'libx264'; IsGpu = $false; Label = 'CPU 软件压制 (libx264)'; Short = 'CPU' })
+            }
+
+            $ffExit = 1
+            for ($k = 0; $k -lt $chain.Count; $k++) {
+                $curEnc = $chain[$k]
+                $curAud = if ($k -eq 0) { $audioArgs } else { @('-c:a', 'aac', '-b:a', '192k') }
+                if ($k -gt 0) {
+                    Write-Host "[提示] 上一编码器未通过，自动回退为 $($curEnc.Label) 继续压制..." -ForegroundColor Yellow
+                }
+                $vArgs  = Get-EncoderFfmpegArgs $curEnc.Id $choice.QualityTier
+                $preIn  = if ($curEnc.IsGpu) { @('-hwaccel', 'auto') } else { @() }
+                $ffArgs = @('-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $curAud + @('-movflags', '+faststart', $outFile)
+                $ffExit = Invoke-FfmpegWithProgress -ffArgs $ffArgs -totalSeconds $totalSec -barLabel "$($curEnc.Short)压制"
+                if ($ffExit -eq 0) { break }
+            }
+        } else {
+            & $FfmpegExe -hide_banner -loglevel warning -y -i $videoPath -i 'merged.ass' -map '0:v:0' -map '0:a?' -map '1:0' -c copy -disposition:s:0 default $outFile | Out-Host
+            $ffExit = $LASTEXITCODE
+        }
+    } finally { Pop-Location }
+
+    if ($ffExit -ne 0 -or -not (Test-Path -LiteralPath $outFile)) {
+        Write-Host "[失败] FFmpeg 压制字幕失败（无字幕原片已保留: $videoPath）。" -ForegroundColor Red
+        return $false
+    }
+    if ($choice.KeepAss) { Copy-Item -LiteralPath $assPath -Destination (Join-Path $outDir "$outBase [$tag].ass") -Force }
+    if ($choice.DeleteRaw -and ($videoPath -ne $outFile)) { Remove-Item -LiteralPath $videoPath -Force -ErrorAction SilentlyContinue }
+    Write-Host "[成片完成] $outFile" -ForegroundColor Green
+    return $true
+}
+
+# ============================================================================
+# 8B. Background Burn Pipeline (Download-While-Burning + Dual-NVENC + Long-Tail Rescue)
+#     & 2-Way Parallel Pure Download Pool
+# ============================================================================
+function New-BurnPipeline($choice, [int]$longThresholdSec = 1800) {
+    $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { (Get-AvailableEncoders)[0] }
+    $maxSlots = if ($choice.HardBurn -and (Test-SupportsDualSegmentBurn $encObj)) { 2 } else { 1 }
+    return [PSCustomObject]@{
+        Choice           = $choice
+        EncoderObj       = $encObj
+        MaxSlots         = $maxSlots
+        LongThresholdSec = $longThresholdSec
+        ActiveJobs       = [System.Collections.Generic.List[object]]::new()
+        CompletedCount   = 0
+        FailedCount      = 0
+        FailedLabels     = [System.Collections.Generic.List[string]]::new()
+        NextJobId        = 0
+    }
+}
+
+function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
+    $reaped = $false
+    $stillActive = [System.Collections.Generic.List[object]]::new()
+    foreach ($job in $pipe.ActiveJobs) {
+        if (-not $job.Proc.HasExited) {
+            $stillActive.Add($job)
+            continue
+        }
+        $reaped = $true
+        if ($BreakLineBeforeLog -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $BreakLineBeforeLog = $false }
+
+        $ok = ($job.Proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $job.OutFile) -and (Get-Item -LiteralPath $job.OutFile).Length -gt 1024)
+        if ($ok) {
+            if ($pipe.Choice.KeepAss -and (Test-Path -LiteralPath $job.AssPath)) {
+                Copy-Item -LiteralPath $job.AssPath -Destination (Join-Path $job.OutDir "$($job.OutBase) [$($job.Tag)].ass") -Force
+            }
+            if ($pipe.Choice.DeleteRaw -and ($job.VideoPath -ne $job.OutFile)) {
+                Remove-Item -LiteralPath $job.VideoPath -Force -ErrorAction SilentlyContinue
+            }
+            $pipe.CompletedCount++
+            Write-Host "[后台成片完成] $($job.Label) -> $($job.OutFile)" -ForegroundColor Green
+        } else {
+            Remove-Item -LiteralPath $job.OutFile -Force -ErrorAction SilentlyContinue
+            Write-Host "[后台回退] $($job.Label) 后台并行压制未通过，转为 CPU 稳健重压..." -ForegroundColor Yellow
+            $fallbackChoice = $pipe.Choice.PSObject.Copy()
+            $fallbackChoice.EncoderObj = [PSCustomObject]@{ Id = 'libx264'; IsGpu = $false; Label = 'CPU 软件压制 (libx264)'; Short = 'CPU' }
+            $fbOk = Invoke-BurnSubtitleOnVideo -videoPath $job.VideoPath -priSrt $job.PriSrt -secSrt $job.SecSrt -choice $fallbackChoice -workDir $job.SlotDir -SplitDecision 'no'
+            if ($fbOk) { $pipe.CompletedCount++ }
+            else       { $pipe.FailedCount++; $pipe.FailedLabels.Add($job.FailKey) }
+        }
+        if (Test-Path -LiteralPath $job.SlotDir) { Remove-Item -LiteralPath $job.SlotDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $pipe.ActiveJobs = $stillActive
+    return $reaped
+}
+
+function Show-BurnPipelineProgress($pipe, [string]$barLabel, [string]$origTitle, [ref]$lastTickRef) {
+    if ($pipe.ActiveJobs.Count -eq 0) { return }
+    $doneSum = 0.0; $totSum = 0.0; $spdSum = 0.0
+    foreach ($j in $pipe.ActiveJobs) {
+        $r = Read-FfmpegProgressFile $j.ProgPath
+        $d = [Math]::Max(1.0, $j.TotalSec)
+        $totSum  += $d
+        $doneSum += if ($j.Proc.HasExited -or $r.IsEnd) { $d } else { [Math]::Min($d, $r.OutTimeSec) }
+        if (-not $j.Proc.HasExited) { $spdSum += $r.SpeedNum }
+    }
+    $pct = [Math]::Min(99.9, ($doneSum / [Math]::Max(1.0, $totSum)) * 100.0)
+    $spdDisp = if ($spdSum -gt 0.05) { ('合计 {0:F1}x' -f $spdSum) } else { '编码中' }
+    $etaText = if ($spdSum -gt 0.05 -and $totSum -gt $doneSum) { "剩余 $(Format-Duration (($totSum - $doneSum) / $spdSum))" } else { '剩余 --:--' }
+    $detail  = "并发 $($pipe.ActiveJobs.Count)/$($pipe.MaxSlots) 路 | $spdDisp | $etaText"
+    if (-not [Console]::IsOutputRedirected) {
+        Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+        $now = [DateTime]::UtcNow
+        if (($now - $lastTickRef.Value).TotalMilliseconds -ge 250) {
+            $lastTickRef.Value = $now
+            Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}% {1}] {2}" -f $pct, $barLabel, $origTitle)
+        }
+    }
+}
+
+function Wait-BurnPipelineSlot($pipe) {
+    [void](Poll-BurnPipeline $pipe)
+    if ($pipe.ActiveJobs.Count -lt $pipe.MaxSlots) { return }
+
+    $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+    try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
+    $lastTick = [DateTime]::MinValue
+    $barShown = $false
+    Write-Host "[背压控流] 后台 $($pipe.MaxSlots) 路压制槽位已满，等待任一成片释放槽位与磁盘空间..." -ForegroundColor DarkCyan
+    try {
+        while ($pipe.ActiveJobs.Count -ge $pipe.MaxSlots) {
+            Show-BurnPipelineProgress -pipe $pipe -barLabel '并行压制' -origTitle $origTitle -lastTickRef ([ref]$lastTick)
+            $barShown = $true
+            Start-Sleep -Milliseconds 250
+            if (Poll-BurnPipeline $pipe -BreakLineBeforeLog) { $barShown = $false }
+        }
+        if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+    } finally {
+        Set-TerminalProgressState 0 0 $origTitle
+    }
+}
+
+function Submit-BurnPipelineJob(
+    $pipe,
+    [string]$videoPath,
+    [string]$priSrt,
+    [string]$secSrt,
+    [string]$itemLabel,
+    [string]$failKey,
+    [int]$remainingAfterThis
+) {
+    [void](Poll-BurnPipeline $pipe)
+    $totalSec = Get-VideoDurationSeconds $videoPath
+    $isLongTail = ($remainingAfterThis -eq 0 -and $pipe.Choice.HardBurn -and (Test-SupportsDualSegmentBurn $pipe.EncoderObj) -and $totalSec -ge $pipe.LongThresholdSec)
+
+    # Smart Coexistence Arbitration:
+    # - When queue is busy (remaining > 0 or another slot active): assign whole video to 1 dedicated NVENC slot (zero split overhead).
+    # - Long-Tail Rescue: if this is the LAST item, >= 30 min, and GPU has no other active burn slot -> automatically engage 2-segment split!
+    if ($isLongTail -and $pipe.ActiveJobs.Count -eq 0) {
+        $thrMin = [Math]::Max(1, [int][Math]::Round($pipe.LongThresholdSec / 60.0))
+        Write-Host "[智能调度·长尾救援] 最后一项「$itemLabel」时长 $(Format-Duration $totalSec) ≥ $thrMin 分钟且 GPU 双核空闲，自动切换双路分段并行压制！" -ForegroundColor Yellow
+        $slotDir = Join-Path $BaseDir ("_sub_work_{0}_s{1}" -f $PID, $pipe.NextJobId)
+        $pipe.NextJobId++
+        New-Item -ItemType Directory -Path $slotDir -Force | Out-Null
+        try {
+            $ok = Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $pipe.Choice -workDir $slotDir -SplitDecision 'yes' -LongThresholdSec $pipe.LongThresholdSec
+            if ($ok) { $pipe.CompletedCount++ } else { $pipe.FailedCount++; $pipe.FailedLabels.Add($failKey) }
+        } finally {
+            if (Test-Path -LiteralPath $slotDir) { Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        return
+    }
+
+    Wait-BurnPipelineSlot $pipe
+
+    # Re-check Long-Tail Rescue in case waiting emptied all other active slots
+    if ($isLongTail -and $pipe.ActiveJobs.Count -eq 0) {
+        Write-Host "[智能调度·长尾救援] 其余后台任务已全部结束，最后一项超长视频「$itemLabel」自动启用双路分段并行压制！" -ForegroundColor Yellow
+        $slotDir = Join-Path $BaseDir ("_sub_work_{0}_s{1}" -f $PID, $pipe.NextJobId)
+        $pipe.NextJobId++
+        New-Item -ItemType Directory -Path $slotDir -Force | Out-Null
+        try {
+            $ok = Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $pipe.Choice -workDir $slotDir -SplitDecision 'yes' -LongThresholdSec $pipe.LongThresholdSec
+            if ($ok) { $pipe.CompletedCount++ } else { $pipe.FailedCount++; $pipe.FailedLabels.Add($failKey) }
+        } finally {
+            if (Test-Path -LiteralPath $slotDir) { Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        return
+    }
+
+    $slotDir = Join-Path $BaseDir ("_sub_work_{0}_s{1}" -f $PID, $pipe.NextJobId)
+    $pipe.NextJobId++
+    New-Item -ItemType Directory -Path $slotDir -Force | Out-Null
+
+    # Copy SRTs into isolated slot dir so fallback remains intact even if caller cleans up its own workDir
+    $slotPri = Join-Path $slotDir 'pri.srt'
+    Copy-Item -LiteralPath $priSrt -Destination $slotPri -Force
+    $slotSec = $null
+    if (-not [string]::IsNullOrWhiteSpace($secSrt) -and (Test-Path -LiteralPath $secSrt)) {
+        $slotSec = Join-Path $slotDir 'sec.srt'
+        Copy-Item -LiteralPath $secSrt -Destination $slotSec -Force
+    }
+
+    $dims    = Get-VideoDimensions $videoPath
+    $assPath = Join-Path $slotDir 'merged.ass'
+    Build-MergedAssFile -primarySrt $slotPri -secondarySrt $slotSec -outAssPath $assPath -videoW $dims.Width -videoH $dims.Height -fontScale $pipe.Choice.FontScale
+
+    $outDir  = Split-Path -Parent $videoPath
+    $outBase = [System.IO.Path]::GetFileNameWithoutExtension($videoPath)
+    $tag     = if ($slotSec) { '双语字幕' } else { '字幕' }
+    $outExt  = if ($pipe.Choice.HardBurn) { '.mp4' } else { '.mkv' }
+    $outFile = Join-Path $outDir "$outBase [$tag]$outExt"
+    $progPath = Join-Path $slotDir 'prog.txt'
+
+    if ($pipe.Choice.HardBurn) {
+        $audInfo = Get-AudioArgsForVideo $videoPath
+        $singleW = ($pipe.MaxSlots -gt 1)
+        $vArgs   = Get-EncoderFfmpegArgs $pipe.EncoderObj.Id $pipe.Choice.QualityTier -SingleEngineWorker:$singleW
+        $preIn   = if ($pipe.EncoderObj.IsGpu) { @('-hwaccel', 'auto') } else { @() }
+        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $audInfo.Args + @('-movflags', '+faststart', $outFile)
+    } else {
+        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0', '-c', 'copy', '-disposition:s:0', 'default', $outFile)
+    }
+
+    $proc = Start-ManagedProcess $FfmpegExe $ffArgs $slotDir (Join-Path $slotDir 'ff_out.log') (Join-Path $slotDir 'ff_err.log')
+    $pipe.ActiveJobs.Add([PSCustomObject]@{
+        Label     = $itemLabel
+        FailKey   = $failKey
+        VideoPath = $videoPath
+        OutFile   = $outFile
+        OutDir    = $outDir
+        OutBase   = $outBase
+        Tag       = $tag
+        AssPath   = $assPath
+        PriSrt    = $slotPri
+        SecSrt    = $slotSec
+        SlotDir   = $slotDir
+        ProgPath  = $progPath
+        TotalSec  = $totalSec
+        Proc      = $proc
+    })
+    $nextHint = if ($remainingAfterThis -gt 0) { '，继续下载下一项...' } else { '，正在等待后台收尾...' }
+    $longNote = if ($totalSec -ge $pipe.LongThresholdSec -and $remainingAfterThis -gt 0) { ' [超长片整片并行·免切分]' } else { '' }
+    Write-Host "[后台压制启动] $itemLabel$longNote（并发 $($pipe.ActiveJobs.Count)/$($pipe.MaxSlots) 路，$($pipe.EncoderObj.Short)）$nextHint" -ForegroundColor Cyan
+}
+
+function Complete-BurnPipeline($pipe) {
+    if ($null -eq $pipe) { return }
+    [void](Poll-BurnPipeline $pipe)
+    if ($pipe.ActiveJobs.Count -eq 0) { return }
+
+    Write-Host "`n所有视频已下载完成，正在等待剩余 $($pipe.ActiveJobs.Count) 路后台压制收尾..." -ForegroundColor Cyan
+    $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+    try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
+    $lastTick = [DateTime]::MinValue
+    $barShown = $false
+    try {
+        while ($pipe.ActiveJobs.Count -gt 0) {
+            Show-BurnPipelineProgress -pipe $pipe -barLabel '后台收尾' -origTitle $origTitle -lastTickRef ([ref]$lastTick)
+            $barShown = $true
+            Start-Sleep -Milliseconds 250
+            if (Poll-BurnPipeline $pipe -BreakLineBeforeLog) { $barShown = $false }
+        }
+        if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+    } finally {
+        Set-TerminalProgressState 0 0 $origTitle
+    }
+}
+
+function Stop-BurnPipeline($pipe) {
+    if ($null -eq $pipe) { return }
+    foreach ($j in $pipe.ActiveJobs) {
+        if ($j.Proc -and -not $j.Proc.HasExited) { try { $j.Proc.Kill() } catch {} }
+        if ($j.SlotDir -and (Test-Path -LiteralPath $j.SlotDir)) { Remove-Item -LiteralPath $j.SlotDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $pipe.ActiveJobs.Clear()
+}
+
+function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers = 2, [bool]$stopOnError = $false) {
+    $dlRoot = Join-Path $BaseDir ("_dl_work_{0}" -f $PID)
+    if (Test-Path -LiteralPath $dlRoot) { Remove-Item -LiteralPath $dlRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $dlRoot -Force | Out-Null
+
+    $origTitle = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+    try { $origTitle = $Host.UI.RawUI.WindowTitle } catch {}
+
+    $active   = [System.Collections.Generic.List[object]]::new()
+    $okCount  = 0
+    $failKeys = [System.Collections.Generic.List[string]]::new()
+    $nextIdx  = 0
+    $total    = $tasks.Count
+    $halted   = $false
+    $barShown = $false
+    $lastTick = [DateTime]::MinValue
+
+    Write-Host "`n已启动双路并发下载（最多 $maxWorkers 并发，每路自动限 4 线程分片防风控，共 $total 项）..." -ForegroundColor Cyan
+    try {
+        while (($nextIdx -lt $total -and -not $halted) -or $active.Count -gt 0) {
+            while ($active.Count -lt $maxWorkers -and $nextIdx -lt $total -and -not $halted) {
+                $t = $tasks[$nextIdx]
+                $wId = $nextIdx
+                $nextIdx++
+                $wCtx = New-YtDlpContext -site $t.Site -state $state -workerSuffix "w$wId"
+                $wOut = Join-Path $dlRoot "w_${wId}_out.log"
+                $wErr = Join-Path $dlRoot "w_${wId}_err.log"
+
+                $argsList = [System.Collections.Generic.List[string]]::new()
+                $argsList.AddRange([string[]]@(
+                    '--newline', '--color', 'never', '--concurrent-fragments', '4',
+                    '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s'
+                ))
+                $argsList.AddRange($wCtx.BaseArgs)
+                if ($t.ExtraArgs) { $argsList.AddRange([string[]]$t.ExtraArgs) }
+                $argsList.Add($t.Url)
+
+                $proc = Start-ManagedProcess $YtDlpExe $argsList.ToArray() $dlRoot $wOut $wErr
+                $active.Add([PSCustomObject]@{ Task = $t; Ctx = $wCtx; Proc = $proc; OutLog = $wOut; ErrLog = $wErr })
+                if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barShown = $false }
+                Write-Host "[开始下载] $($t.Label)" -ForegroundColor DarkCyan
+            }
+
+            $still = [System.Collections.Generic.List[object]]::new()
+            $pctSum = 0.0; $progTags = [System.Collections.Generic.List[string]]::new()
+            foreach ($w in $active) {
+                if ($w.Proc.HasExited) {
+                    if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barShown = $false }
+                    $ok = ($w.Proc.ExitCode -eq 0)
+                    Dispose-YtDlpContext $w.Ctx
+                    if ($ok) {
+                        $okCount++
+                        Write-Host "[下载完成] $($w.Task.Label)" -ForegroundColor Green
+                    } else {
+                        $failKeys.Add($w.Task.FailKey)
+                        Write-Host "[下载失败] $($w.Task.Label)" -ForegroundColor Red
+                        $errTail = (Read-SharedTextTail $w.ErrLog 1024).Trim()
+                        if ($errTail) {
+                            $errLine = ($errTail -split "`r?`n" | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1)
+                            if ($errLine) { Write-Host "  $errLine" -ForegroundColor Red }
+                        }
+                        Show-DownloadFailureHint $w.Task.Site $state
+                        if ($stopOnError) { $halted = $true }
+                    }
+                } else {
+                    $still.Add($w)
+                    $pr = Read-YtDlpProgressFile $w.OutLog
+                    $pctSum += $pr.Percent
+                    $tag = if ($pr.HasProg) { "$($w.Task.ShortTag) $([int][Math]::Round($pr.Percent))%$(if ($pr.Speed) { "($($pr.Speed))" })" } else { "$($w.Task.ShortTag) 准备中" }
+                    $progTags.Add($tag)
+                }
+            }
+            $active = $still
+
+            if ($active.Count -gt 0 -and -not [Console]::IsOutputRedirected) {
+                $doneTotal = $okCount + $failKeys.Count
+                $overallPct = (($doneTotal * 100.0) + $pctSum) / [Math]::Max(1, $total)
+                $detail = "完成 $doneTotal/$total | " + ($progTags -join '  +  ')
+                Write-InlineProgressBar -label '双路下载' -percent $overallPct -detailText $detail
+                $barShown = $true
+                $now = [DateTime]::UtcNow
+                if (($now - $lastTick).TotalMilliseconds -ge 250) {
+                    $lastTick = $now
+                    Set-TerminalProgressState 1 ([int][Math]::Round($overallPct)) ("[{0:F1}% 双路下载] {1}" -f $overallPct, $origTitle)
+                }
+            }
+            if ($active.Count -gt 0) { Start-Sleep -Milliseconds 250 }
+        }
+        if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+    } finally {
+        foreach ($w in $active) {
+            if ($w.Proc -and -not $w.Proc.HasExited) { try { $w.Proc.Kill() } catch {} }
+            Dispose-YtDlpContext $w.Ctx
+        }
+        Set-TerminalProgressState 0 0 $origTitle
+        if (Test-Path -LiteralPath $dlRoot) { Remove-Item -LiteralPath $dlRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    return [PSCustomObject]@{ OkCount = $okCount; FailedKeys = @($failKeys) }
+}
+
+function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
+    Write-Host "`n正在解析视频画质、分 P 与字幕信息，请稍候..." -ForegroundColor Cyan
+
+    # Single-call probe for single videos (gets formats + subtitles + multi-P status in one round-trip!)
+    $flatInfo = Fetch-YtDlpJson $ctx @('--yes-playlist', '--flat-playlist', '--write-subs', '--write-auto-subs') $url
+    if (-not $flatInfo) {
+        Write-Host "[失败] 无法解析视频信息，请检查网络、代理或链接。" -ForegroundColor Red
+        return $false
+    }
+
+    $entries = if ($flatInfo.entries) { @($flatInfo.entries) } else { @() }
+    $isMultiP = ($entries.Count -gt 1)
+    $playlistTitle = if ($isMultiP -and $flatInfo.title) { [string]$flatInfo.title } else { '' }
+
+    $detailInfo = $flatInfo
+    if ($isMultiP -or (-not $flatInfo.formats)) {
+        Write-Host "检测到多 P / 合集（共 $($entries.Count) 集），正在读取第 1 集的画质与字幕详情..." -ForegroundColor DarkCyan
+        $detailInfo = Fetch-YtDlpJson $ctx @('--yes-playlist', '-I', '1', '--write-subs', '--write-auto-subs') $url
+        if (-not $detailInfo) {
+            Write-Host "[失败] 无法读取剧集画质与字幕信息。" -ForegroundColor Red
+            return $false
+        }
+        if (-not $detailInfo.formats -and $detailInfo.entries -and $detailInfo.entries.Count -gt 0) { $detailInfo = $detailInfo.entries[0] }
+    }
+
+    $parsed = Parse-MediaFormats $detailInfo
+    $tracks = Get-AvailableSubtitleTracks $detailInfo
+    if ($parsed.Videos.Count -eq 0 -and $parsed.Audios.Count -eq 0) {
+        Write-Host "[提示] 未解析到独立流，将使用默认最佳画质直接下载。" -ForegroundColor Yellow
+        $dl = [System.Collections.Generic.List[string]]::new(); $dl.AddRange($ctx.BaseArgs); $dl.Add($url)
+        return ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
+    }
+
+    Write-Host "解析完成（$($parsed.Videos.Count) 视频轨 / $($parsed.Audios.Count) 音轨 / $($tracks.Count) 条字幕$(if ($isMultiP) { " / 共 $($entries.Count) P" })），已弹出可视化工作台..." -ForegroundColor Green
+    $choice = Show-DownloadStudioGui -parsed $parsed -tracks $tracks -entries $entries -playlistTitle $playlistTitle -site $site -state $state
+    if ($null -eq $choice) { Write-Host "已取消下载。" -ForegroundColor Yellow; return $null }
+
+    # Build format job queue
+    $jobs = [System.Collections.Generic.List[object]]::new()
+    if ($choice.Videos.Count -gt 0) {
+        $pa = if ($choice.Audios.Count -gt 0) { $choice.Audios[0] } else { $null }
+        foreach ($v in $choice.Videos) {
+            $baseSpec = if ($v.HasAudio -or $null -eq $pa) { $v.FormatId } else { "$($v.FormatId)+$($pa.FormatId)" }
+            # On multi-P videos, append fallback so episodes lacking a specific bitrate still download cleanly
+            $spec = if ($choice.IsMultiP) { "$baseSpec/bv*+ba/b" } else { $baseSpec }
+            $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($pa -and -not $v.HasAudio) { " + $($pa.CodecShort)" })"
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = $lbl; IsAudioOnly = $false })
+        }
+        for ($i = 1; $i -lt $choice.Audios.Count; $i++) {
+            $a = $choice.Audios[$i]
+            $spec = if ($choice.IsMultiP) { "$($a.FormatId)/ba/b" } else { $a.FormatId }
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true })
+        }
+    } else {
+        foreach ($a in $choice.Audios) {
+            $spec = if ($choice.IsMultiP) { "$($a.FormatId)/ba/b" } else { $a.FormatId }
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true })
+        }
+    }
+
+    $pad       = if ($choice.EpTotal -ge 100) { '03d' } else { '02d' }
+    $multiFmt  = ($jobs.Count -gt 1)
+    $allOk     = $true
+    $burnSubs  = ($choice.SubEnabled -and $choice.Videos.Count -gt 0)
+    $isMultiEpSelected = ($choice.IsMultiP -and $choice.EpIndices.Count -gt 1)
+
+    # ---- Auto-Prompt for Multi-P Pure Download Parallel Pool ----
+    if ($isMultiEpSelected -and -not $burnSubs -and $jobs.Count -eq 1) {
+        Write-Host "`n[多 P 下载加速] 检测到已选择 $($choice.EpIndices.Count) 个分 P：" -ForegroundColor Yellow
+        Write-Host "  启用「双路并发下载」（同时下载 2 个分 P，每路自动限制 4 线程分片防风控）。" -ForegroundColor Gray
+        if (Read-YesNoPrompt '是否启用「多 P 双路并发下载」加速？' $true) {
+            $job = $jobs[0]
+            $poolTasks = [System.Collections.Generic.List[object]]::new()
+            foreach ($epIdx in $choice.EpIndices) {
+                $extra = [System.Collections.Generic.List[string]]::new()
+                $extra.AddRange([string[]]@('--yes-playlist', '-I', "$epIdx", '-f', $job.FormatSpec))
+                if ($choice.WriteExtraSub) { $extra.AddRange([string[]]@('--write-subs', '--all-subs')) }
+                if ($job.IsAudioOnly -and $choice.AudioMp3) { $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                if ($choice.UseSubfolder) { $extra.AddRange([string[]]@('-o', "%(playlist_title)s/P%(playlist_index)$pad - %(title)s [%(id)s].%(ext)s")) }
+                $poolTasks.Add([PSCustomObject]@{
+                    Label     = "P$epIdx ($($job.Label))"
+                    ShortTag  = "P$epIdx"
+                    FailKey   = "P$epIdx"
+                    Site      = $site
+                    Url       = $url
+                    ExtraArgs = $extra.ToArray()
+                })
+            }
+            $poolRes = Invoke-ParallelDownloadPool -tasks $poolTasks.ToArray() -state $state -maxWorkers 2 -stopOnError $false
+            return ($poolRes.FailedKeys.Count -eq 0)
+        }
+    }
+
+    # ---- Auto-Prompt for Single Long Video (>= 30 min) Hard-Burn OR Multi-P Subtitle Burn Pipeline ----
+    $singleSplitDecision = 'ask'
+    $useBurnPipe = $false
+    $burnPipe    = $null
+
+    if ($isMultiEpSelected -and $burnSubs) {
+        Write-Host "`n[多 P 压制加速] 检测到已选择 $($choice.EpIndices.Count) 个分 P 且启用字幕压制：" -ForegroundColor Yellow
+        Write-Host "  - 边下边压流水线：下载下一集的同时，后台持续压制已完成的分 P" -ForegroundColor Gray
+        Write-Host "  - 智能并行与长尾救援：双 NVENC 并发 2 路；若存在超长分 P（≥30 分钟）自动优化调度并在尾集切分双打" -ForegroundColor Gray
+        $useBurnPipe = Read-YesNoPrompt '是否启用「多 P 边下边压 + 智能并行压制」？' $true
+        if ($useBurnPipe) { $burnPipe = New-BurnPipeline -choice $choice }
+    } elseif (-not $isMultiEpSelected -and $burnSubs -and $choice.HardBurn) {
+        $estDur = if ($detailInfo.duration) { [double]$detailInfo.duration } else { 0.0 }
+        if ($estDur -ge 1800 -and (Test-SupportsDualSegmentBurn $choice.EncoderObj)) {
+            Write-Host "`n[超长视频加速] 检测到本视频时长 $(Format-Duration $estDur)（≥ 30 分钟），且当前显卡支持双 NVENC 硬件并行：" -ForegroundColor Yellow
+            Write-Host "  下载完成后自动无损切分 2 段同时硬压字幕再无损拼接（同编码器零画质跳变，H.264 提速最高 1.9x / HEVC 提速约 1.3x）。" -ForegroundColor Gray
+            $singleSplitDecision = if (Read-YesNoPrompt '是否启用「超长视频双路分段并行压制」？' $true) { 'yes' } else { 'no' }
+        }
+    }
+
+    # Determine episode batches: per-episode when burning subtitles on multi-P, or single compact range otherwise
+    $epBatches = if ($choice.IsMultiP -and $burnSubs) {
+        @($choice.EpIndices | ForEach-Object {
+            $eDur = 0.0
+            if ($_ -ge 1 -and $_ -le $entries.Count -and $entries[$_ - 1].duration) { $eDur = [double]$entries[$_ - 1].duration }
+            [PSCustomObject]@{ Spec = "$_"; Label = "P$_"; Duration = $eDur }
+        })
+    } elseif ($choice.IsMultiP) {
+        $compact = Format-CompactIndexSpec $choice.EpIndices
+        @([PSCustomObject]@{ Spec = $compact; Label = "分 P ($compact)"; Duration = 0.0 })
+    } else {
+        @([PSCustomObject]@{ Spec = ''; Label = '单 P'; Duration = 0.0 })
+    }
+
+    # LPT (Longest-Job-First) Smart Ordering for Multi-P Burn Pipeline when durations vary & a >= 30 min episode exists
+    if ($useBurnPipe -and $epBatches.Count -gt 2) {
+        $knownDurs = @($epBatches | Where-Object { $_.Duration -gt 0 } | ForEach-Object { $_.Duration })
+        if ($knownDurs.Count -eq $epBatches.Count) {
+            $maxD = ($knownDurs | Measure-Object -Maximum).Maximum
+            $minD = ($knownDurs | Measure-Object -Minimum).Minimum
+            if ($maxD -ge 1800 -and $minD -gt 0 -and ($maxD / $minD) -ge 2.0) {
+                $epBatches = @($epBatches | Sort-Object Duration -Descending)
+                Write-Host "[智能调度·长片优先] 检测到多 P 中含超长集（最长 $(Format-Duration $maxD)），已按时长从长到短优先调度（成片仍保留原 P 序号）！" -ForegroundColor DarkCyan
+            }
+        }
+    }
+
+    $videoJobsCount = @($jobs | Where-Object { -not $_.IsAudioOnly }).Count
+    $totalBurnOps   = $epBatches.Count * $videoJobsCount
+    $doneBurnOps    = 0
+
+    $workDir = Join-Path $BaseDir ("_sub_work_{0}" -f $PID)
+    try {
+        foreach ($ep in $epBatches) {
+            if ($burnPipe) { [void](Poll-BurnPipeline $burnPipe) }
+            $priSrt = $null; $secSrt = $null
+            if ($burnSubs) {
+                if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
+                New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+                Write-Host "`n[$($ep.Label)] 正在下载所选字幕..." -ForegroundColor Cyan
+                Write-Host "  主字幕 : $($choice.PrimarySub.DisplayText)" -ForegroundColor White
+                $priSrt = Invoke-SubtitleTrackFetch $ctx $choice.PrimarySub $workDir 'sub1' $url $ep.Spec
+                if ($choice.SecondarySub) {
+                    Write-Host "  副字幕 : $($choice.SecondarySub.DisplayText)" -ForegroundColor White
+                    $secSrt = Invoke-SubtitleTrackFetch $ctx $choice.SecondarySub $workDir 'sub2' $url $ep.Spec
+                }
+                if (-not $priSrt) {
+                    Write-Host "[警告] $($ep.Label) 未获取到主字幕，将仅下载视频原片。" -ForegroundColor Yellow
+                }
+            }
+
+            for ($j = 0; $j -lt $jobs.Count; $j++) {
+                $job = $jobs[$j]
+                Write-Host "`n[$($ep.Label) | 任务 $($j + 1)/$($jobs.Count)] $($job.Label)" -ForegroundColor Cyan
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+
+                $dl = [System.Collections.Generic.List[string]]::new()
+                $dl.AddRange($ctx.BaseArgs)
+                if ($choice.IsMultiP) { $dl.AddRange([string[]]@('--yes-playlist', '-I', $ep.Spec)) }
+                else                  { $dl.Add('--no-playlist') }
+
+                $dl.AddRange([string[]]@('-f', $job.FormatSpec))
+                if ($choice.WriteExtraSub -and $j -eq 0) { $dl.AddRange([string[]]@('--write-subs', '--all-subs')) }
+                if ($job.IsAudioOnly -and $choice.AudioMp3) { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+
+                if ($choice.IsMultiP -and $choice.UseSubfolder) {
+                    $tpl = if ($multiFmt) { "%(playlist_title)s/P%(playlist_index)$pad - %(title)s [%(id)s-%(format_id)s].%(ext)s" }
+                           else           { "%(playlist_title)s/P%(playlist_index)$pad - %(title)s [%(id)s].%(ext)s" }
+                    $dl.AddRange([string[]]@('-o', $tpl))
+                } elseif ($multiFmt) {
+                    $dl.AddRange([string[]]@('-o', '%(title)s [%(id)s-%(format_id)s].%(ext)s'))
+                }
+
+                $pathRecord = $null
+                if ($burnSubs -and -not $job.IsAudioOnly -and $priSrt) {
+                    $pathRecord = Join-Path $workDir "downloaded_path_$j.txt"
+                    $dl.AddRange([string[]]@('--print-to-file', 'after_move:filepath', $pathRecord))
+                }
+
+                $dl.Add($url)
+                $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+
+                if ($dlExit -ne 0) {
+                    $allOk = $false
+                    if (-not $job.IsAudioOnly) { $doneBurnOps++ }
+                    continue
+                }
+                if ($pathRecord -and (Test-Path -LiteralPath $pathRecord)) {
+                    $videoPath = (Get-Content -LiteralPath $pathRecord -Encoding UTF8 | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Last 1)
+                    if ($videoPath) {
+                        $doneBurnOps++
+                        $remAfter = [Math]::Max(0, $totalBurnOps - $doneBurnOps)
+                        if ($burnPipe) {
+                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -itemLabel "$($ep.Label) · $($job.Label)" -failKey "$($ep.Label)" -remainingAfterThis $remAfter
+                        } else {
+                            if (-not (Invoke-BurnSubtitleOnVideo -videoPath $videoPath -priSrt $priSrt -secSrt $secSrt -choice $choice -workDir $workDir -SplitDecision $singleSplitDecision)) {
+                                $allOk = $false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ($burnPipe) {
+            Complete-BurnPipeline $burnPipe
+            if ($burnPipe.FailedCount -gt 0) { $allOk = $false }
+        }
+    } finally {
+        if ($burnPipe) { Stop-BurnPipeline $burnPipe }
+        if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    return $allOk
+}
+
+function Invoke-Download([string]$url, $state) {
+    $site = Detect-Site $url
+    if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
+
+    $ctx = New-YtDlpContext -site $site -state $state
+    $shouldPause = $false
+    try {
+        Write-Host ""
+        Write-Host "目标站点 : $site" -ForegroundColor Green
+        Write-Host "解析链接 : $url" -ForegroundColor White
+        $authHint = if ($site -eq 'Bilibili' -and $script:BiliAccount) { " ($($script:BiliAccount.ShortTag))" } else { '' }
+        Write-Host "凭据来源 : $($ctx.CookieLabel)$authHint" -ForegroundColor DarkGreen
+        Write-Host ""
+        Write-Host "请选择下载模式（直接回车默认 [1]）：" -ForegroundColor Yellow
+        Write-Host "  [1] 极速下载：最佳画质 MP4（自动合并音视频 + 封面/元数据）"
+        Write-Host "  [2] 可视化下载工作台（一站式：选画质/编码 + 多P选集 + 单语/双语字幕压制）" -ForegroundColor Cyan
+        Write-Host "  [3] 省空间：最高 1080P MP4"
+        Write-Host "  [4] 仅提取音频：MP3 最高音质"
+        Write-Host "  [5] 仅下载当前单 P / 单集（不下载合集/列表）"
+        Write-Host "  [0] 取消返回"
+        Write-Host ""
+
+        $mode = (Read-Host "模式编号 [默认 1]").Trim()
+        if ([string]::IsNullOrEmpty($mode)) { $mode = '1' }
+        if ($mode -eq '0') { return }
+
+        $result = $null
+        if ($mode -eq '2') {
+            $result = Invoke-StudioDownload -url $url -site $site -state $state -ctx $ctx
+        } else {
+            $dl = [System.Collections.Generic.List[string]]::new()
+            $dl.AddRange($ctx.BaseArgs)
+            switch ($mode) {
+                '1' { }
+                '3' { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
+                '4' { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                '5' { $dl.Add('--no-playlist') }
+                default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
+            }
+            $dl.Add($url)
+            Write-Host "`n开始下载..." -ForegroundColor Cyan
+            Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+            $result = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
+            Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+        }
+
+        if ($result -eq $true) {
+            Write-Host "[完成] 已保存到: $($state.DownloadDir)" -ForegroundColor Green
+        } elseif ($result -eq $false) {
+            Write-Host "[失败] 下载未成功完成。" -ForegroundColor Red
+            Show-DownloadFailureHint $site $state
+        }
+        $shouldPause = $true
+    } finally {
+        Dispose-YtDlpContext $ctx
+    }
+    if ($shouldPause) {
+        Write-Host ""
+        Read-Host "按回车键继续"
+    }
+}
+
+function Find-BestTrackByLangGroup($tracks, [string]$langGroup) {
+    if (-not $tracks -or $tracks.Count -eq 0 -or [string]::IsNullOrEmpty($langGroup)) { return $null }
+    $patterns = switch ($langGroup) {
+        'zh-hans' { @('(?i)^(zh-hans|zh-cn|zh)$', '(?i)^zh-hans', '(?i)^ai-zh$', '(?i)^zh') }
+        'zh-hant' { @('(?i)^(zh-hant|zh-tw|zh-hk)', '(?i)^zh') }
+        'en'      { @('(?i)^(en|en-orig|en-us|en-gb)$', '(?i)^en', '(?i)^ai-en$') }
+        'ja'      { @('(?i)^(ja|ja-jp)$', '(?i)^ja', '(?i)^ai-ja$') }
+        'ko'      { @('(?i)^(ko|ko-kr)$', '(?i)^ko', '(?i)^ai-ko$') }
+        default   { @() }
+    }
+    foreach ($pat in $patterns) {
+        $hit = $tracks | Where-Object { $_.Code -match $pat } | Select-Object -First 1
+        if ($hit) { return $hit }
+    }
+    return $null
+}
+
+function Show-BatchStudioGui([string[]]$urls, $state) {
+    Initialize-WinForms
+    $encoders = Get-AvailableEncoders
+    $total    = $urls.Count
+
+    $form = New-StyledForm "批量可视化下载工作台（共 $total 个链接）" 1180 820 960 680
+
+    $root = New-Object System.Windows.Forms.TableLayoutPanel
+    $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
+    $root.ColumnCount = 1; $root.RowCount = 3
+    [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $form.Controls.Add($root)
+
+    # Header
+    $hdr = New-Object System.Windows.Forms.FlowLayoutPanel
+    $hdr.Dock = 'Fill'; $hdr.FlowDirection = 'TopDown'; $hdr.AutoSize = $true; $hdr.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+    $lblTitle = New-Object System.Windows.Forms.Label; $lblTitle.AutoSize = $true
+    $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
+    $lblTitle.Text = "批量下载工作台 — 共识别 $total 个独立链接（已自动去重）"
+    $lblSubHdr = New-Object System.Windows.Forms.Label; $lblSubHdr.AutoSize = $true; $lblSubHdr.ForeColor = [System.Drawing.Color]::FromArgb(30, 120, 60)
+    $lblSubHdr.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
+    $lblSubHdr.Text = "下载目录：$($state.DownloadDir)   |   B站账号：$(if ($script:BiliAccount) { $script:BiliAccount.ShortTag } else { '未核验' })"
+    $hdr.Controls.AddRange(@($lblTitle, $lblSubHdr))
+    $root.Controls.Add($hdr, 0, 0)
+
+    # 3-Tab Studio
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point((Scale-Px 14), (Scale-Px 6))
+    $tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+
+    $tabUrls = New-Object System.Windows.Forms.TabPage; $tabUrls.Text = "1. 批量链接清单 (共 $total 项)"; $tabUrls.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $tabQual = New-Object System.Windows.Forms.TabPage; $tabQual.Text = "2. 统一画质与保存策略";          $tabQual.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabQual.AutoScroll = $true
+    $tabSub  = New-Object System.Windows.Forms.TabPage; $tabSub.Text  = "3. 统一字幕与双语压制";          $tabSub.BackColor  = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabSub.AutoScroll  = $true
+    [void]$tabs.TabPages.AddRange(@($tabUrls, $tabQual, $tabSub))
+    $root.Controls.Add($tabs, 0, 1)
+
+    $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
+
+    # ================= TAB 1: 批量链接清单 =================
+    $uLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $uLayout.Dock = 'Fill'; $uLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 8), (Scale-Px 10), (Scale-Px 8))
+    $uLayout.ColumnCount = 1; $uLayout.RowCount = 3
+    [void]$uLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$uLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$uLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$uLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $tabUrls.Controls.Add($uLayout)
+
+    $uBar = New-Object System.Windows.Forms.FlowLayoutPanel; $uBar.Dock = 'Fill'; $uBar.AutoSize = $true; $uBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+    $btnUAll  = New-Object System.Windows.Forms.Button; $btnUAll.Text = '全选'; $btnUAll.AutoSize = $true; $btnUAll.Padding = $bPad
+    $btnUNone = New-Object System.Windows.Forms.Button; $btnUNone.Text = '全不选'; $btnUNone.AutoSize = $true; $btnUNone.Padding = $bPad
+    $btnUInv  = New-Object System.Windows.Forms.Button; $btnUInv.Text = '反选'; $btnUInv.AutoSize = $true; $btnUInv.Padding = $bPad
+    $btnProbeTitles = New-Object System.Windows.Forms.Button; $btnProbeTitles.Text = '预解析各链接标题（可选）'; $btnProbeTitles.AutoSize = $true; $btnProbeTitles.Padding = $bPad
+    $uBar.Controls.AddRange(@($btnUAll, $btnUNone, $btnUInv, $btnProbeTitles))
+    $uLayout.Controls.Add($uBar, 0, 0)
+
+    $gridUrls = New-StyledGrid @(
+        @{ Name = 'Idx';   Header = '序号';        Fit = $true; MinW = 58 },
+        @{ Name = 'Site';  Header = '站点';        Fit = $true; MinW = 84 },
+        @{ Name = 'Url';   Header = '视频链接地址'; Weight = 62 },
+        @{ Name = 'Title'; Header = '标题 / 状态'; Weight = 38 }
+    )
+    for ($i = 0; $i -lt $total; $i++) {
+        $u = $urls[$i]
+        $s = Detect-Site $u
+        $ri = $gridUrls.Rows.Add($true, "#$($i + 1)", $s, $u, '待下载')
+        $gridUrls.Rows[$ri].Tag = [PSCustomObject]@{ Url = $u; Site = $s }
+    }
+    $uLayout.Controls.Add($gridUrls, 0, 1)
+
+    $uOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $uOpt.Dock = 'Fill'; $uOpt.AutoSize = $true; $uOpt.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, 0)
+    $chkNoPlaylist = New-Object System.Windows.Forms.CheckBox; $chkNoPlaylist.Text = '多 P / 列表链接仅下载当前单 P（推荐，避免误下几十集列表）'; $chkNoPlaylist.AutoSize = $true; $chkNoPlaylist.Checked = $true
+    $uOpt.Controls.Add($chkNoPlaylist)
+    $uLayout.Controls.Add($uOpt, 0, 2)
+
+    # ================= TAB 2: 统一画质与保存策略 =================
+    $qLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $qLayout.Dock = 'Top'; $qLayout.AutoSize = $true; $qLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 14), (Scale-Px 16), (Scale-Px 14))
+    $qLayout.ColumnCount = 1; $qLayout.RowCount = 2
+    [void]$qLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $tabQual.Controls.Add($qLayout)
+
+    $grpQual = New-Object System.Windows.Forms.GroupBox
+    $grpQual.Text = '批量下载画质与编码策略（自动应用于全部已勾选链接）'
+    $grpQual.Dock = 'Fill'; $grpQual.AutoSize = $true; $grpQual.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
+    $grpQual.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $qTbl = New-Object System.Windows.Forms.TableLayoutPanel
+    $qTbl.Dock = 'Fill'; $qTbl.AutoSize = $true; $qTbl.ColumnCount = 2; $qTbl.RowCount = 1
+    [void]$qTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$qTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$qTbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $lblQ = New-Object System.Windows.Forms.Label; $lblQ.Text = '统一画质方案:'; $lblQ.AutoSize = $true; $lblQ.Anchor = 'Left'; $lblQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 8), (Scale-Px 14), (Scale-Px 8)); $lblQ.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
+    $cmbBatchQual = New-Object System.Windows.Forms.ComboBox; $cmbBatchQual.DropDownStyle = 'DropDownList'; $cmbBatchQual.Dock = 'Fill'; $cmbBatchQual.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 6))
+    $cmbBatchQual.Items.AddRange(@(
+        '最佳画质 MP4（默认，自动合并音视频 + 封面/元数据）',
+        '最佳兼容性 H.264 MP4（剪辑/老设备通吃）',
+        '高画质省空间 H.265/AV1 MP4',
+        '最高 1080P MP4（节省空间）',
+        '最高 720P MP4（快速省流量）',
+        '仅下载音频（MP3 最高音质）'
+    ))
+    $cmbBatchQual.SelectedIndex = 0
+    $qTbl.Controls.Add($lblQ, 0, 0); $qTbl.Controls.Add($cmbBatchQual, 1, 0)
+    $grpQual.Controls.Add($qTbl)
+    $qLayout.Controls.Add($grpQual, 0, 0)
+
+    $qOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $qOpt.Dock = 'Fill'; $qOpt.FlowDirection = 'TopDown'; $qOpt.AutoSize = $true; $qOpt.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 12), 0, 0)
+    $chkSkipErr    = New-Object System.Windows.Forms.CheckBox; $chkSkipErr.Text = '单个链接下载出错时自动跳过并继续下一个（推荐）'; $chkSkipErr.AutoSize = $true; $chkSkipErr.Checked = $true; $chkSkipErr.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), 0, (Scale-Px 6))
+    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按来源站点自动分子文件夹保存（Bilibili / YouTube / ...）'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), 0, (Scale-Px 6))
+    $qOpt.Controls.AddRange(@($chkSkipErr, $chkSiteFolder))
+    $qLayout.Controls.Add($qOpt, 0, 1)
+
+    # ================= TAB 3: 统一字幕与双语压制 =================
+    $sLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $sLayout.Dock = 'Top'; $sLayout.AutoSize = $true; $sLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 14), (Scale-Px 16), (Scale-Px 14))
+    $sLayout.ColumnCount = 1; $sLayout.RowCount = 5
+    [void]$sLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    for ($i = 0; $i -lt 5; $i++) { [void]$sLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
+    $tabSub.Controls.Add($sLayout)
+
+    $chkSubEnable = New-Object System.Windows.Forms.CheckBox; $chkSubEnable.AutoSize = $true
+    $chkSubEnable.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+    $chkSubEnable.ForeColor = [System.Drawing.Color]::FromArgb(20, 95, 180)
+    $chkSubEnable.Text = '启用批量字幕压制 / 封装（自动按语言偏好匹配每个视频的可用字幕）'
+    $chkSubEnable.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
+    $sLayout.Controls.Add($chkSubEnable, 0, 0)
+
+    $sQuick = New-Object System.Windows.Forms.FlowLayoutPanel; $sQuick.Dock = 'Fill'; $sQuick.AutoSize = $true; $sQuick.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 12))
+    $lblSQ = New-Object System.Windows.Forms.Label; $lblSQ.Text = '快捷组合:'; $lblSQ.AutoSize = $true; $lblSQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
+    $btnBZhEn   = New-Object System.Windows.Forms.Button; $btnBZhEn.Text = '一键中英双语'; $btnBZhEn.AutoSize = $true; $btnBZhEn.Padding = $bPad
+    $btnBZhJa   = New-Object System.Windows.Forms.Button; $btnBZhJa.Text = '一键中日双语'; $btnBZhJa.AutoSize = $true; $btnBZhJa.Padding = $bPad
+    $btnBZhOnly = New-Object System.Windows.Forms.Button; $btnBZhOnly.Text = '仅简体中文'; $btnBZhOnly.AutoSize = $true; $btnBZhOnly.Padding = $bPad
+    $btnBSubOff = New-Object System.Windows.Forms.Button; $btnBSubOff.Text = '关闭压制'; $btnBSubOff.AutoSize = $true; $btnBSubOff.Padding = $bPad
+    $sQuick.Controls.AddRange(@($lblSQ, $btnBZhEn, $btnBZhJa, $btnBZhOnly, $btnBSubOff))
+    $sLayout.Controls.Add($sQuick, 0, 1)
+
+    $grpBSub = New-Object System.Windows.Forms.GroupBox
+    $grpBSub.Text = '批量字幕语言偏好与硬件压制设置（优先匹配官方/人工，其次 AI / 自动字幕）'
+    $grpBSub.Dock = 'Fill'; $grpBSub.AutoSize = $true; $grpBSub.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 10), (Scale-Px 14), (Scale-Px 12))
+    $grpBSub.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $bSubTbl = New-Object System.Windows.Forms.TableLayoutPanel
+    $bSubTbl.Dock = 'Fill'; $bSubTbl.AutoSize = $true; $bSubTbl.ColumnCount = 2; $bSubTbl.RowCount = 6
+    [void]$bSubTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$bSubTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    for ($i = 0; $i -lt 6; $i++) { [void]$bSubTbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
+
+    function Add-BatchSubRow($rowIdx, [string]$lblText, $ctrl) {
+        $l = New-Object System.Windows.Forms.Label; $l.Text = $lblText; $l.AutoSize = $true; $l.Anchor = 'Left'
+        $l.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 8), (Scale-Px 14), (Scale-Px 8)); $l.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
+        $ctrl.Dock = 'Fill'; $ctrl.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 6))
+        $bSubTbl.Controls.Add($l, 0, $rowIdx); $bSubTbl.Controls.Add($ctrl, 1, $rowIdx)
+    }
+
+    $langCodes  = @('zh-hans', 'en', 'ja', 'ko', 'zh-hant')
+    $langLabels = @('简体中文（优先人工，其次 AI/自动）', '英语（优先人工，其次 AI/自动）', '日语（优先人工，其次 AI/自动）', '韩语（优先人工，其次 AI/自动）', '繁体中文')
+
+    $cmbBPri = New-Object System.Windows.Forms.ComboBox; $cmbBPri.DropDownStyle = 'DropDownList'; $cmbBPri.Items.AddRange($langLabels); $cmbBPri.SelectedIndex = 0
+    $cmbBSec = New-Object System.Windows.Forms.ComboBox; $cmbBSec.DropDownStyle = 'DropDownList'; [void]$cmbBSec.Items.Add('（无 — 仅压制单语字幕）'); $cmbBSec.Items.AddRange($langLabels); $cmbBSec.SelectedIndex = 0
+
+    $cmbBBurn = New-Object System.Windows.Forms.ComboBox; $cmbBBurn.DropDownStyle = 'DropDownList'
+    $cmbBBurn.Items.AddRange(@('硬压入画面 MP4（推荐 — 手机/微信/剪辑软件直接可见）', '软封装为 MKV（不重编码秒完成，PotPlayer/VLC 可开关）'))
+    $cmbBBurn.SelectedIndex = 0
+
+    $cmbBFont = New-Object System.Windows.Forms.ComboBox; $cmbBFont.DropDownStyle = 'DropDownList'; $cmbBFont.Items.AddRange(@('小 (0.85x)', '标准（推荐 1.0x）', '大 (1.2x)')); $cmbBFont.SelectedIndex = 1
+    $cmbBCrf  = New-Object System.Windows.Forms.ComboBox; $cmbBCrf.DropDownStyle  = 'DropDownList'; $cmbBCrf.Items.AddRange(@('均衡快速（推荐）', '极高画质（码率更高）', '省体积（高压缩）')); $cmbBCrf.SelectedIndex = 0
+
+    $cmbBHw = New-Object System.Windows.Forms.ComboBox; $cmbBHw.DropDownStyle = 'DropDownList'
+    $defEncIdx = 0
+    for ($i = 0; $i -lt $encoders.Count; $i++) {
+        [void]$cmbBHw.Items.Add($encoders[$i].Label)
+        if ($state -and $state.PreferredEncoder -and $encoders[$i].Id -eq $state.PreferredEncoder) { $defEncIdx = $i }
+    }
+    $cmbBHw.SelectedIndex = $defEncIdx
+
+    Add-BatchSubRow 0 '主字幕偏好（上行 · 白色粗体）:' $cmbBPri
+    Add-BatchSubRow 1 '副字幕偏好（下行 · 淡黄小字）:' $cmbBSec
+    Add-BatchSubRow 2 '字幕写入方式:' $cmbBBurn
+    Add-BatchSubRow 3 '字幕字号:' $cmbBFont
+    Add-BatchSubRow 4 '硬压画质档位:' $cmbBCrf
+    Add-BatchSubRow 5 '硬件加速引擎:' $cmbBHw
+    $grpBSub.Controls.Add($bSubTbl)
+    $sLayout.Controls.Add($grpBSub, 0, 2)
+
+    $bChkPanel = New-Object System.Windows.Forms.FlowLayoutPanel; $bChkPanel.Dock = 'Fill'; $bChkPanel.AutoSize = $true; $bChkPanel.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 10), 0, (Scale-Px 6))
+    $chkBDelRaw   = New-Object System.Windows.Forms.CheckBox; $chkBDelRaw.Text = '压制成功后删除无字幕原视频（仅保留成片）'; $chkBDelRaw.AutoSize = $true; $chkBDelRaw.Checked = $true; $chkBDelRaw.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkBKeepAss  = New-Object System.Windows.Forms.CheckBox; $chkBKeepAss.Text = '同时保留合并后的 .ass 字幕文件'; $chkBKeepAss.AutoSize = $true; $chkBKeepAss.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkBExtraSub = New-Object System.Windows.Forms.CheckBox; $chkBExtraSub.Text = '额外下载外挂全部字幕 / B站弹幕 (.xml)'; $chkBExtraSub.AutoSize = $true; $chkBExtraSub.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
+    $bChkPanel.Controls.AddRange(@($chkBDelRaw, $chkBKeepAss, $chkBExtraSub))
+    $sLayout.Controls.Add($bChkPanel, 0, 3)
+
+    $lblBTip = New-Object System.Windows.Forms.Label; $lblBTip.AutoSize = $true; $lblBTip.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 90)), 0)
+    $lblBTip.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblBTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8); $lblBTip.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 8))
+    $lblBTip.Text = "提示：批量模式下若某个视频不含对应语言的字幕，会自动保留无字幕原片并继续下一个任务，不会中断整批下载。"
+    $sLayout.Controls.Add($lblBTip, 0, 4)
+
+    # ---- Bottom Shared Action Bar ----
+    $bottomBar = New-Object System.Windows.Forms.TableLayoutPanel
+    $bottomBar.Dock = 'Fill'; $bottomBar.AutoSize = $true; $bottomBar.ColumnCount = 2; $bottomBar.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 10), 0, 0)
+    [void]$bottomBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$bottomBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $lblSummary = New-Object System.Windows.Forms.Label; $lblSummary.Dock = 'Fill'; $lblSummary.TextAlign = 'MiddleLeft'
+    $lblSummary.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110); $lblSummary.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.2, [System.Drawing.FontStyle]::Bold)
+
+    $rightBtns = New-Object System.Windows.Forms.FlowLayoutPanel; $rightBtns.Dock = 'Fill'; $rightBtns.FlowDirection = 'RightToLeft'; $rightBtns.WrapContents = $false; $rightBtns.AutoSize = $true
+    $btnCancel = New-Object System.Windows.Forms.Button; $btnCancel.Text = '取消'; $btnCancel.Size = New-Object System.Drawing.Size((Scale-Px 92), (Scale-Px 40)); $btnCancel.DialogResult = 'Cancel'
+    $btnOk = New-Object System.Windows.Forms.Button; $btnOk.Text = '开始批量下载'; $btnOk.Size = New-Object System.Drawing.Size((Scale-Px 230), (Scale-Px 40))
+    $btnOk.BackColor = [System.Drawing.Color]::FromArgb(25, 118, 210); $btnOk.ForeColor = [System.Drawing.Color]::White; $btnOk.FlatStyle = 'Flat'
+    $btnOk.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.8, [System.Drawing.FontStyle]::Bold)
+    $rightBtns.Controls.AddRange(@($btnCancel, $btnOk))
+    $bottomBar.Controls.Add($lblSummary, 0, 0); $bottomBar.Controls.Add($rightBtns, 1, 0)
+    $root.Controls.Add($bottomBar, 0, 2)
+
+    $shortLangNames = @('简体中文', '英语', '日语', '韩语', '繁体中文')
+    $qualShortNames = @('最佳MP4', '最佳H.264', 'H.265/AV1', '最高1080P', '最高720P', '纯音频MP3')
+
+    $refreshBatch = {
+        $cnt = 0
+        foreach ($r in $gridUrls.Rows) {
+            if ([bool]$r.Cells[0].Value) { $cnt++; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
+            else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+        }
+        $isAudioOnly = ($cmbBatchQual.SelectedIndex -eq 5)
+        $subOn = ($chkSubEnable.Checked -and -not $isAudioOnly)
+        $grpBSub.Enabled    = $chkSubEnable.Checked
+        $chkBDelRaw.Enabled = $chkSubEnable.Checked
+        $chkBKeepAss.Enabled = $chkSubEnable.Checked
+        $cmbBCrf.Enabled    = ($chkSubEnable.Checked -and $cmbBBurn.SelectedIndex -eq 0)
+        $cmbBHw.Enabled     = ($chkSubEnable.Checked -and $cmbBBurn.SelectedIndex -eq 0)
+
+        $qWord = $qualShortNames[$cmbBatchQual.SelectedIndex]
+        $subWord = '不压制字幕'
+        if ($subOn) {
+            $pName = $shortLangNames[$cmbBPri.SelectedIndex]
+            $sName = if ($cmbBSec.SelectedIndex -gt 0 -and ($cmbBSec.SelectedIndex - 1) -ne $cmbBPri.SelectedIndex) { $shortLangNames[$cmbBSec.SelectedIndex - 1] } else { '' }
+            $enc   = $encoders[$cmbBHw.SelectedIndex]
+            $mw    = if ($cmbBBurn.SelectedIndex -eq 0) { "硬压·$($enc.Short)" } else { '软封MKV' }
+            $subWord = if ($sName) { "双语$mw ($pName+$sName)" } else { "单语$mw ($pName)" }
+        } elseif ($chkSubEnable.Checked -and $isAudioOnly) {
+            $subWord = '纯音频模式跳过字幕'
+        }
+
+        $lblSummary.Text = "批量任务：已选 $cnt/$total 项  |  $qWord  |  $subWord"
+        $btnOk.Enabled = ($cnt -gt 0)
+        $btnOk.Text = if ($cnt -gt 0) { "开始批量下载 ($cnt 项)" } else { '请至少勾选 1 个链接' }
+    }.GetNewClosure()
+
+    Bind-GridCheckboxToggle $gridUrls $refreshBatch
+    $btnUAll.Add_Click({ foreach ($r in $gridUrls.Rows) { $r.Cells[0].Value = $true }; & $refreshBatch })
+    $btnUNone.Add_Click({ foreach ($r in $gridUrls.Rows) { $r.Cells[0].Value = $false }; & $refreshBatch })
+    $btnUInv.Add_Click({ foreach ($r in $gridUrls.Rows) { $r.Cells[0].Value = -not ([bool]$r.Cells[0].Value) }; & $refreshBatch })
+
+    $btnProbeTitles.Add_Click({
+        $btnProbeTitles.Enabled = $false; $btnProbeTitles.Text = '正在解析标题...'
+        foreach ($r in $gridUrls.Rows) {
+            $item = $r.Tag
+            $r.Cells['Title'].Value = '解析中...'
+            [System.Windows.Forms.Application]::DoEvents()
+            $tmpCtx = New-YtDlpContext -site $item.Site -state $state
+            try {
+                $pArgs = [System.Collections.Generic.List[string]]::new()
+                $pArgs.AddRange($tmpCtx.BaseArgs)
+                $pArgs.AddRange([string[]]@('--no-playlist', '--flat-playlist', '--no-warnings', '--print', '%(title)s', $item.Url))
+                $t = (& $YtDlpExe @pArgs 2>$null | Select-Object -First 1)
+                $r.Cells['Title'].Value = if (-not [string]::IsNullOrWhiteSpace($t)) { $t.Trim() } else { '无法解析（下载时再试）' }
+            } finally { Dispose-YtDlpContext $tmpCtx }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $btnProbeTitles.Text = '标题解析完成'; $btnProbeTitles.Enabled = $true
+    })
+
+    $btnBZhEn.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 2; $chkSubEnable.Checked = $true; & $refreshBatch })
+    $btnBZhJa.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 3; $chkSubEnable.Checked = $true; & $refreshBatch })
+    $btnBZhOnly.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 0; $chkSubEnable.Checked = $true; & $refreshBatch })
+    $btnBSubOff.Add_Click({ $chkSubEnable.Checked = $false; & $refreshBatch })
+
+    $cmbBatchQual.Add_SelectedIndexChanged($refreshBatch)
+    $chkSubEnable.Add_CheckedChanged($refreshBatch)
+    $cmbBPri.Add_SelectedIndexChanged($refreshBatch)
+    $cmbBSec.Add_SelectedIndexChanged($refreshBatch)
+    $cmbBBurn.Add_SelectedIndexChanged($refreshBatch)
+    $cmbBHw.Add_SelectedIndexChanged($refreshBatch)
+    $btnOk.Add_Click({ $form.DialogResult = 'OK'; $form.Close() })
+
+    & $refreshBatch
+    if ($form.ShowDialog() -ne 'OK') { $form.Dispose(); return $null }
+
+    $chosenEnc = $encoders[$cmbBHw.SelectedIndex]
+    if ($state -and $state.PreferredEncoder -ne $chosenEnc.Id) {
+        $state.PreferredEncoder = $chosenEnc.Id
+        Save-LauncherState $state
+    }
+
+    $priLang = $langCodes[$cmbBPri.SelectedIndex]
+    $secLang = if ($cmbBSec.SelectedIndex -gt 0 -and ($cmbBSec.SelectedIndex - 1) -ne $cmbBPri.SelectedIndex) { $langCodes[$cmbBSec.SelectedIndex - 1] } else { '' }
+
+    $res = [PSCustomObject]@{
+        SelectedUrls  = @($gridUrls.Rows | Where-Object { [bool]$_.Cells[0].Value } | ForEach-Object { $_.Tag.Url })
+        QualityIndex  = $cmbBatchQual.SelectedIndex
+        NoPlaylist    = $chkNoPlaylist.Checked
+        SkipOnError   = $chkSkipErr.Checked
+        SiteSubfolder = $chkSiteFolder.Checked
+        SubEnabled    = ($chkSubEnable.Checked -and $cmbBatchQual.SelectedIndex -ne 5)
+        PrimaryLang   = $priLang
+        SecondaryLang = $secLang
+        HardBurn      = ($cmbBBurn.SelectedIndex -eq 0)
+        FontScale     = @(0.85, 1.0, 1.2)[$cmbBFont.SelectedIndex]
+        QualityTier   = $cmbBCrf.SelectedIndex
+        EncoderObj    = $chosenEnc
+        DeleteRaw     = $chkBDelRaw.Checked
+        KeepAss       = $chkBKeepAss.Checked
+        WriteExtraSub = $chkBExtraSub.Checked
+    }
+    $form.Dispose()
+    return $res
+}
+
+function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0) {
+    Write-Host ""
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "  检测到批量下载：共 $($urls.Count) 个独立视频链接$(if ($duplicateCount -gt 0) { "（已自动去除 $duplicateCount 条重复）" })" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $urls.Count; $i++) {
+        $s = Detect-Site $urls[$i]
+        Write-Host ("  [{0}] [{1}] {2}" -f ($i + 1), $s, $urls[$i]) -ForegroundColor White
+    }
+    Write-Host ""
+    Write-Host "请选择批量下载模式（直接回车默认 [1]）：" -ForegroundColor Yellow
+    Write-Host "  [1] 批量极速下载：全部按最佳画质 MP4 依次下载"
+    Write-Host "  [2] 批量可视化工作台（勾选链接 + 统一画质/编码 + 统一双语字幕压制与 GPU 加速）" -ForegroundColor Cyan
+    Write-Host "  [3] 逐个打开可视化工作台（每个链接单独挑选画质、分 P 与字幕）" -ForegroundColor Cyan
+    Write-Host "  [4] 批量省空间：全部按最高 1080P MP4 下载"
+    Write-Host "  [5] 批量仅提取音频：全部转为 MP3 最高音质"
+    Write-Host "  [0] 取消返回"
+    Write-Host ""
+
+    $mode = (Read-Host "模式编号 [默认 1]").Trim()
+    if ([string]::IsNullOrEmpty($mode)) { $mode = '1' }
+    if ($mode -eq '0') { return }
+
+    if ($mode -eq '3') {
+        for ($i = 0; $i -lt $urls.Count; $i++) {
+            $u = $urls[$i]; $s = Detect-Site $u
+            Write-Host "`n================ [逐个工作台 $($i + 1)/$($urls.Count)] [$s] ================" -ForegroundColor Cyan
+            Write-Host "链接: $u" -ForegroundColor White
+            $ctx = New-YtDlpContext -site $s -state $state
+            try {
+                $r = Invoke-StudioDownload -url $u -site $s -state $state -ctx $ctx
+                if ($r -eq $true) { Write-Host "[完成] 第 $($i + 1) 个链接处理完成。" -ForegroundColor Green }
+                elseif ($r -eq $false) { Write-Host "[失败] 第 $($i + 1) 个链接处理失败。" -ForegroundColor Red; Show-DownloadFailureHint $s $state }
+            } finally { Dispose-YtDlpContext $ctx }
+        }
+        Write-Host ""
+        Read-Host "全部链接处理结束，按回车键返回主界面"
+        return
+    }
+
+    $cfg = $null
+    if ($mode -eq '2') {
+        $cfg = Show-BatchStudioGui -urls $urls -state $state
+        if ($null -eq $cfg -or $cfg.SelectedUrls.Count -eq 0) {
+            Write-Host "已取消批量下载。" -ForegroundColor Yellow
+            Start-Sleep -Milliseconds 700
+            return
+        }
+    } elseif ($mode -in @('1', '4', '5')) {
+        $qIdx = switch ($mode) { '1' { 0 } '4' { 3 } '5' { 5 } }
+        $cfg = [PSCustomObject]@{
+            SelectedUrls  = $urls
+            QualityIndex  = $qIdx
+            NoPlaylist    = $true
+            SkipOnError   = $true
+            SiteSubfolder = $false
+            SubEnabled    = $false
+            PrimaryLang   = ''
+            SecondaryLang = ''
+            HardBurn      = $true
+            FontScale     = 1.0
+            QualityTier   = 0
+            EncoderObj    = (Get-AvailableEncoders)[0]
+            DeleteRaw     = $true
+            KeepAss       = $false
+            WriteExtraSub = $false
+        }
+    } else {
+        Write-Host "无效选项，已取消。" -ForegroundColor Red
+        Start-Sleep -Milliseconds 700
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
+
+    $okCount = 0; $failList = [System.Collections.Generic.List[string]]::new()
+
+    # ---- Auto-Prompt for Batch Pure Download Parallel Pool (when SubEnabled is OFF) ----
+    if ($cfg.SelectedUrls.Count -gt 1 -and -not $cfg.SubEnabled) {
+        Write-Host "`n[批量下载加速] 检测到批量任务共 $($cfg.SelectedUrls.Count) 个独立视频：" -ForegroundColor Yellow
+        Write-Host "  启用「双路并发下载」（同时下载 2 个视频，每路自动限制 4 线程分片防站点风控）。" -ForegroundColor Gray
+        if (Read-YesNoPrompt '是否启用「批量双路并发下载」加速？' $true) {
+            $poolTasks = [System.Collections.Generic.List[object]]::new()
+            for ($i = 0; $i -lt $cfg.SelectedUrls.Count; $i++) {
+                $u = $cfg.SelectedUrls[$i]; $s = Detect-Site $u
+                $extra = [System.Collections.Generic.List[string]]::new()
+                if ($cfg.NoPlaylist) { $extra.Add('--no-playlist') }
+                if ($cfg.SiteSubfolder) {
+                    $siteDir = Join-Path $state.DownloadDir $s
+                    if (-not (Test-Path -LiteralPath $siteDir)) { New-Item -ItemType Directory -Path $siteDir -Force | Out-Null }
+                    $extra.AddRange([string[]]@('-P', "home:$siteDir"))
+                }
+                switch ($cfg.QualityIndex) {
+                    1 { $extra.AddRange([string[]]@('-f', 'bv*[vcodec^=avc1]+ba/bv*[vcodec^=h264]+ba/bv*+ba/b')) }
+                    2 { $extra.AddRange([string[]]@('-f', 'bv*[vcodec^=hev1]+ba/bv*[vcodec^=hvc1]+ba/bv*[vcodec^=av01]+ba/bv*+ba/b')) }
+                    3 { $extra.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
+                    4 { $extra.AddRange([string[]]@('-f', 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b')) }
+                    5 { $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                }
+                if ($cfg.WriteExtraSub) { $extra.AddRange([string[]]@('--write-subs', '--all-subs')) }
+                $poolTasks.Add([PSCustomObject]@{
+                    Label     = "批量 $($i + 1)/$($cfg.SelectedUrls.Count) [$s]"
+                    ShortTag  = "#$($i + 1)"
+                    FailKey   = $u
+                    Site      = $s
+                    Url       = $u
+                    ExtraArgs = $extra.ToArray()
+                })
+            }
+            $poolRes = Invoke-ParallelDownloadPool -tasks $poolTasks.ToArray() -state $state -maxWorkers 2 -stopOnError (-not $cfg.SkipOnError)
+            $okCount = $poolRes.OkCount
+            foreach ($fk in $poolRes.FailedKeys) { $failList.Add($fk) }
+
+            Write-Host "`n============================================================" -ForegroundColor Cyan
+            Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedUrls.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
+            Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
+            if ($failList.Count -gt 0) {
+                Write-Host "  失败链接：" -ForegroundColor Red
+                foreach ($fu in $failList) { Write-Host "    - $fu" -ForegroundColor Red }
+            }
+            Write-Host "============================================================" -ForegroundColor Cyan
+            Write-Host ""
+            Read-Host "按回车键继续"
+            return
+        }
+    }
+
+    # ---- Auto-Prompt for Batch Burn Pipeline (when SubEnabled is ON) ----
+    $burnPipe = $null
+    if ($cfg.SelectedUrls.Count -gt 1 -and $cfg.SubEnabled) {
+        Write-Host "`n[批量压制加速] 检测到批量任务共 $($cfg.SelectedUrls.Count) 个视频且启用字幕压制：" -ForegroundColor Yellow
+        Write-Host "  - 边下边压流水线：下载下一个视频的同时，后台并行压制已完成视频" -ForegroundColor Gray
+        Write-Host "  - 批量+超长智能仲裁：队列繁忙时整片并发（免切分/零接缝），若最后一条超过 30 分钟且 GPU 有空闲则自动长尾分段双打" -ForegroundColor Gray
+        if (Read-YesNoPrompt '是否启用「批量边下边压 + 智能并行压制」？' $true) {
+            $burnPipe = New-BurnPipeline -choice $cfg
+        }
+    }
+
+    $workDir = Join-Path $BaseDir ("_sub_work_{0}" -f $PID)
+
+    try {
+        for ($i = 0; $i -lt $cfg.SelectedUrls.Count; $i++) {
+            if ($burnPipe) { [void](Poll-BurnPipeline $burnPipe) }
+            $u = $cfg.SelectedUrls[$i]
+            $s = Detect-Site $u
+            Write-Host "`n================ [批量 $($i + 1)/$($cfg.SelectedUrls.Count)] [$s] ================" -ForegroundColor Cyan
+            Write-Host "链接: $u" -ForegroundColor White
+
+            $ctx = New-YtDlpContext -site $s -state $state
+            try {
+                $priSrt = $null; $secSrt = $null
+                if ($cfg.SubEnabled) {
+                    if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
+                    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+                    Write-Host "正在探测该视频可用字幕..." -ForegroundColor DarkCyan
+                    $subInfo = Fetch-YtDlpJson $ctx @('--no-playlist', '--playlist-items', '1', '--write-subs', '--write-auto-subs') $u
+                    if ($subInfo) {
+                        if (-not $subInfo.formats -and $subInfo.entries -and $subInfo.entries.Count -gt 0) { $subInfo = $subInfo.entries[0] }
+                        $avail = Get-AvailableSubtitleTracks $subInfo
+                        $pTrack = Find-BestTrackByLangGroup $avail $cfg.PrimaryLang
+                        $sTrack = if ($cfg.SecondaryLang) { Find-BestTrackByLangGroup $avail $cfg.SecondaryLang } else { $null }
+                        if ($sTrack -and $pTrack -and $sTrack.Code -eq $pTrack.Code -and $sTrack.Source -eq $pTrack.Source) { $sTrack = $null }
+                        if ($pTrack) {
+                            Write-Host "  匹配主字幕: $($pTrack.DisplayText)" -ForegroundColor White
+                            $priSrt = Invoke-SubtitleTrackFetch $ctx $pTrack $workDir 'sub1' $u
+                            if ($sTrack) {
+                                Write-Host "  匹配副字幕: $($sTrack.DisplayText)" -ForegroundColor White
+                                $secSrt = Invoke-SubtitleTrackFetch $ctx $sTrack $workDir 'sub2' $u
+                            }
+                        } else {
+                            Write-Host "[提示] 该视频未检测到匹配的字幕，将仅下载原视频并继续。" -ForegroundColor Yellow
+                        }
+                    }
+                }
+
+                $dl = [System.Collections.Generic.List[string]]::new()
+                $dl.AddRange($ctx.BaseArgs)
+                if ($cfg.NoPlaylist) { $dl.Add('--no-playlist') }
+
+                if ($cfg.SiteSubfolder) {
+                    $siteDir = Join-Path $state.DownloadDir $s
+                    if (-not (Test-Path -LiteralPath $siteDir)) { New-Item -ItemType Directory -Path $siteDir -Force | Out-Null }
+                    $dl.AddRange([string[]]@('-P', "home:$siteDir"))
+                }
+
+                switch ($cfg.QualityIndex) {
+                    1 { $dl.AddRange([string[]]@('-f', 'bv*[vcodec^=avc1]+ba/bv*[vcodec^=h264]+ba/bv*+ba/b')) }
+                    2 { $dl.AddRange([string[]]@('-f', 'bv*[vcodec^=hev1]+ba/bv*[vcodec^=hvc1]+ba/bv*[vcodec^=av01]+ba/bv*+ba/b')) }
+                    3 { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
+                    4 { $dl.AddRange([string[]]@('-f', 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b')) }
+                    5 { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                }
+
+                if ($cfg.WriteExtraSub) { $dl.AddRange([string[]]@('--write-subs', '--all-subs')) }
+
+                $pathRecord = $null
+                if ($cfg.SubEnabled -and $priSrt) {
+                    $pathRecord = Join-Path $workDir "batch_path_$i.txt"
+                    $dl.AddRange([string[]]@('--print-to-file', 'after_move:filepath', $pathRecord))
+                }
+
+                $dl.Add($u)
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+                $rc = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel ("批量$($i + 1)/$($cfg.SelectedUrls.Count)")
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+
+                $itemOk = ($rc -eq 0)
+                $submittedToPipe = $false
+                if ($itemOk -and $pathRecord -and (Test-Path -LiteralPath $pathRecord)) {
+                    $vPath = (Get-Content -LiteralPath $pathRecord -Encoding UTF8 | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Last 1)
+                    if ($vPath) {
+                        if ($burnPipe) {
+                            $remAfter = $cfg.SelectedUrls.Count - 1 - $i
+                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -itemLabel "批量 $($i + 1)/$($cfg.SelectedUrls.Count) [$s]" -failKey $u -remainingAfterThis $remAfter
+                            $submittedToPipe = $true
+                        } else {
+                            $itemOk = Invoke-BurnSubtitleOnVideo -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -choice $cfg -workDir $workDir
+                        }
+                    }
+                }
+
+                if (-not $submittedToPipe) {
+                    if ($itemOk) { $okCount++ }
+                    else {
+                        $failList.Add($u)
+                        Show-DownloadFailureHint $s $state
+                        if (-not $cfg.SkipOnError) { break }
+                    }
+                }
+            } finally {
+                Dispose-YtDlpContext $ctx
+            }
+        }
+        if ($burnPipe) {
+            Complete-BurnPipeline $burnPipe
+            $okCount += $burnPipe.CompletedCount
+            foreach ($fl in $burnPipe.FailedLabels) { $failList.Add($fl) }
+        }
+    } finally {
+        if ($burnPipe) { Stop-BurnPipeline $burnPipe }
+        if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    Write-Host "`n============================================================" -ForegroundColor Cyan
+    Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedUrls.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
+    Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
+    if ($failList.Count -gt 0) {
+        Write-Host "  失败链接：" -ForegroundColor Red
+        foreach ($fu in $failList) { Write-Host "    - $fu" -ForegroundColor Red }
+    }
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host ""
+    Read-Host "按回车键继续"
+}
+
+# ============================================================================
+# 9. Interactive Menus & Main Loop
+# ============================================================================
+function Show-UpdateManager($state) {
+    while ($true) {
+        Write-Host ""
+        Write-Host "================ 更新管理 ================" -ForegroundColor Cyan
+        Write-Host "  yt-dlp : $($script:VersionStatus)" -ForegroundColor White
+        $dTxt = if ($state.DenoPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.DenoAvailableVersion) { "有新版 $($state.DenoAvailableVersion)（未预约）" } else { '已是最新（每周检测一次）' }
+        $fTxt = if ($state.FfmpegPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.FfmpegAvailableVersion) { "有新版 $(Format-CompactDate $state.FfmpegAvailableVersion)（未预约）" } else { '已是最新（每月检测一次）' }
+        Write-Host "  Deno   : $($script:DenoLocalVer) - $dTxt" -ForegroundColor $(if ($state.DenoPendingUpdate -or $state.DenoAvailableVersion) { 'Yellow' } else { 'Gray' })
+        Write-Host "  FFmpeg : $(Format-CompactDate $script:FfmpegLocalVer) - $fTxt" -ForegroundColor $(if ($state.FfmpegPendingUpdate -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' })
+        Write-Host "------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  [1] 立即检查并更新 yt-dlp"
+        Write-Host "  [2] $(if ($state.DenoPendingUpdate) { '取消预约' } else { '预约' }) Deno 在下次启动时自动更新"
+        Write-Host "  [3] $(if ($state.FfmpegPendingUpdate) { '取消预约' } else { '预约' }) FFmpeg 在下次启动时自动更新"
+        Write-Host "  [4] 立即检测 Deno & FFmpeg 是否有新版（仅检测不下载）"
+        Write-Host "  [0] 返回主界面"
+        Write-Host ""
+
+        switch ((Read-Host "请选择操作 [0-4]").Trim()) {
+            '1' { Invoke-YtDlpUpdate -state $state }
+            '2' {
+                $state.DenoPendingUpdate = -not $state.DenoPendingUpdate; Save-LauncherState $state
+                Write-Host $(if ($state.DenoPendingUpdate) { '[已预约] 下次启动将自动更新 Deno。' } else { '[已取消] 已取消 Deno 更新预约。' }) -ForegroundColor Green
+            }
+            '3' {
+                $state.FfmpegPendingUpdate = -not $state.FfmpegPendingUpdate; Save-LauncherState $state
+                Write-Host $(if ($state.FfmpegPendingUpdate) { '[已预约] 下次启动将自动更新 FFmpeg。' } else { '[已取消] 已取消 FFmpeg 更新预约。' }) -ForegroundColor Green
+            }
+            '4' { Check-DenoUpdate -state $state -VerboseOutput; Check-FfmpegUpdate -state $state -VerboseOutput }
+            '0' { return }
+            ''  { return }
+            default { Write-Host "无效选项。" -ForegroundColor Red }
+        }
+    }
+}
+
+function New-DesktopShortcut([string]$targetFolder = '') {
+    if ([string]::IsNullOrWhiteSpace($targetFolder)) {
+        $targetFolder = [Environment]::GetFolderPath('Desktop')
+    }
+    if (-not (Test-Path -LiteralPath $targetFolder)) {
+        Write-Host "[失败] 未找到目标目录: $targetFolder" -ForegroundColor Red
+        return $false
+    }
+    $lnkPath = Join-Path $targetFolder '视频下载器.lnk'
+    $scriptPath = Join-Path $BaseDir 'downloader.ps1'
+    $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        $sc = $ws.CreateShortcut($lnkPath)
+        $sc.TargetPath = $psExe
+        $sc.Arguments = "-STA -NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
+        $sc.WorkingDirectory = $BaseDir
+        $sc.Description = 'yt-dlp 视频下载器 (B站 / YouTube / 全站)'
+        if (Test-Path -LiteralPath $IconFile) {
+            $sc.IconLocation = "$IconFile,0"
+        }
+        $sc.Save()
+        Write-Host "[完成] 已创建快捷方式: $lnkPath" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "[失败] 创建快捷方式失败: $_" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Show-DeviceDiagnostics($state) {
+    Write-Host ""
+    Write-Host "================ 本机硬件与环境适配诊断 ================" -ForegroundColor Cyan
+    $osVer = [Environment]::OSVersion.VersionString
+    $is64  = [Environment]::Is64BitOperatingSystem
+    Write-Host "  操作系统 : $osVer ($(if ($is64) { '64位 · 正常' } else { '32位 · 不兼容!' }))" -ForegroundColor $(if ($is64) { 'Green' } else { 'Red' })
+    Write-Host "  逻辑核心 : $([Environment]::ProcessorCount) 线程" -ForegroundColor White
+
+    $encs = Get-AvailableEncoders
+    Write-Host "  字幕硬压 : 已自动适配以下加速引擎（排名越靠前越快）：" -ForegroundColor White
+    for ($i = 0; $i -lt $encs.Count; $i++) {
+        $tag = if ($i -eq 0) { '[默认首选]' } else { '[备选]' }
+        Write-Host "    $tag $($encs[$i].Label)" -ForegroundColor $(if ($i -eq 0 -and $encs[$i].IsGpu) { 'Green' } else { 'Gray' })
+    }
+    if (Test-HasDualNvenc) {
+        Write-Host "  双核并行 : 已解锁双 NVENC 硬件引擎（支持超长片双路分段 & 批量 2 路并行压制）" -ForegroundColor Green
+    } else {
+        Write-Host "  并行模式 : 批量/多 P 支持边下边压流水线与双路并发下载（自动适配本机算力）" -ForegroundColor DarkCyan
+    }
+
+    $sysProxy = Get-SystemProxyAddress
+    $proxyDisp = if ($state.Proxy) { "手动指定 ($($state.Proxy))" } elseif ($sysProxy) { "自动跟随系统代理 ($sysProxy)" } else { '直连（未检测到系统代理）' }
+    Write-Host "  网络代理 : $proxyDisp" -ForegroundColor Gray
+
+    try {
+        $rootDrive = [System.IO.Path]::GetPathRoot($state.DownloadDir)
+        $di = [System.IO.DriveInfo]::new($rootDrive)
+        $freeGb = [Math]::Round($di.AvailableFreeSpace / 1GB, 1)
+        Write-Host "  保存位置 : $($state.DownloadDir)（所在盘可用空间 $freeGb GB）" -ForegroundColor $(if ($freeGb -lt 5) { 'Yellow' } else { 'Gray' })
+    } catch {
+        Write-Host "  保存位置 : $($state.DownloadDir)" -ForegroundColor Gray
+    }
+    Write-Host "========================================================" -ForegroundColor Cyan
+}
+
+function Show-FirstRunWelcome($state) {
+    if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "         欢迎使用「视频下载」启动器 — 30 秒极速上手" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  1. 最简用法（日常 90% 场景）：" -ForegroundColor Yellow
+    Write-Host "     在浏览器复制视频链接 -> 回到本窗口直接按【回车】-> 再按【回车】即下最佳 MP4！" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  2. 想选清晰度 / 挑多 P 选集 / 给外语视频加双语字幕？" -ForegroundColor Yellow
+    Write-Host "     粘贴链接后选 [2] 可视化下载工作台，全中文鼠标点选，自动调用本机显卡加速压制！" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  3. 一次下载很多视频？" -ForegroundColor Yellow
+    Write-Host "     直接把多个链接一起粘贴进来，程序会自动去重并开启批量模式与并行加速！" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  4. 下好的视频在哪？" -ForegroundColor Yellow
+    Write-Host "     默认保存在：$($state.DownloadDir)" -ForegroundColor White
+    Write-Host "     主界面随时按 [O] 一键打开文件夹，按 [D] 修改保存路径，按 [H] 随时重看本指南。" -ForegroundColor Gray
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+
+    $lnkDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) '视频下载器.lnk'
+    if (-not (Test-Path -LiteralPath $lnkDesktop) -and -not [Console]::IsInputRedirected) {
+        if (Read-YesNoPrompt '是否顺便在桌面创建带图标的「视频下载器」快捷方式？（以后直接双击桌面图标即可）' $true) {
+            New-DesktopShortcut | Out-Null
+        }
+    }
+
+    $state.GuideShown = $true
+    Save-LauncherState $state
+    if (-not [Console]::IsInputRedirected) {
+        Write-Host ""
+        Read-Host "准备好了！按回车键进入主界面"
+    }
+}
+
+function Show-BeginnerGuide($state) {
+    while ($true) {
+        Write-Host ""
+        Write-Host "================ 新手使用指南与功能向导 ================" -ForegroundColor Cyan
+        Write-Host "  [1] 3 步快速下载视频（最基础用法）"
+        Write-Host "  [2] 怎么选清晰度、下多 P 合集、压制单语/双语字幕"
+        Write-Host "  [3] 一次下多个视频（批量）与超长视频加速说明"
+        Write-Host "  [4] B 站只能下 720P？如何登录账号解锁 1080P60 / 4K / 大会员"
+        Write-Host "  [5] YouTube 连不上或速度慢？代理怎么设置"
+        Write-Host "  [6] 一键检测本机硬件适配状态（显卡加速 / 代理 / 磁盘空间）" -ForegroundColor Green
+        Write-Host "  [0] 返回主界面"
+        Write-Host ""
+
+        switch ((Read-Host "输入编号查看详细说明 [0-6]").Trim()) {
+            '1' {
+                Write-Host "`n--- [1] 3 步快速下载视频 ---" -ForegroundColor Yellow
+                Write-Host "  第 1 步：在浏览器地址栏或手机分享中复制视频链接（带中文标题文案也没关系，会自动提取）。"
+                Write-Host "  第 2 步：切回本窗口——如果剪贴板里已有链接，直接按【回车】即可（也可右键粘贴再回车）。"
+                Write-Host "  第 3 步：直接再按一次【回车】（默认模式 [1]），自动下载最高画质 MP4 并合并声音与封面。"
+                Write-Host "  完成后在主界面按 [O] 就能直接打开下载文件夹看到视频！" -ForegroundColor Green
+            }
+            '2' {
+                Write-Host "`n--- [2] 选清晰度 / 下多 P / 加双语字幕 ---" -ForegroundColor Yellow
+                Write-Host "  粘贴链接后输入 2 回车，会弹出「可视化下载工作台」窗口（包含 3 个标签页）："
+                Write-Host "  • 标签 1 [画质与格式]：用中文写明了 4K/1080P/H.264/H.265/体积，鼠标勾选即可。"
+                Write-Host "    小贴士：想剪辑或发微信/老电视看，点「一键选最佳 H.264」；想省空间点「一键选最佳 H.265/AV1」。"
+                Write-Host "  • 标签 2 [字幕与双语压制]：勾选启用后可一键中英/中日双语，硬压入画面手机直接能看。"
+                Write-Host "    硬件加速引擎已按你的电脑自动选好最快的（N卡/A卡/Intel核显/CPU 自动适配）。"
+                Write-Host "  • 标签 3 [分 P / 合集选集]：如果是多集视频，可直接勾选或输入如 1-5,8 来指定集数。"
+            }
+            '3' {
+                Write-Host "`n--- [3] 批量下载 & 超长视频自动加速 ---" -ForegroundColor Yellow
+                Write-Host "  • 批量下载：一次复制多个视频链接（空格或换行隔开，甚至粘在一起都行）直接粘贴回车。"
+                Write-Host "    如果不小心连按两次 Ctrl+V 粘重了，程序会自动帮你去重，不会重复下载！"
+                Write-Host "  • 自动加速：遇到多 P、批量或超过 30 分钟的超长视频时，程序会自动询问是否开启并行加速："
+                Write-Host "    - 压制字幕时自动开启「边下边压 + GPU 并行」流水线，下载和压制同时进行。"
+                Write-Host "    - 双核 NVENC 显卡遇 ≥30 分钟超长片支持无损 2 段并行硬压再无缝拼接，大幅省时。"
+            }
+            '4' {
+                Write-Host "`n--- [4] B 站解锁 1080P60 / 4K / 大会员画质 ---" -ForegroundColor Yellow
+                Write-Host "  B 站不登录账号最高只给 480P/720P。主界面按 [K] 进入账号管理，任选一种方法："
+                Write-Host "  • 方法 A（最省心，适合 Firefox 浏览器）："
+                Write-Host "    在 Firefox 登录 B 站后，按 K -> 选 [4] 开启浏览器直读，以后不用手动导 Cookie。"
+                Write-Host "  • 方法 B（适合 Chrome / Edge 浏览器）："
+                Write-Host "    1) 安装开源插件「Get cookies.txt LOCALLY」（注意认准带 LOCALLY 字样）。"
+                Write-Host "    2) 打开已登录的 B 站网页，点插件上方单独的「Copy」（不要点蓝色 Export All Cookies）。"
+                Write-Host "    3) 回到本程序按 K -> 选 [3] 从剪贴板一键导入，看到绿色「已登录」即成功！"
+            }
+            '5' {
+                Write-Host "`n--- [5] YouTube 连不上 / 代理设置 ---" -ForegroundColor Yellow
+                Write-Host "  • 如果你平时开着代理软件（如 Clash / v2rayN 等）并打开了「系统代理」，直接就能用，无需设置。"
+                Write-Host "  • 如果没开系统代理或提示超时：主界面按 [P]，输入代理软件里的本地端口即可："
+                Write-Host "    常见示例：Clash 默认 http://127.0.0.1:7890 或 7897；v2rayN 默认 http://127.0.0.1:10809。"
+                Write-Host "  • 以后想恢复直连，按 [P] 输入 clear 回车即可清除。"
+            }
+            '6' { Show-DeviceDiagnostics $state }
+            '0' { return }
+            ''  { return }
+            default { Write-Host "无效选项，请输入 0 到 6 之间的数字。" -ForegroundColor Red }
+        }
+    }
+}
+
+function Show-Header($state) {
+    if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "         yt-dlp 视频下载启动器 (B站 / YouTube / 全站)" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "  下载目录 : $($state.DownloadDir)" -ForegroundColor Gray
+    Write-Host "  B站账号  : $($script:BiliAccount.Summary)" -ForegroundColor $script:BiliAccount.Color
+    Write-Host "  YouTube  : $($script:YtCookieStatus.Summary)" -ForegroundColor $script:YtCookieStatus.Color
+    $sysP = Get-SystemProxyAddress
+    $proxyLine = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy } elseif ($sysP) { "自动跟随系统代理 ($sysP)" } else { '跟随系统默认（下载 YouTube 可按 P 手动设置）' }
+    Write-Host "  代理设置 : $proxyLine" -ForegroundColor $(if ($state.Proxy) { 'Yellow' } else { 'Gray' })
+    Write-Host "  核心版本 : yt-dlp $($script:VersionStatus)  |  启动自动更新: $(if ($state.AutoUpdate) { '已开启' } else { '已关闭' })" -ForegroundColor Gray
+    $compColor = if ($state.DenoPendingUpdate -or $state.FfmpegPendingUpdate -or $state.DenoAvailableVersion -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' }
+    Write-Host "  配套组件 : $(Get-ComponentStatusLine $state)" -ForegroundColor $compColor
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [U] 更新管理  [P] 代理设置" -ForegroundColor DarkCyan
+    Write-Host "             [O] 打开目录  [D] 更改目录  [L] 桌面图标  [A] 自动更新  [C] 配置  [Q] 退出" -ForegroundColor DarkCyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+# ============================================================================
+# Startup Sequence
+# ============================================================================
+if (-not [Environment]::Is64BitOperatingSystem) {
+    Write-Host "[错误] 检测到当前为 32 位 Windows 系统。本工具依赖的 yt-dlp / Deno / FFmpeg 仅支持 64 位 Windows。" -ForegroundColor Red
+    if (-not [Console]::IsInputRedirected) { Read-Host "按回车键退出" }
+    exit 1
+}
+
+Clear-OrphanedTempFiles
+$state = Load-LauncherState
+$justBootstrappedYtDlp = Initialize-MissingDependencies -state $state
+$script:DenoLocalVer   = Get-LocalDenoVersion
+$script:FfmpegLocalVer = Get-LocalFfmpegVersion
+
+if (-not $justBootstrappedYtDlp) {
+    if ($state.AutoUpdate) { Invoke-YtDlpUpdate -state $state -OnStartup }
+    else                   { $script:VersionStatus = "$(Get-LocalYtDlpVersion) (未检查)" }
+}
+
+if ($state.DenoPendingUpdate) { Invoke-DenoInstallUpdate -state $state }
+elseif (Test-CheckIntervalDue $state.DenoLastCheck 7) {
+    Write-Host "正在进行 Deno 每周版本检测..." -ForegroundColor DarkCyan
+    Check-DenoUpdate -state $state
+}
+
+if ($state.FfmpegPendingUpdate) { Invoke-FfmpegInstallUpdate -state $state }
+elseif (Test-CheckIntervalDue $state.FfmpegLastCheck 30) {
+    Write-Host "正在进行 FFmpeg 每月版本检测..." -ForegroundColor DarkCyan
+    Check-FfmpegUpdate -state $state
+}
+
+Write-Host "正在核验账号与 Cookie 状态..." -ForegroundColor DarkCyan
+Refresh-AccountStatuses $state
+
+if (-not $state.GuideShown -or $script:IsFirstRunSession) {
+    Show-FirstRunWelcome $state
+}
+
+while ($true) {
+    Show-Header $state
+
+    $clipParsed = [PSCustomObject]@{ Urls = @(); RawCount = 0; DuplicateCount = 0 }
+    try { $clipParsed = Extract-Urls (Get-Clipboard -Format Text -ErrorAction SilentlyContinue) } catch {}
+
+    if ($clipParsed.Urls.Count -eq 1) {
+        Write-Host "检测到剪贴板链接 : $($clipParsed.Urls[0])" -ForegroundColor Green
+        $userInput = (Read-Host "直接回车使用剪贴板链接，或粘贴新链接 / 输入快捷命令").Trim()
+        if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = $clipParsed.Urls[0] }
+    } elseif ($clipParsed.Urls.Count -gt 1) {
+        Write-Host "检测到剪贴板包含 $($clipParsed.Urls.Count) 个不同链接（支持批量下载）" -ForegroundColor Green
+        $userInput = (Read-Host "直接回车进入批量下载，或粘贴新链接 / 输入快捷命令").Trim()
+        if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = ($clipParsed.Urls -join ' ') }
+    } else {
+        $userInput = (Read-Host "请粘贴视频链接（支持分享文案、防重复粘贴及多链接批量粘贴），或输入快捷命令").Trim()
+    }
+
+    if ([string]::IsNullOrWhiteSpace($userInput)) { continue }
+
+    switch -Regex ($userInput) {
+        '^[qQ]$' { exit 0 }
+        '^[hH\?]$' { Show-BeginnerGuide -state $state; continue }
+        '^[kK]$' { Show-CookieManager -state $state; continue }
+        '^[uU]$' { Show-UpdateManager -state $state; continue }
+        '^[oO]$' {
+            if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
+            Start-Process explorer.exe $state.DownloadDir
+            continue
+        }
+        '^[dD]$' {
+            Write-Host "`n当前下载目录: $($state.DownloadDir)" -ForegroundColor Cyan
+            $newDir = (Read-Host "输入新的下载目录（留空取消）").Trim().Trim('"')
+            if (-not [string]::IsNullOrWhiteSpace($newDir)) {
+                $state.DownloadDir = $newDir; Save-LauncherState $state
+                Write-Host "已更新下载目录为: $newDir" -ForegroundColor Green
+                Start-Sleep -Milliseconds 700
+            }
+            continue
+        }
+        '^[pP]$' {
+            Write-Host "`n当前代理: $(if ($state.Proxy) { $state.Proxy } else { '跟随系统默认' })" -ForegroundColor Cyan
+            Write-Host "示例: http://127.0.0.1:7890 或 socks5://127.0.0.1:10808（输入 clear 清除代理）" -ForegroundColor Gray
+            $newProxy = (Read-Host "请输入代理地址（留空取消）").Trim()
+            if ($newProxy -ieq 'clear' -or $newProxy -ieq 'off') {
+                $state.Proxy = ''; Save-LauncherState $state
+                Write-Host "已清除自定义代理，恢复跟随系统默认。" -ForegroundColor Green
+                Start-Sleep -Milliseconds 700
+            } elseif (-not [string]::IsNullOrWhiteSpace($newProxy)) {
+                $state.Proxy = $newProxy; Save-LauncherState $state
+                Write-Host "已保存代理: $newProxy" -ForegroundColor Green
+                Start-Sleep -Milliseconds 700
+            }
+            continue
+        }
+        '^[aA]$' {
+            $state.AutoUpdate = -not $state.AutoUpdate; Save-LauncherState $state
+            Write-Host "`n启动自动更新：$(if ($state.AutoUpdate) { '已开启' } else { '已关闭' })" -ForegroundColor Green
+            Start-Sleep -Milliseconds 700
+            continue
+        }
+        '^[lL]$' {
+            New-DesktopShortcut | Out-Null
+            Start-Sleep -Milliseconds 900
+            continue
+        }
+        '^[cC]$' { Start-Process notepad.exe $ConfFile; continue }
+        default {
+            $parsedInput = Extract-Urls $userInput
+            if ($parsedInput.Urls.Count -eq 1) {
+                if ($parsedInput.DuplicateCount -gt 0) {
+                    Write-Host "`n[去重] 检测到重复粘贴了 $($parsedInput.RawCount) 次相同链接，已自动合并为 1 条。" -ForegroundColor DarkYellow
+                }
+                Invoke-Download -url $parsedInput.Urls[0] -state $state
+            } elseif ($parsedInput.Urls.Count -gt 1) {
+                Invoke-BatchDownload -urls $parsedInput.Urls -state $state -duplicateCount $parsedInput.DuplicateCount
+            } else {
+                Write-Host "`n未识别到有效链接或快捷命令，请重新输入。" -ForegroundColor Red
+                Start-Sleep -Milliseconds 900
+            }
+        }
+    }
+}

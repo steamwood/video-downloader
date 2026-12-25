@@ -1,0 +1,19 @@
+# Personal credentials & cookies (NEVER commit!)
+*cookie*.txt
+*cookies*.txt
+_runtime_cookies_*
+
+# Local runtime state & temp working dirs
+launcher.json
+_sub_work_*
+_dl_work_*
+_tmp_*
+
+# Large third-party binaries (auto-bootstrapped on first run)
+*.exe
+*.dll
+*.zip
+*.lnk
+
+# Default download output folder
+Downloads/
