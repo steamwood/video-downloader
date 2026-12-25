@@ -24,6 +24,7 @@ $DefaultDownloadDir = Join-Path $BaseDir 'Downloads'
 
 # Prepend BaseDir to PATH so portable ffmpeg/ffprobe/deno always resolve cleanly
 $env:PATH = "$BaseDir;$env:PATH"
+$env:PYTHONUNBUFFERED = '1'
 
 $script:VersionStatus     = ''
 $script:DenoLocalVer      = ''
@@ -2062,12 +2063,24 @@ function Write-InlineProgressBar([string]$label, [double]$percent, [string]$deta
     }
 }
 
+function Clear-InlineProgressLine {
+    if ([Console]::IsOutputRedirected) { return }
+    if ($env:WT_SESSION) {
+        [Console]::Write("`r$([char]27)[K")
+    } else {
+        $w = [Math]::Max(80, $script:LastBarLen + 8)
+        [Console]::Write("`r" + (' ' * [Math]::Min(160, $w)) + "`r")
+    }
+    $script:LastBarLen = 0
+}
+
 function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载') {
     $runArgs = [System.Collections.Generic.List[string]]::new()
     $runArgs.AddRange([string[]]@(
         '--newline',
         '--color', 'never',
-        '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s'
+        '--progress-delta', '0.25',
+        '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s'
     ))
     $runArgs.AddRange($ytArgs)
 
@@ -2089,10 +2102,17 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
             if ($line.StartsWith('@@PROG@@|')) {
                 $parts = $line -split '\|'
                 if ($parts.Count -ge 5) {
-                    $pctRaw = $parts[1].Trim().TrimEnd('%')
+                    $pctRaw  = $parts[1].Trim().TrimEnd('%')
                     $sizeStr = $parts[2].Trim()
                     $spdStr  = $parts[3].Trim()
                     $etaStr  = $parts[4].Trim()
+                    $vcStr   = if ($parts.Count -ge 6) { $parts[5].Trim().ToLowerInvariant() } else { '' }
+                    $acStr   = if ($parts.Count -ge 7) { $parts[6].Trim().ToLowerInvariant() } else { '' }
+
+                    $streamTag = ''
+                    if ($vcStr -and $vcStr -notin @('none', 'na') -and ($acStr -in @('', 'none', 'na'))) { $streamTag = '·视频' }
+                    elseif ($acStr -and $acStr -notin @('none', 'na') -and ($vcStr -in @('', 'none', 'na'))) { $streamTag = '·音轨' }
+                    $curLabel = "$barLabel$streamTag"
 
                     $pct = 0.0
                     [void][double]::TryParse($pctRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pct)
@@ -2118,11 +2138,11 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
                         $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
                         if ($bucket -gt $lastRedirected -or $pct -ge 100.0) {
                             $lastRedirected = $bucket
-                            Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                            Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
                         }
                     } else {
                         $barActive = $true
-                        Write-InlineProgressBar -label $barLabel -percent $pct -detailText $detail
+                        Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
                         if (($now - $lastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
                             $lastTitleTick = $now
                             Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}%] {1}" -f $pct, $origTitle)
@@ -2273,26 +2293,97 @@ function Read-FfmpegProgressFile([string]$progPath) {
     return $res
 }
 
-function Read-YtDlpProgressFile([string]$logPath) {
-    $res = [PSCustomObject]@{ Percent = 0.0; Speed = ''; HasProg = $false }
-    $txt = Read-SharedTextTail $logPath 6144
+function Read-YtDlpProgressFile([string]$logPath, [bool]$priorSawVideo = $false) {
+    $res = [PSCustomObject]@{ Percent = 0.0; StageText = '解析中'; SawVideo = $priorSawVideo }
+    $txt = Read-SharedTextTail $logPath 32768
     if ([string]::IsNullOrEmpty($txt)) { return $res }
-    $lines = $txt -split "`r?`n"
-    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        $l = $lines[$i]
-        if ($l.StartsWith('@@PROG@@|')) {
+
+    $destCount = 0; $sawVideo = $priorSawVideo
+    $curStage  = 'init'; $curKind = ''; $streamPct = 0.0; $lastSpeed = ''
+
+    foreach ($l in ($txt -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($l)) { continue }
+        if ($l -match '^\[download\] Destination:\s*(.+)$') {
+            $destCount++
+            $curStage  = 'download'
+            $streamPct = 0.0
+            $destName  = $Matches[1].Trim().ToLowerInvariant()
+            if ($destName -match '\.(m4a|opus|mp3|flac|aac|wav|ogg)$') { $curKind = '音轨' }
+            elseif ($destCount -eq 1) { $curKind = '视频'; $sawVideo = $true }
+            else { $curKind = '音轨' }
+        } elseif ($l -match '^\[download\].+has already been downloaded') {
+            $curStage = 'stream_done'; $streamPct = 100.0
+        } elseif ($l.StartsWith('@@PROG@@|')) {
             $parts = $l -split '\|'
             if ($parts.Count -ge 4) {
                 $p = 0.0
                 [void][double]::TryParse($parts[1].Trim().TrimEnd('%'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$p)
-                $res.Percent = [Math]::Max(0.0, [Math]::Min(100.0, $p))
+                $streamPct = [Math]::Max(0.0, [Math]::Min(100.0, $p))
+                $st  = $parts[2].Trim().ToLowerInvariant()
                 $spd = $parts[3].Trim()
-                if ($spd -and $spd -notmatch '(?i)Unknown|NA') { $res.Speed = $spd }
-                $res.HasProg = $true
-                break
+                if ($spd -and $spd -notmatch '(?i)Unknown|NA') { $lastSpeed = $spd }
+                if ($parts.Count -ge 6) {
+                    $vc = $parts[4].Trim().ToLowerInvariant()
+                    $ac = $parts[5].Trim().ToLowerInvariant()
+                    if ($vc -and $vc -notin @('none', 'na') -and ($ac -in @('', 'none', 'na'))) {
+                        $curKind = '视频'; $sawVideo = $true
+                    } elseif ($ac -and $ac -notin @('none', 'na') -and ($vc -in @('', 'none', 'na'))) {
+                        $curKind = '音轨'
+                    }
+                }
+                $curStage = if ($st -eq 'finished' -or $streamPct -ge 100.0) { 'stream_done' } else { 'download' }
             }
+        } elseif ($l.StartsWith('@@POST@@|')) {
+            $parts = $l -split '\|'
+            $pp = if ($parts.Count -ge 2) { $parts[1].Trim() } else { '' }
+            if ($pp -match '(?i)Metadata|Thumb|Chapter') { $curStage = 'meta' }
+            else { $curStage = 'merge' }
+            $lastSpeed = ''
+        } elseif ($l -match '^\[(Merger|ExtractAudio|VideoRemuxer|Fixup[^\]]*)\]') {
+            $curStage = 'merge'; $lastSpeed = ''
+        } elseif ($l -match '^\[(Metadata|EmbedThumbnail|ModifyChapters)\]') {
+            $curStage = 'meta'; $lastSpeed = ''
         }
     }
+
+    switch ($curStage) {
+        'meta' {
+            $res.Percent   = 98.0
+            $res.StageText = '写封面/元数据'
+        }
+        'merge' {
+            $res.Percent   = 96.0
+            $res.StageText = '合并封装中'
+        }
+        'stream_done' {
+            if ($curKind -eq '视频' -and $destCount -le 1) {
+                $res.Percent   = 86.0
+                $res.StageText = '视频已完·待音轨'
+            } else {
+                $res.Percent   = 95.0
+                $res.StageText = '准备合并'
+            }
+        }
+        'download' {
+            $spdTag = if ($lastSpeed) { "($lastSpeed)" } else { '' }
+            if ($curKind -eq '视频') {
+                $res.Percent   = $streamPct * 0.86
+                $res.StageText = "视频 $([int][Math]::Round($streamPct))%$spdTag"
+            } elseif ($curKind -eq '音轨' -and ($sawVideo -or $destCount -ge 2)) {
+                $res.Percent   = 86.0 + ($streamPct * 0.09)
+                $res.StageText = "音轨 $([int][Math]::Round($streamPct))%$spdTag"
+            } else {
+                $res.Percent   = $streamPct * 0.94
+                $res.StageText = "$(if ($curKind) { $curKind } else { '下载' }) $([int][Math]::Round($streamPct))%$spdTag"
+            }
+        }
+        default {
+            $res.Percent   = 0.0
+            $res.StageText = '解析/连接中'
+        }
+    }
+    $res.Percent  = [Math]::Max(0.0, [Math]::Min(99.0, $res.Percent))
+    $res.SawVideo = $sawVideo
     return $res
 }
 
@@ -2618,7 +2709,7 @@ function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
             continue
         }
         $reaped = $true
-        if ($BreakLineBeforeLog -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $BreakLineBeforeLog = $false }
+        if ($BreakLineBeforeLog) { Clear-InlineProgressLine; $BreakLineBeforeLog = $false }
 
         $ok = ($job.Proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $job.OutFile) -and (Get-Item -LiteralPath $job.OutFile).Length -gt 1024)
         if ($ok) {
@@ -2857,16 +2948,17 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
 
                 $argsList = [System.Collections.Generic.List[string]]::new()
                 $argsList.AddRange([string[]]@(
-                    '--newline', '--color', 'never', '--concurrent-fragments', '4',
-                    '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s'
+                    '--newline', '--color', 'never', '--concurrent-fragments', '4', '--progress-delta', '0.25',
+                    '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress.status)s|%(progress._speed_str)s|%(info.vcodec)s|%(info.acodec)s',
+                    '--progress-template', 'postprocess:@@POST@@|%(progress.postprocessor)s|%(progress.status)s'
                 ))
                 $argsList.AddRange($wCtx.BaseArgs)
                 if ($t.ExtraArgs) { $argsList.AddRange([string[]]$t.ExtraArgs) }
                 $argsList.Add($t.Url)
 
                 $proc = Start-ManagedProcess $YtDlpExe $argsList.ToArray() $dlRoot $wOut $wErr
-                $active.Add([PSCustomObject]@{ Task = $t; Ctx = $wCtx; Proc = $proc; OutLog = $wOut; ErrLog = $wErr })
-                if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barShown = $false }
+                $active.Add([PSCustomObject]@{ Task = $t; Ctx = $wCtx; Proc = $proc; OutLog = $wOut; ErrLog = $wErr; MaxPct = 0.0; SawVideo = $false })
+                if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
                 Write-Host "[开始下载] $($t.Label)" -ForegroundColor DarkCyan
             }
 
@@ -2874,7 +2966,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
             $pctSum = 0.0; $progTags = [System.Collections.Generic.List[string]]::new()
             foreach ($w in $active) {
                 if ($w.Proc.HasExited) {
-                    if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(); $barShown = $false }
+                    if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
                     $ok = ($w.Proc.ExitCode -eq 0)
                     Dispose-YtDlpContext $w.Ctx
                     if ($ok) {
@@ -2893,17 +2985,18 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     }
                 } else {
                     $still.Add($w)
-                    $pr = Read-YtDlpProgressFile $w.OutLog
-                    $pctSum += $pr.Percent
-                    $tag = if ($pr.HasProg) { "$($w.Task.ShortTag) $([int][Math]::Round($pr.Percent))%$(if ($pr.Speed) { "($($pr.Speed))" })" } else { "$($w.Task.ShortTag) 准备中" }
-                    $progTags.Add($tag)
+                    $pr = Read-YtDlpProgressFile $w.OutLog $w.SawVideo
+                    if ($pr.SawVideo) { $w.SawVideo = $true }
+                    if ($pr.Percent -gt $w.MaxPct) { $w.MaxPct = $pr.Percent }
+                    $pctSum += $w.MaxPct
+                    $progTags.Add("$($w.Task.ShortTag) $($pr.StageText)")
                 }
             }
             $active = $still
 
             if ($active.Count -gt 0 -and -not [Console]::IsOutputRedirected) {
-                $doneTotal = $okCount + $failKeys.Count
-                $overallPct = (($doneTotal * 100.0) + $pctSum) / [Math]::Max(1, $total)
+                $doneTotal  = $okCount + $failKeys.Count
+                $overallPct = [Math]::Min(99.5, (($doneTotal * 100.0) + $pctSum) / [Math]::Max(1, $total))
                 $detail = "完成 $doneTotal/$total | " + ($progTags -join '  +  ')
                 Write-InlineProgressBar -label '双路下载' -percent $overallPct -detailText $detail
                 $barShown = $true
@@ -2915,7 +3008,9 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
             }
             if ($active.Count -gt 0) { Start-Sleep -Milliseconds 250 }
         }
-        if ($barShown -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
+        $finalDetail = "完成 $okCount/$total$(if ($failKeys.Count -gt 0) { " (失败 $($failKeys.Count))" }) | 全部结束"
+        Write-InlineProgressBar -label '双路下载' -percent 100.0 -detailText $finalDetail -Completed
     } finally {
         foreach ($w in $active) {
             if ($w.Proc -and -not $w.Proc.HasExited) { try { $w.Proc.Kill() } catch {} }
@@ -3234,6 +3329,263 @@ function Find-BestTrackByLangGroup($tracks, [string]$langGroup) {
     return $null
 }
 
+function Build-BatchFormatSpec([int]$resIdx, [int]$vCodecIdx, [int]$aCodecIdx) {
+    # $resIdx: 0=不限, 1=4K(2160), 2=2K(1440), 3=1080P, 4=720P, 5=仅纯音频
+    # $vCodecIdx: 0=最佳, 1=H.264, 2=H.265, 3=AV1, 4=VP9
+    # $aCodecIdx: 0=最佳, 1=AAC/M4A, 2=Opus, 3=FLAC无损, 4=不要音频(纯视频)
+    $aFilter = switch ($aCodecIdx) {
+        1 { 'ba[acodec^=mp4a]/ba[ext=m4a]/ba' }
+        2 { 'ba[acodec^=opus]/ba' }
+        3 { 'ba[acodec^=flac]/ba[ext=flac]/ba' }
+        4 { '' }
+        default { 'ba' }
+    }
+    if ($resIdx -eq 5) {
+        return $(if ($aFilter) { $aFilter } else { 'ba/b' })
+    }
+
+    $hCap = switch ($resIdx) {
+        1 { '[height<=2160]' }
+        2 { '[height<=1440]' }
+        3 { '[height<=1080]' }
+        4 { '[height<=720]' }
+        default { '' }
+    }
+    $vCandidates = switch ($vCodecIdx) {
+        1 { @("bv*$hCap[vcodec^=avc1]", "bv*$hCap[vcodec^=h264]", "bv*$hCap") }
+        2 { @("bv*$hCap[vcodec^=hev1]", "bv*$hCap[vcodec^=hvc1]", "bv*$hCap[vcodec^=hevc]", "bv*$hCap") }
+        3 { @("bv*$hCap[vcodec^=av01]", "bv*$hCap[vcodec^=av1]", "bv*$hCap") }
+        4 { @("bv*$hCap[vcodec^=vp9]",  "bv*$hCap[vcodec^=vp09]", "bv*$hCap") }
+        default { @("bv*$hCap") }
+    }
+
+    if ($aCodecIdx -eq 4) {
+        $seenV = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $uniqV = [System.Collections.Generic.List[string]]::new()
+        foreach ($x in ($vCandidates + @('bv*'))) { if ($seenV.Add($x)) { $uniqV.Add($x) } }
+        return ($uniqV -join '/')
+    }
+
+    $aPrimary = switch ($aCodecIdx) {
+        1 { 'ba[acodec^=mp4a]' }
+        2 { 'ba[acodec^=opus]' }
+        3 { 'ba[acodec^=flac]' }
+        default { 'ba' }
+    }
+    $seenF = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($vc in $vCandidates) {
+        if ($seenF.Add("$vc+$aPrimary")) { $parts.Add("$vc+$aPrimary") }
+        if ($aPrimary -ne 'ba' -and $seenF.Add("$vc+ba")) { $parts.Add("$vc+ba") }
+    }
+    if ($hCap -and $seenF.Add("b$hCap")) { $parts.Add("b$hCap") }
+    if ($seenF.Add('bv*+ba')) { $parts.Add('bv*+ba') }
+    if ($seenF.Add('b'))      { $parts.Add('b') }
+    return ($parts -join '/')
+}
+
+function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
+    Initialize-WinForms
+    $form = New-StyledForm "精准挑选视频源与音频源 - $site" 1100 720 880 580
+
+    $root = New-Object System.Windows.Forms.TableLayoutPanel
+    $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
+    $root.ColumnCount = 1; $root.RowCount = 4
+    [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $form.Controls.Add($root)
+
+    # Top Title Banner
+    $hdr = New-Object System.Windows.Forms.FlowLayoutPanel; $hdr.Dock = 'Fill'; $hdr.FlowDirection = 'TopDown'; $hdr.AutoSize = $true; $hdr.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+    $lblT = New-Object System.Windows.Forms.Label; $lblT.AutoSize = $true; $lblT.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 48)), 0)
+    $lblT.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.2, [System.Drawing.FontStyle]::Bold); $lblT.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
+    $meta = @(); if ($parsed.Uploader) { $meta += "作者: $($parsed.Uploader)" }; if ($parsed.Duration) { $meta += "时长: $($parsed.Duration)" }
+    $lblT.Text = "$($parsed.Title)$(if ($meta.Count -gt 0) { "   ($($meta -join ' | '))" })"
+    $lblU = New-Object System.Windows.Forms.Label; $lblU.AutoSize = $true; $lblU.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblU.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5); $lblU.Text = $url
+    $hdr.Controls.AddRange(@($lblT, $lblU))
+    $root.Controls.Add($hdr, 0, 0)
+
+    # Center Video + Audio Split Panel
+    $split = New-Object System.Windows.Forms.TableLayoutPanel
+    $split.Dock = 'Fill'; $split.ColumnCount = 1; $split.RowCount = 2
+    [void]$split.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$split.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 58)))
+    [void]$split.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 42)))
+
+    $grpV = New-Object System.Windows.Forms.GroupBox
+    $grpV.Text = "视频源（共 $($parsed.Videos.Count) 条；单选 1 条，全部不勾则仅下载纯音频）"
+    $grpV.Dock = 'Fill'; $grpV.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8)); $grpV.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $gridV = New-StyledGrid @(
+        @{ Name = 'Qual';  Header = '画质与帧率'; Weight = 32 },
+        @{ Name = 'Codec'; Header = '视频编码说明（悬停看原始编码）'; Weight = 36 },
+        @{ Name = 'Size';  Header = '预估体积'; Fit = $true; MinW = 86 },
+        @{ Name = 'Rate';  Header = '码率';     Fit = $true; MinW = 68 },
+        @{ Name = 'Fid';   Header = 'ID';       Fit = $true; MinW = 64 }
+    )
+    for ($i = 0; $i -lt $parsed.Videos.Count; $i++) {
+        $v = $parsed.Videos[$i]
+        $ri = $gridV.Rows.Add(($i -eq 0), $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $v.BitrateText, $v.FormatId)
+        $gridV.Rows[$ri].Tag = $v
+        $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($v.RawVCodec) | 封装: $($v.Ext)"
+    }
+    $grpV.Controls.Add($gridV)
+
+    $grpA = New-Object System.Windows.Forms.GroupBox
+    $grpA.Text = "音频源（共 $($parsed.Audios.Count) 条；单选 1 条，全部不勾则仅下载纯视频）"
+    $grpA.Dock = 'Fill'; $grpA.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8)); $grpA.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
+
+    $gridA = New-StyledGrid @(
+        @{ Name = 'Desc'; Header = '音轨编码与说明'; Weight = 60 },
+        @{ Name = 'Ext';  Header = '封装';     Fit = $true; MinW = 58 },
+        @{ Name = 'Size'; Header = '预估体积'; Fit = $true; MinW = 86 },
+        @{ Name = 'Rate'; Header = '码率';     Fit = $true; MinW = 68 },
+        @{ Name = 'Fid';  Header = 'ID';       Fit = $true; MinW = 64 }
+    )
+    for ($i = 0; $i -lt $parsed.Audios.Count; $i++) {
+        $a = $parsed.Audios[$i]
+        $tagA = if ($i -eq 0) { "[最高音质] $($a.CodecDesc)" } else { $a.CodecDesc }
+        $ri = $gridA.Rows.Add(($i -eq 0), $tagA, $a.Ext, $a.SizeText, $a.BitrateText, $a.FormatId)
+        $gridA.Rows[$ri].Tag = $a
+        $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "原始编码: $($a.RawACodec)"
+    }
+    $grpA.Controls.Add($gridA)
+
+    $split.Controls.Add($grpV, 0, 0); $split.Controls.Add($grpA, 0, 1)
+    $root.Controls.Add($split, 0, 1)
+
+    # Quick Buttons Bar
+    $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
+    $qBar = New-Object System.Windows.Forms.FlowLayoutPanel; $qBar.Dock = 'Fill'; $qBar.AutoSize = $true; $qBar.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, (Scale-Px 4))
+    $btnBestH264 = New-Object System.Windows.Forms.Button; $btnBestH264.Text = '选最佳 H.264'; $btnBestH264.AutoSize = $true; $btnBestH264.Padding = $bPad
+    $btnBestH265 = New-Object System.Windows.Forms.Button; $btnBestH265.Text = '选最佳 H.265/AV1'; $btnBestH265.AutoSize = $true; $btnBestH265.Padding = $bPad
+    $btnOnlyAud  = New-Object System.Windows.Forms.Button; $btnOnlyAud.Text  = '仅下纯音频'; $btnOnlyAud.AutoSize = $true; $btnOnlyAud.Padding = $bPad
+    $chkMp3      = New-Object System.Windows.Forms.CheckBox; $chkMp3.Text = '纯音频模式转为 MP3'; $chkMp3.AutoSize = $true; $chkMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 6), 0, 0)
+    $qBar.Controls.AddRange(@($btnBestH264, $btnBestH265, $btnOnlyAud, $chkMp3))
+    $root.Controls.Add($qBar, 0, 2)
+
+    # Bottom Bar
+    $bot = New-Object System.Windows.Forms.TableLayoutPanel; $bot.Dock = 'Fill'; $bot.AutoSize = $true; $bot.ColumnCount = 2; $bot.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, 0)
+    [void]$bot.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$bot.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $lblPick = New-Object System.Windows.Forms.Label; $lblPick.Dock = 'Fill'; $lblPick.TextAlign = 'MiddleLeft'; $lblPick.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110); $lblPick.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.2, [System.Drawing.FontStyle]::Bold)
+    $rBtns = New-Object System.Windows.Forms.FlowLayoutPanel; $rBtns.Dock = 'Fill'; $rBtns.FlowDirection = 'RightToLeft'; $rBtns.WrapContents = $false; $rBtns.AutoSize = $true
+    $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = '取消'; $btnCan.Size = New-Object System.Drawing.Size((Scale-Px 88), (Scale-Px 38)); $btnCan.DialogResult = 'Cancel'
+    $btnApp = New-Object System.Windows.Forms.Button; $btnApp.Text = '应用此轨道组合'; $btnApp.Size = New-Object System.Drawing.Size((Scale-Px 190), (Scale-Px 38))
+    $btnApp.BackColor = [System.Drawing.Color]::FromArgb(25, 118, 210); $btnApp.ForeColor = [System.Drawing.Color]::White; $btnApp.FlatStyle = 'Flat'; $btnApp.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $rBtns.Controls.AddRange(@($btnCan, $btnApp))
+    $bot.Controls.Add($lblPick, 0, 0); $bot.Controls.Add($rBtns, 1, 0)
+    $root.Controls.Add($bot, 0, 3)
+
+    # Enforce single selection per grid (click row toggles itself and unchecks others)
+    $syncPick = {
+        $selV = $null; $selA = $null
+        foreach ($r in $gridV.Rows) {
+            if ([bool]$r.Cells[0].Value) { $selV = $r.Tag; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
+            else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+        }
+        foreach ($r in $gridA.Rows) {
+            if ([bool]$r.Cells[0].Value) { $selA = $r.Tag; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
+            else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+        }
+        $chkMp3.Enabled = ($null -eq $selV -and $null -ne $selA)
+        if ($selV -and $selA -and -not $selV.HasAudio) {
+            $lblPick.Text = "已选: $($selV.DisplayQuality) [$($selV.CodecShort)] + $($selA.CodecShort)  (ID: $($selV.FormatId)+$($selA.FormatId))"
+        } elseif ($selV) {
+            $lblPick.Text = "已选: $($selV.DisplayQuality) [$($selV.CodecShort)]$(if (-not $selV.HasAudio) { ' [无音轨]' })  (ID: $($selV.FormatId))"
+        } elseif ($selA) {
+            $lblPick.Text = "已选纯音频: $($selA.CodecShort) ($($selA.BitrateText))$(if ($chkMp3.Checked) { ' -> MP3' })  (ID: $($selA.FormatId))"
+        } else {
+            $lblPick.Text = '请至少勾选 1 条视频源或音频源'
+        }
+        $btnApp.Enabled = ($null -ne $selV -or $null -ne $selA)
+    }.GetNewClosure()
+
+    $bindSingleSelect = {
+        param($g)
+        $g.Add_CellClick({
+            param($s, $e)
+            if ($e.RowIndex -lt 0) { return }
+            $target = $s.Rows[$e.RowIndex]
+            $newVal = if ($e.ColumnIndex -eq 0) { [bool]$target.Cells[0].Value } else { -not ([bool]$target.Cells[0].Value) }
+            foreach ($r in $s.Rows) { $r.Cells[0].Value = $false }
+            $target.Cells[0].Value = $newVal
+            $s.EndEdit() | Out-Null
+            & $syncPick
+        }.GetNewClosure())
+        $g.Add_CurrentCellDirtyStateChanged({
+            param($s, $e)
+            if ($s.IsCurrentCellDirty) {
+                $idx = $s.CurrentCell.RowIndex
+                $s.CommitEdit([System.Windows.Forms.DataGridViewDataErrorContexts]::Commit) | Out-Null
+                $v = [bool]$s.Rows[$idx].Cells[0].Value
+                if ($v) {
+                    for ($k = 0; $k -lt $s.Rows.Count; $k++) { if ($k -ne $idx) { $s.Rows[$k].Cells[0].Value = $false } }
+                }
+                & $syncPick
+            }
+        }.GetNewClosure())
+    }
+    & $bindSingleSelect $gridV
+    & $bindSingleSelect $gridA
+
+    $btnBestH264.Add_Click({
+        $hit = $false
+        foreach ($r in $gridV.Rows) { $m = (-not $hit -and $r.Tag.CodecFamily -eq 'H264'); $r.Cells[0].Value = $m; if ($m) { $hit = $true } }
+        if (-not $hit -and $gridV.Rows.Count -gt 0) { $gridV.Rows[0].Cells[0].Value = $true }
+        for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $syncPick
+    })
+    $btnBestH265.Add_Click({
+        $hit = $false
+        foreach ($r in $gridV.Rows) { $m = (-not $hit -and $r.Tag.CodecFamily -in @('H265', 'AV1')); $r.Cells[0].Value = $m; if ($m) { $hit = $true } }
+        if (-not $hit -and $gridV.Rows.Count -gt 0) { $gridV.Rows[0].Cells[0].Value = $true }
+        for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $syncPick
+    })
+    $btnOnlyAud.Add_Click({
+        foreach ($r in $gridV.Rows) { $r.Cells[0].Value = $false }
+        for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
+        & $syncPick
+    })
+    $chkMp3.Add_CheckedChanged($syncPick)
+    $btnApp.Add_Click({ $form.DialogResult = 'OK'; $form.Close() })
+
+    & $syncPick
+    if ($form.ShowDialog() -ne 'OK') { $form.Dispose(); return $null }
+
+    $vPick = ($gridV.Rows | Where-Object { [bool]$_.Cells[0].Value } | Select-Object -First 1)
+    $aPick = ($gridA.Rows | Where-Object { [bool]$_.Cells[0].Value } | Select-Object -First 1)
+    $vObj  = if ($vPick) { $vPick.Tag } else { $null }
+    $aObj  = if ($aPick) { $aPick.Tag } else { $null }
+
+    $spec = ''
+    $sum  = ''
+    $isAudOnly = $false
+    if ($vObj -and $aObj -and -not $vObj.HasAudio) {
+        $spec = "$($vObj.FormatId)+$($aObj.FormatId)"
+        $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] + $($aObj.CodecShort) ($spec)"
+    } elseif ($vObj) {
+        $spec = $vObj.FormatId
+        $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] ($spec)"
+    } elseif ($aObj) {
+        $spec = $aObj.FormatId
+        $isAudOnly = $true
+        $sum  = "[手动纯音] $($aObj.CodecShort) ($($aObj.BitrateText))$(if ($chkMp3.Checked) { ' -> MP3' }) ($spec)"
+    }
+    $out = [PSCustomObject]@{
+        FormatSpec  = $spec
+        Summary     = $sum
+        IsAudioOnly = $isAudOnly
+        AudioMp3    = ($isAudOnly -and $chkMp3.Checked)
+    }
+    $form.Dispose()
+    return $out
+}
+
 function Show-BatchStudioGui([string[]]$urls, $state) {
     Initialize-WinForms
     $encoders = Get-AvailableEncoders
@@ -3256,7 +3608,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $lblTitle = New-Object System.Windows.Forms.Label; $lblTitle.AutoSize = $true
     $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
     $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
-    $lblTitle.Text = "批量下载工作台 — 共识别 $total 个独立链接（已自动去重）"
+    $lblTitle.Text = "批量下载工作台 — 共识别 $total 个独立链接（支持统一规则 + 逐条手动挑选具体视频源/音频源）"
     $lblSubHdr = New-Object System.Windows.Forms.Label; $lblSubHdr.AutoSize = $true; $lblSubHdr.ForeColor = [System.Drawing.Color]::FromArgb(30, 120, 60)
     $lblSubHdr.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
     $lblSubHdr.Text = "下载目录：$($state.DownloadDir)   |   B站账号：$(if ($script:BiliAccount) { $script:BiliAccount.ShortTag } else { '未核验' })"
@@ -3268,15 +3620,15 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point((Scale-Px 14), (Scale-Px 6))
     $tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
-    $tabUrls = New-Object System.Windows.Forms.TabPage; $tabUrls.Text = "1. 批量链接清单 (共 $total 项)"; $tabUrls.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
-    $tabQual = New-Object System.Windows.Forms.TabPage; $tabQual.Text = "2. 统一画质与保存策略";          $tabQual.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabQual.AutoScroll = $true
-    $tabSub  = New-Object System.Windows.Forms.TabPage; $tabSub.Text  = "3. 统一字幕与双语压制";          $tabSub.BackColor  = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabSub.AutoScroll  = $true
+    $tabUrls = New-Object System.Windows.Forms.TabPage; $tabUrls.Text = "1. 批量链接与逐条选轨 (共 $total 项)"; $tabUrls.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $tabQual = New-Object System.Windows.Forms.TabPage; $tabQual.Text = "2. 统一视频与音频策略";                $tabQual.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabQual.AutoScroll = $true
+    $tabSub  = New-Object System.Windows.Forms.TabPage; $tabSub.Text  = "3. 统一字幕与双语压制";                $tabSub.BackColor  = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabSub.AutoScroll  = $true
     [void]$tabs.TabPages.AddRange(@($tabUrls, $tabQual, $tabSub))
     $root.Controls.Add($tabs, 0, 1)
 
     $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
 
-    # ================= TAB 1: 批量链接清单 =================
+    # ================= TAB 1: 批量链接清单 + 逐条精准选轨 =================
     $uLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $uLayout.Dock = 'Fill'; $uLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 8), (Scale-Px 10), (Scale-Px 8))
     $uLayout.ColumnCount = 1; $uLayout.RowCount = 3
@@ -3290,69 +3642,110 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $btnUAll  = New-Object System.Windows.Forms.Button; $btnUAll.Text = '全选'; $btnUAll.AutoSize = $true; $btnUAll.Padding = $bPad
     $btnUNone = New-Object System.Windows.Forms.Button; $btnUNone.Text = '全不选'; $btnUNone.AutoSize = $true; $btnUNone.Padding = $bPad
     $btnUInv  = New-Object System.Windows.Forms.Button; $btnUInv.Text = '反选'; $btnUInv.AutoSize = $true; $btnUInv.Padding = $bPad
-    $btnProbeTitles = New-Object System.Windows.Forms.Button; $btnProbeTitles.Text = '预解析各链接标题（可选）'; $btnProbeTitles.AutoSize = $true; $btnProbeTitles.Padding = $bPad
-    $uBar.Controls.AddRange(@($btnUAll, $btnUNone, $btnUInv, $btnProbeTitles))
+    $btnPickTrack = New-Object System.Windows.Forms.Button; $btnPickTrack.Text = '精准挑选选中行的视频/音轨...'; $btnPickTrack.AutoSize = $true; $btnPickTrack.Padding = $bPad
+    $btnPickTrack.BackColor = [System.Drawing.Color]::FromArgb(230, 242, 255); $btnPickTrack.ForeColor = [System.Drawing.Color]::FromArgb(15, 75, 160); $btnPickTrack.FlatStyle = 'Flat'
+    $btnResetTrack = New-Object System.Windows.Forms.Button; $btnResetTrack.Text = '重置为统一策略'; $btnResetTrack.AutoSize = $true; $btnResetTrack.Padding = $bPad
+    $btnProbeTitles = New-Object System.Windows.Forms.Button; $btnProbeTitles.Text = '解析全部标题'; $btnProbeTitles.AutoSize = $true; $btnProbeTitles.Padding = $bPad
+    $uBar.Controls.AddRange(@($btnUAll, $btnUNone, $btnUInv, $btnPickTrack, $btnResetTrack, $btnProbeTitles))
     $uLayout.Controls.Add($uBar, 0, 0)
 
     $gridUrls = New-StyledGrid @(
-        @{ Name = 'Idx';   Header = '序号';        Fit = $true; MinW = 58 },
-        @{ Name = 'Site';  Header = '站点';        Fit = $true; MinW = 84 },
-        @{ Name = 'Url';   Header = '视频链接地址'; Weight = 62 },
-        @{ Name = 'Title'; Header = '标题 / 状态'; Weight = 38 }
+        @{ Name = 'Idx';   Header = '序号';            Fit = $true; MinW = 54 },
+        @{ Name = 'Site';  Header = '站点';            Fit = $true; MinW = 78 },
+        @{ Name = 'Url';   Header = '视频链接地址';    Weight = 42 },
+        @{ Name = 'Title'; Header = '标题 / 状态';     Weight = 28 },
+        @{ Name = 'Track'; Header = '已选视频/音频源'; Weight = 30 }
     )
     for ($i = 0; $i -lt $total; $i++) {
         $u = $urls[$i]
         $s = Detect-Site $u
-        $ri = $gridUrls.Rows.Add($true, "#$($i + 1)", $s, $u, '待下载')
-        $gridUrls.Rows[$ri].Tag = [PSCustomObject]@{ Url = $u; Site = $s }
+        $ri = $gridUrls.Rows.Add($true, "#$($i + 1)", $s, $u, '待解析', '跟随统一策略（双击可手动选轨）')
+        $gridUrls.Rows[$ri].Tag = [PSCustomObject]@{ Url = $u; Site = $s; Parsed = $null; CustomTrack = $null }
     }
     $uLayout.Controls.Add($gridUrls, 0, 1)
 
     $uOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $uOpt.Dock = 'Fill'; $uOpt.AutoSize = $true; $uOpt.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, 0)
     $chkNoPlaylist = New-Object System.Windows.Forms.CheckBox; $chkNoPlaylist.Text = '多 P / 列表链接仅下载当前单 P（推荐，避免误下几十集列表）'; $chkNoPlaylist.AutoSize = $true; $chkNoPlaylist.Checked = $true
-    $uOpt.Controls.Add($chkNoPlaylist)
+    $lblRowHint = New-Object System.Windows.Forms.Label; $lblRowHint.AutoSize = $true; $lblRowHint.ForeColor = [System.Drawing.Color]::FromArgb(80, 100, 125); $lblRowHint.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 4), 0, 0)
+    $lblRowHint.Text = '提示：点最左侧勾选框开关下载；双击任意一行即可精准挑选该视频的具体视频轨和音轨'
+    $uOpt.Controls.AddRange(@($chkNoPlaylist, $lblRowHint))
     $uLayout.Controls.Add($uOpt, 0, 2)
 
-    # ================= TAB 2: 统一画质与保存策略 =================
+    # ================= TAB 2: 统一视频与音频策略 =================
     $qLayout = New-Object System.Windows.Forms.TableLayoutPanel
-    $qLayout.Dock = 'Top'; $qLayout.AutoSize = $true; $qLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 14), (Scale-Px 16), (Scale-Px 14))
-    $qLayout.ColumnCount = 1; $qLayout.RowCount = 2
+    $qLayout.Dock = 'Top'; $qLayout.AutoSize = $true; $qLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 12), (Scale-Px 16), (Scale-Px 12))
+    $qLayout.ColumnCount = 1; $qLayout.RowCount = 4
     [void]$qLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    for ($i = 0; $i -lt 4; $i++) { [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
     $tabQual.Controls.Add($qLayout)
 
+    $qQuick = New-Object System.Windows.Forms.FlowLayoutPanel; $qQuick.Dock = 'Fill'; $qQuick.AutoSize = $true; $qQuick.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
+    $lblQQ = New-Object System.Windows.Forms.Label; $lblQQ.Text = '快捷预设:'; $lblQQ.AutoSize = $true; $lblQQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
+    $btnPreBest  = New-Object System.Windows.Forms.Button; $btnPreBest.Text  = '最佳原画 MP4'; $btnPreBest.AutoSize = $true; $btnPreBest.Padding = $bPad
+    $btnPreH264  = New-Object System.Windows.Forms.Button; $btnPreH264.Text  = '最兼容 H.264 + AAC'; $btnPreH264.AutoSize = $true; $btnPreH264.Padding = $bPad
+    $btnPreH265  = New-Object System.Windows.Forms.Button; $btnPreH265.Text  = '省空间 H.265'; $btnPreH265.AutoSize = $true; $btnPreH265.Padding = $bPad
+    $btnPre1080  = New-Object System.Windows.Forms.Button; $btnPre1080.Text  = '最高 1080P'; $btnPre1080.AutoSize = $true; $btnPre1080.Padding = $bPad
+    $btnPreAudio = New-Object System.Windows.Forms.Button; $btnPreAudio.Text = '仅提取纯音频 MP3'; $btnPreAudio.AutoSize = $true; $btnPreAudio.Padding = $bPad
+    $qQuick.Controls.AddRange(@($lblQQ, $btnPreBest, $btnPreH264, $btnPreH265, $btnPre1080, $btnPreAudio))
+    $qLayout.Controls.Add($qQuick, 0, 0)
+
     $grpQual = New-Object System.Windows.Forms.GroupBox
-    $grpQual.Text = '批量下载画质与编码策略（自动应用于全部已勾选链接）'
-    $grpQual.Dock = 'Fill'; $grpQual.AutoSize = $true; $grpQual.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
+    $grpQual.Text = '统一视频源与音频源策略（应用于所有“跟随统一策略”的已勾选链接）'
+    $grpQual.Dock = 'Fill'; $grpQual.AutoSize = $true; $grpQual.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 10), (Scale-Px 14), (Scale-Px 12))
     $grpQual.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $qTbl = New-Object System.Windows.Forms.TableLayoutPanel
-    $qTbl.Dock = 'Fill'; $qTbl.AutoSize = $true; $qTbl.ColumnCount = 2; $qTbl.RowCount = 1
+    $qTbl.Dock = 'Fill'; $qTbl.AutoSize = $true; $qTbl.ColumnCount = 2; $qTbl.RowCount = 6
     [void]$qTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
     [void]$qTbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$qTbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    for ($i = 0; $i -lt 6; $i++) { [void]$qTbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
 
-    $lblQ = New-Object System.Windows.Forms.Label; $lblQ.Text = '统一画质方案:'; $lblQ.AutoSize = $true; $lblQ.Anchor = 'Left'; $lblQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 8), (Scale-Px 14), (Scale-Px 8)); $lblQ.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
-    $cmbBatchQual = New-Object System.Windows.Forms.ComboBox; $cmbBatchQual.DropDownStyle = 'DropDownList'; $cmbBatchQual.Dock = 'Fill'; $cmbBatchQual.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 6))
-    $cmbBatchQual.Items.AddRange(@(
-        '最佳画质 MP4（默认，自动合并音视频 + 封面/元数据）',
-        '最佳兼容性 H.264 MP4（剪辑/老设备通吃）',
-        '高画质省空间 H.265/AV1 MP4',
-        '最高 1080P MP4（节省空间）',
-        '最高 720P MP4（快速省流量）',
-        '仅下载音频（MP3 最高音质）'
-    ))
-    $cmbBatchQual.SelectedIndex = 0
-    $qTbl.Controls.Add($lblQ, 0, 0); $qTbl.Controls.Add($cmbBatchQual, 1, 0)
+    function Add-BatchQualRow($rowIdx, [string]$lblText, $ctrl) {
+        $l = New-Object System.Windows.Forms.Label; $l.Text = $lblText; $l.AutoSize = $true; $l.Anchor = 'Left'
+        $l.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 8), (Scale-Px 14), (Scale-Px 8)); $l.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
+        $ctrl.Dock = 'Fill'; $ctrl.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 5), (Scale-Px 4), (Scale-Px 5))
+        $qTbl.Controls.Add($l, 0, $rowIdx); $qTbl.Controls.Add($ctrl, 1, $rowIdx)
+    }
+
+    $cmbRes = New-Object System.Windows.Forms.ComboBox; $cmbRes.DropDownStyle = 'DropDownList'
+    $cmbRes.Items.AddRange(@('不限最高（8K / 4K 原画优先）', '最高 4K (2160P)', '最高 2K (1440P)', '最高 1080P 全高清', '最高 720P 高清', '不要视频（仅下载纯音频）'))
+    $cmbRes.SelectedIndex = 0
+
+    $cmbVCodec = New-Object System.Windows.Forms.ComboBox; $cmbVCodec.DropDownStyle = 'DropDownList'
+    $cmbVCodec.Items.AddRange(@('自动最佳（按清晰度与码率优先）', '优先 H.264 / AVC1（剪辑/老设备全兼容）', '优先 H.265 / HEVC（高画质省空间）', '优先 AV1（最新高压缩率编码）', '优先 VP9（YouTube 常用高清编码）'))
+    $cmbVCodec.SelectedIndex = 0
+
+    $cmbACodec = New-Object System.Windows.Forms.ComboBox; $cmbACodec.DropDownStyle = 'DropDownList'
+    $cmbACodec.Items.AddRange(@('自动最高音质（推荐）', '优先 AAC / M4A（MP4 原生最兼容）', '优先 Opus（YouTube 高效高音质）', '优先 FLAC / 无损音轨（B站 Hi-Res 收藏）', '不要音频（仅下载纯视频流）'))
+    $cmbACodec.SelectedIndex = 0
+
+    $cmbContainer = New-Object System.Windows.Forms.ComboBox; $cmbContainer.DropDownStyle = 'DropDownList'
+    $cmbContainer.Items.AddRange(@('自动封装为 MP4（推荐，手机/剪辑最兼容）', '封装为 MKV（无损保留原生 Opus / VP9 / AV1）', '保留原站默认封装'))
+    $cmbContainer.SelectedIndex = 0
+
+    $chkCustomFmt = New-Object System.Windows.Forms.CheckBox; $chkCustomFmt.Text = '手动编辑高级 yt-dlp 格式表达式 (-f)'; $chkCustomFmt.AutoSize = $true; $chkCustomFmt.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
+    $txtCustomFmt = New-Object System.Windows.Forms.TextBox; $txtCustomFmt.Font = New-Object System.Drawing.Font('Consolas', 9.5); $txtCustomFmt.ReadOnly = $true
+
+    Add-BatchQualRow 0 '视频分辨率上限:' $cmbRes
+    Add-BatchQualRow 1 '视频源编码偏好:' $cmbVCodec
+    Add-BatchQualRow 2 '音频源编码偏好:' $cmbACodec
+    Add-BatchQualRow 3 '合并封装格式:'   $cmbContainer
+    Add-BatchQualRow 4 '自定义表达式:'   $chkCustomFmt
+    Add-BatchQualRow 5 '实际 -f 规则:'   $txtCustomFmt
     $grpQual.Controls.Add($qTbl)
-    $qLayout.Controls.Add($grpQual, 0, 0)
+    $qLayout.Controls.Add($grpQual, 0, 1)
 
-    $qOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $qOpt.Dock = 'Fill'; $qOpt.FlowDirection = 'TopDown'; $qOpt.AutoSize = $true; $qOpt.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 12), 0, 0)
-    $chkSkipErr    = New-Object System.Windows.Forms.CheckBox; $chkSkipErr.Text = '单个链接下载出错时自动跳过并继续下一个（推荐）'; $chkSkipErr.AutoSize = $true; $chkSkipErr.Checked = $true; $chkSkipErr.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), 0, (Scale-Px 6))
-    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按来源站点自动分子文件夹保存（Bilibili / YouTube / ...）'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), 0, (Scale-Px 6))
-    $qOpt.Controls.AddRange(@($chkSkipErr, $chkSiteFolder))
-    $qLayout.Controls.Add($qOpt, 0, 1)
+    $qOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $qOpt.Dock = 'Fill'; $qOpt.FlowDirection = 'TopDown'; $qOpt.AutoSize = $true; $qOpt.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 10), 0, 0)
+    $chkBatchMp3   = New-Object System.Windows.Forms.CheckBox; $chkBatchMp3.Text   = '纯音频模式自动转为 MP3（最高音质 320k）'; $chkBatchMp3.AutoSize = $true; $chkBatchMp3.Checked = $true; $chkBatchMp3.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $chkSkipErr    = New-Object System.Windows.Forms.CheckBox; $chkSkipErr.Text    = '单个链接下载出错时自动跳过并继续下一个（推荐）'; $chkSkipErr.AutoSize = $true; $chkSkipErr.Checked = $true; $chkSkipErr.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按来源站点自动分子文件夹保存（Bilibili / YouTube / ...）'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $qOpt.Controls.AddRange(@($chkBatchMp3, $chkSkipErr, $chkSiteFolder))
+    $qLayout.Controls.Add($qOpt, 0, 2)
+
+    $lblQTip = New-Object System.Windows.Forms.Label; $lblQTip.AutoSize = $true; $lblQTip.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 90)), 0)
+    $lblQTip.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblQTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8); $lblQTip.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 8), (Scale-Px 4), (Scale-Px 4))
+    $lblQTip.Text = '提示：如果想查看某个链接具体的视频轨/音轨（真实分辨率、60帧、码率与体积）并精确点选，请切回「1. 批量链接与逐条选轨」双击该行或点「精准挑选选中行的视频/音轨」。'
+    $qLayout.Controls.Add($lblQTip, 0, 3)
 
     # ================= TAB 3: 统一字幕与双语压制 =================
     $sLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -3457,15 +3850,37 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $root.Controls.Add($bottomBar, 0, 2)
 
     $shortLangNames = @('简体中文', '英语', '日语', '韩语', '繁体中文')
-    $qualShortNames = @('最佳MP4', '最佳H.264', 'H.265/AV1', '最高1080P', '最高720P', '纯音频MP3')
+    $resShortNames  = @('不限最高', '≤4K', '≤2K', '≤1080P', '≤720P', '纯音频')
+    $vcShortNames   = @('自动编码', 'H.264', 'H.265', 'AV1', 'VP9')
+    $acShortNames   = @('最高音质', 'AAC', 'Opus', 'FLAC', '无音频')
 
     $refreshBatch = {
-        $cnt = 0
+        $cnt = 0; $customCnt = 0
         foreach ($r in $gridUrls.Rows) {
-            if ([bool]$r.Cells[0].Value) { $cnt++; $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233) }
-            else { $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty }
+            $isChk = [bool]$r.Cells[0].Value
+            if ($isChk) {
+                $cnt++
+                if ($r.Tag.CustomTrack) {
+                    $customCnt++
+                    $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(225, 240, 255)
+                } else {
+                    $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233)
+                }
+            } else {
+                $r.DefaultCellStyle.BackColor = [System.Drawing.Color]::Empty
+            }
         }
-        $isAudioOnly = ($cmbBatchQual.SelectedIndex -eq 5)
+        $isAudioOnly = ($cmbRes.SelectedIndex -eq 5)
+        $cmbVCodec.Enabled    = (-not $isAudioOnly) -and (-not $chkCustomFmt.Checked)
+        $cmbRes.Enabled       = (-not $chkCustomFmt.Checked)
+        $cmbACodec.Enabled    = (-not $chkCustomFmt.Checked)
+        $cmbContainer.Enabled = (-not $isAudioOnly)
+        $chkBatchMp3.Enabled  = $isAudioOnly
+        $txtCustomFmt.ReadOnly = (-not $chkCustomFmt.Checked)
+        if (-not $chkCustomFmt.Checked) {
+            $txtCustomFmt.Text = Build-BatchFormatSpec $cmbRes.SelectedIndex $cmbVCodec.SelectedIndex $cmbACodec.SelectedIndex
+        }
+
         $subOn = ($chkSubEnable.Checked -and -not $isAudioOnly)
         $grpBSub.Enabled    = $chkSubEnable.Checked
         $chkBDelRaw.Enabled = $chkSubEnable.Checked
@@ -3473,7 +3888,11 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
         $cmbBCrf.Enabled    = ($chkSubEnable.Checked -and $cmbBBurn.SelectedIndex -eq 0)
         $cmbBHw.Enabled     = ($chkSubEnable.Checked -and $cmbBBurn.SelectedIndex -eq 0)
 
-        $qWord = $qualShortNames[$cmbBatchQual.SelectedIndex]
+        $qWord = if ($chkCustomFmt.Checked) { '自定义 -f 规则' }
+                 elseif ($isAudioOnly)      { "纯音频($($acShortNames[$cmbACodec.SelectedIndex]))$(if ($chkBatchMp3.Checked) { '->MP3' })" }
+                 else                       { "$($resShortNames[$cmbRes.SelectedIndex])/$($vcShortNames[$cmbVCodec.SelectedIndex])+$($acShortNames[$cmbACodec.SelectedIndex])" }
+        if ($customCnt -gt 0) { $qWord = "$qWord (含 $customCnt 项手动选轨)" }
+
         $subWord = '不压制字幕'
         if ($subOn) {
             $pName = $shortLangNames[$cmbBPri.SelectedIndex]
@@ -3490,7 +3909,70 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
         $btnOk.Text = if ($cnt -gt 0) { "开始批量下载 ($cnt 项)" } else { '请至少勾选 1 个链接' }
     }.GetNewClosure()
 
-    Bind-GridCheckboxToggle $gridUrls $refreshBatch
+    $openTrackPickerForRow = {
+        param($row)
+        if ($null -eq $row) { return }
+        $item = $row.Tag
+        if ($null -eq $item.Parsed) {
+            $oldTitle = $row.Cells['Title'].Value
+            $row.Cells['Title'].Value = '正在解析可用视频/音轨...'
+            $btnPickTrack.Enabled = $false
+            [System.Windows.Forms.Application]::DoEvents()
+            $tmpCtx = New-YtDlpContext -site $item.Site -state $state
+            try {
+                $info = Fetch-YtDlpJson $tmpCtx @('--no-playlist', '--playlist-items', '1') $item.Url
+                if ($info) {
+                    if (-not $info.formats -and $info.entries -and $info.entries.Count -gt 0) { $info = $info.entries[0] }
+                    $item.Parsed = Parse-MediaFormats $info
+                    $row.Cells['Title'].Value = if ($item.Parsed.Title) { $item.Parsed.Title } else { $oldTitle }
+                } else {
+                    $row.Cells['Title'].Value = '解析失败（可重试）'
+                }
+            } finally {
+                Dispose-YtDlpContext $tmpCtx
+                $btnPickTrack.Enabled = $true
+            }
+        }
+        if ($null -eq $item.Parsed -or ($item.Parsed.Videos.Count -eq 0 -and $item.Parsed.Audios.Count -eq 0)) {
+            [System.Windows.Forms.MessageBox]::Show("未能解析出该链接的独立视频/音频轨道：`n$($item.Url)`n`n可检查网络、代理或 Cookie 后重试。", '解析提示', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $picked = Show-TrackPickerDialog -parsed $item.Parsed -site $item.Site -url $item.Url
+        if ($picked) {
+            $item.CustomTrack = $picked
+            $row.Cells['Track'].Value = $picked.Summary
+            $row.Cells[0].Value = $true
+            & $refreshBatch
+        }
+    }.GetNewClosure()
+
+    # In Batch URL grid: checkbox column toggles check; double-clicking any row opens exact track picker!
+    $gridUrls.Add_CurrentCellDirtyStateChanged({
+        param($sender, $e)
+        if ($sender.IsCurrentCellDirty) {
+            $sender.CommitEdit([System.Windows.Forms.DataGridViewDataErrorContexts]::Commit) | Out-Null
+            & $refreshBatch
+        }
+    }.GetNewClosure())
+    $gridUrls.Add_CellDoubleClick({
+        param($sender, $e)
+        if ($e.RowIndex -lt 0 -or $e.ColumnIndex -eq 0) { return }
+        & $openTrackPickerForRow $sender.Rows[$e.RowIndex]
+    }.GetNewClosure())
+
+    $btnPickTrack.Add_Click({
+        $r = if ($gridUrls.SelectedRows.Count -gt 0) { $gridUrls.SelectedRows[0] } elseif ($gridUrls.CurrentRow) { $gridUrls.CurrentRow } else { $null }
+        if ($null -eq $r) { [System.Windows.Forms.MessageBox]::Show('请先点击选中列表中的某一行链接。', '提示', 'OK', 'Information') | Out-Null; return }
+        & $openTrackPickerForRow $r
+    })
+    $btnResetTrack.Add_Click({
+        $r = if ($gridUrls.SelectedRows.Count -gt 0) { $gridUrls.SelectedRows[0] } elseif ($gridUrls.CurrentRow) { $gridUrls.CurrentRow } else { $null }
+        if ($null -ne $r) {
+            $r.Tag.CustomTrack = $null
+            $r.Cells['Track'].Value = '跟随统一策略（双击可手动选轨）'
+            & $refreshBatch
+        }
+    })
     $btnUAll.Add_Click({ foreach ($r in $gridUrls.Rows) { $r.Cells[0].Value = $true }; & $refreshBatch })
     $btnUNone.Add_Click({ foreach ($r in $gridUrls.Rows) { $r.Cells[0].Value = $false }; & $refreshBatch })
     $btnUInv.Add_Click({ foreach ($r in $gridUrls.Rows) { $r.Cells[0].Value = -not ([bool]$r.Cells[0].Value) }; & $refreshBatch })
@@ -3514,12 +3996,23 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
         $btnProbeTitles.Text = '标题解析完成'; $btnProbeTitles.Enabled = $true
     })
 
+    $btnPreBest.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 0; $cmbVCodec.SelectedIndex = 0; $cmbACodec.SelectedIndex = 0; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
+    $btnPreH264.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 0; $cmbVCodec.SelectedIndex = 1; $cmbACodec.SelectedIndex = 1; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
+    $btnPreH265.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 0; $cmbVCodec.SelectedIndex = 2; $cmbACodec.SelectedIndex = 0; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
+    $btnPre1080.Add_Click({  $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 3; $cmbVCodec.SelectedIndex = 0; $cmbACodec.SelectedIndex = 0; $cmbContainer.SelectedIndex = 0; & $refreshBatch })
+    $btnPreAudio.Add_Click({ $chkCustomFmt.Checked = $false; $cmbRes.SelectedIndex = 5; $cmbACodec.SelectedIndex = 0; $chkBatchMp3.Checked = $true; & $refreshBatch })
+
     $btnBZhEn.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 2; $chkSubEnable.Checked = $true; & $refreshBatch })
     $btnBZhJa.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 3; $chkSubEnable.Checked = $true; & $refreshBatch })
     $btnBZhOnly.Add_Click({ $cmbBPri.SelectedIndex = 0; $cmbBSec.SelectedIndex = 0; $chkSubEnable.Checked = $true; & $refreshBatch })
     $btnBSubOff.Add_Click({ $chkSubEnable.Checked = $false; & $refreshBatch })
 
-    $cmbBatchQual.Add_SelectedIndexChanged($refreshBatch)
+    $cmbRes.Add_SelectedIndexChanged($refreshBatch)
+    $cmbVCodec.Add_SelectedIndexChanged($refreshBatch)
+    $cmbACodec.Add_SelectedIndexChanged($refreshBatch)
+    $cmbContainer.Add_SelectedIndexChanged($refreshBatch)
+    $chkCustomFmt.Add_CheckedChanged($refreshBatch)
+    $chkBatchMp3.Add_CheckedChanged($refreshBatch)
     $chkSubEnable.Add_CheckedChanged($refreshBatch)
     $cmbBPri.Add_SelectedIndexChanged($refreshBatch)
     $cmbBSec.Add_SelectedIndexChanged($refreshBatch)
@@ -3538,14 +4031,34 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
 
     $priLang = $langCodes[$cmbBPri.SelectedIndex]
     $secLang = if ($cmbBSec.SelectedIndex -gt 0 -and ($cmbBSec.SelectedIndex - 1) -ne $cmbBPri.SelectedIndex) { $langCodes[$cmbBSec.SelectedIndex - 1] } else { '' }
+    $mergeFmt = @('mp4', 'mkv', '')[$cmbContainer.SelectedIndex]
+    $uniFmt   = if ($chkCustomFmt.Checked -and -not [string]::IsNullOrWhiteSpace($txtCustomFmt.Text)) { $txtCustomFmt.Text.Trim() }
+                else { Build-BatchFormatSpec $cmbRes.SelectedIndex $cmbVCodec.SelectedIndex $cmbACodec.SelectedIndex }
+    $uniAudioOnly = ($cmbRes.SelectedIndex -eq 5 -and -not $chkCustomFmt.Checked)
+
+    $selectedItems = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $gridUrls.Rows) {
+        if (-not [bool]$r.Cells[0].Value) { continue }
+        $it = $r.Tag
+        $ct = $it.CustomTrack
+        $selectedItems.Add([PSCustomObject]@{
+            Url         = $it.Url
+            Site        = $it.Site
+            FormatSpec  = if ($ct) { $ct.FormatSpec }  else { $uniFmt }
+            IsAudioOnly = if ($ct) { $ct.IsAudioOnly } else { $uniAudioOnly }
+            AudioMp3    = if ($ct) { $ct.AudioMp3 }    else { ($uniAudioOnly -and $chkBatchMp3.Checked) }
+            TrackLabel  = if ($ct) { $ct.Summary }     else { '' }
+        })
+    }
 
     $res = [PSCustomObject]@{
-        SelectedUrls  = @($gridUrls.Rows | Where-Object { [bool]$_.Cells[0].Value } | ForEach-Object { $_.Tag.Url })
-        QualityIndex  = $cmbBatchQual.SelectedIndex
+        SelectedItems = @($selectedItems)
+        SelectedUrls  = @($selectedItems | ForEach-Object { $_.Url })
+        MergeFormat   = $mergeFmt
         NoPlaylist    = $chkNoPlaylist.Checked
         SkipOnError   = $chkSkipErr.Checked
         SiteSubfolder = $chkSiteFolder.Checked
-        SubEnabled    = ($chkSubEnable.Checked -and $cmbBatchQual.SelectedIndex -ne 5)
+        SubEnabled    = ($chkSubEnable.Checked -and ($selectedItems | Where-Object { -not $_.IsAudioOnly }).Count -gt 0)
         PrimaryLang   = $priLang
         SecondaryLang = $secLang
         HardBurn      = ($cmbBBurn.SelectedIndex -eq 0)
@@ -3572,8 +4085,8 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
     Write-Host ""
     Write-Host "请选择批量下载模式（直接回车默认 [1]）：" -ForegroundColor Yellow
     Write-Host "  [1] 批量极速下载：全部按最佳画质 MP4 依次下载"
-    Write-Host "  [2] 批量可视化工作台（勾选链接 + 统一画质/编码 + 统一双语字幕压制与 GPU 加速）" -ForegroundColor Cyan
-    Write-Host "  [3] 逐个打开可视化工作台（每个链接单独挑选画质、分 P 与字幕）" -ForegroundColor Cyan
+    Write-Host "  [2] 批量可视化工作台（支持统一音视频编码策略 + 逐条手动挑选具体视频/音轨 + 双语字幕压制）" -ForegroundColor Cyan
+    Write-Host "  [3] 逐个打开完整单视频工作台（每个链接独立选画质、多 P 选集与字幕）" -ForegroundColor Cyan
     Write-Host "  [4] 批量省空间：全部按最高 1080P MP4 下载"
     Write-Host "  [5] 批量仅提取音频：全部转为 MP3 最高音质"
     Write-Host "  [0] 取消返回"
@@ -3603,16 +4116,22 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
     $cfg = $null
     if ($mode -eq '2') {
         $cfg = Show-BatchStudioGui -urls $urls -state $state
-        if ($null -eq $cfg -or $cfg.SelectedUrls.Count -eq 0) {
+        if ($null -eq $cfg -or $cfg.SelectedItems.Count -eq 0) {
             Write-Host "已取消批量下载。" -ForegroundColor Yellow
             Start-Sleep -Milliseconds 700
             return
         }
     } elseif ($mode -in @('1', '4', '5')) {
-        $qIdx = switch ($mode) { '1' { 0 } '4' { 3 } '5' { 5 } }
+        $resIdx = switch ($mode) { '1' { 0 } '4' { 3 } '5' { 5 } }
+        $fSpec  = Build-BatchFormatSpec $resIdx 0 0
+        $isAud  = ($mode -eq '5')
+        $items  = @($urls | ForEach-Object {
+            [PSCustomObject]@{ Url = $_; Site = (Detect-Site $_); FormatSpec = $fSpec; IsAudioOnly = $isAud; AudioMp3 = $isAud; TrackLabel = '' }
+        })
         $cfg = [PSCustomObject]@{
+            SelectedItems = $items
             SelectedUrls  = $urls
-            QualityIndex  = $qIdx
+            MergeFormat   = 'mp4'
             NoPlaylist    = $true
             SkipOnError   = $true
             SiteSubfolder = $false
@@ -3638,13 +4157,14 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
     $okCount = 0; $failList = [System.Collections.Generic.List[string]]::new()
 
     # ---- Auto-Prompt for Batch Pure Download Parallel Pool (when SubEnabled is OFF) ----
-    if ($cfg.SelectedUrls.Count -gt 1 -and -not $cfg.SubEnabled) {
-        Write-Host "`n[批量下载加速] 检测到批量任务共 $($cfg.SelectedUrls.Count) 个独立视频：" -ForegroundColor Yellow
+    if ($cfg.SelectedItems.Count -gt 1 -and -not $cfg.SubEnabled) {
+        Write-Host "`n[批量下载加速] 检测到批量任务共 $($cfg.SelectedItems.Count) 个独立视频：" -ForegroundColor Yellow
         Write-Host "  启用「双路并发下载」（同时下载 2 个视频，每路自动限制 4 线程分片防站点风控）。" -ForegroundColor Gray
         if (Read-YesNoPrompt '是否启用「批量双路并发下载」加速？' $true) {
             $poolTasks = [System.Collections.Generic.List[object]]::new()
-            for ($i = 0; $i -lt $cfg.SelectedUrls.Count; $i++) {
-                $u = $cfg.SelectedUrls[$i]; $s = Detect-Site $u
+            for ($i = 0; $i -lt $cfg.SelectedItems.Count; $i++) {
+                $it = $cfg.SelectedItems[$i]
+                $u = $it.Url; $s = $it.Site
                 $extra = [System.Collections.Generic.List[string]]::new()
                 if ($cfg.NoPlaylist) { $extra.Add('--no-playlist') }
                 if ($cfg.SiteSubfolder) {
@@ -3652,16 +4172,15 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                     if (-not (Test-Path -LiteralPath $siteDir)) { New-Item -ItemType Directory -Path $siteDir -Force | Out-Null }
                     $extra.AddRange([string[]]@('-P', "home:$siteDir"))
                 }
-                switch ($cfg.QualityIndex) {
-                    1 { $extra.AddRange([string[]]@('-f', 'bv*[vcodec^=avc1]+ba/bv*[vcodec^=h264]+ba/bv*+ba/b')) }
-                    2 { $extra.AddRange([string[]]@('-f', 'bv*[vcodec^=hev1]+ba/bv*[vcodec^=hvc1]+ba/bv*[vcodec^=av01]+ba/bv*+ba/b')) }
-                    3 { $extra.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
-                    4 { $extra.AddRange([string[]]@('-f', 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b')) }
-                    5 { $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $extra.AddRange([string[]]@('-f', $it.FormatSpec)) }
+                if ($it.IsAudioOnly -and $it.AudioMp3) {
+                    $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
+                } elseif (-not $it.IsAudioOnly -and -not [string]::IsNullOrWhiteSpace($cfg.MergeFormat)) {
+                    $extra.AddRange([string[]]@('--merge-output-format', $cfg.MergeFormat))
                 }
                 if ($cfg.WriteExtraSub) { $extra.AddRange([string[]]@('--write-subs', '--all-subs')) }
                 $poolTasks.Add([PSCustomObject]@{
-                    Label     = "批量 $($i + 1)/$($cfg.SelectedUrls.Count) [$s]"
+                    Label     = "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]$(if ($it.TrackLabel) { " $($it.TrackLabel)" })"
                     ShortTag  = "#$($i + 1)"
                     FailKey   = $u
                     Site      = $s
@@ -3674,7 +4193,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
             foreach ($fk in $poolRes.FailedKeys) { $failList.Add($fk) }
 
             Write-Host "`n============================================================" -ForegroundColor Cyan
-            Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedUrls.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
+            Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedItems.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
             Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
             if ($failList.Count -gt 0) {
                 Write-Host "  失败链接：" -ForegroundColor Red
@@ -3689,8 +4208,8 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
 
     # ---- Auto-Prompt for Batch Burn Pipeline (when SubEnabled is ON) ----
     $burnPipe = $null
-    if ($cfg.SelectedUrls.Count -gt 1 -and $cfg.SubEnabled) {
-        Write-Host "`n[批量压制加速] 检测到批量任务共 $($cfg.SelectedUrls.Count) 个视频且启用字幕压制：" -ForegroundColor Yellow
+    if ($cfg.SelectedItems.Count -gt 1 -and $cfg.SubEnabled) {
+        Write-Host "`n[批量压制加速] 检测到批量任务共 $($cfg.SelectedItems.Count) 个视频且启用字幕压制：" -ForegroundColor Yellow
         Write-Host "  - 边下边压流水线：下载下一个视频的同时，后台并行压制已完成视频" -ForegroundColor Gray
         Write-Host "  - 批量+超长智能仲裁：队列繁忙时整片并发（免切分/零接缝），若最后一条超过 30 分钟且 GPU 有空闲则自动长尾分段双打" -ForegroundColor Gray
         if (Read-YesNoPrompt '是否启用「批量边下边压 + 智能并行压制」？' $true) {
@@ -3701,17 +4220,19 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
     $workDir = Join-Path $BaseDir ("_sub_work_{0}" -f $PID)
 
     try {
-        for ($i = 0; $i -lt $cfg.SelectedUrls.Count; $i++) {
+        for ($i = 0; $i -lt $cfg.SelectedItems.Count; $i++) {
             if ($burnPipe) { [void](Poll-BurnPipeline $burnPipe) }
-            $u = $cfg.SelectedUrls[$i]
-            $s = Detect-Site $u
-            Write-Host "`n================ [批量 $($i + 1)/$($cfg.SelectedUrls.Count)] [$s] ================" -ForegroundColor Cyan
+            $it = $cfg.SelectedItems[$i]
+            $u = $it.Url; $s = $it.Site
+            Write-Host "`n================ [批量 $($i + 1)/$($cfg.SelectedItems.Count)] [$s] ================" -ForegroundColor Cyan
             Write-Host "链接: $u" -ForegroundColor White
+            if ($it.TrackLabel) { Write-Host "轨道: $($it.TrackLabel)" -ForegroundColor DarkCyan }
 
             $ctx = New-YtDlpContext -site $s -state $state
             try {
                 $priSrt = $null; $secSrt = $null
-                if ($cfg.SubEnabled) {
+                $doSubHere = ($cfg.SubEnabled -and -not $it.IsAudioOnly)
+                if ($doSubHere) {
                     if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
                     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
                     Write-Host "正在探测该视频可用字幕..." -ForegroundColor DarkCyan
@@ -3745,25 +4266,24 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                     $dl.AddRange([string[]]@('-P', "home:$siteDir"))
                 }
 
-                switch ($cfg.QualityIndex) {
-                    1 { $dl.AddRange([string[]]@('-f', 'bv*[vcodec^=avc1]+ba/bv*[vcodec^=h264]+ba/bv*+ba/b')) }
-                    2 { $dl.AddRange([string[]]@('-f', 'bv*[vcodec^=hev1]+ba/bv*[vcodec^=hvc1]+ba/bv*[vcodec^=av01]+ba/bv*+ba/b')) }
-                    3 { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
-                    4 { $dl.AddRange([string[]]@('-f', 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b')) }
-                    5 { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $dl.AddRange([string[]]@('-f', $it.FormatSpec)) }
+                if ($it.IsAudioOnly -and $it.AudioMp3) {
+                    $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
+                } elseif (-not $it.IsAudioOnly -and -not [string]::IsNullOrWhiteSpace($cfg.MergeFormat)) {
+                    $dl.AddRange([string[]]@('--merge-output-format', $cfg.MergeFormat))
                 }
 
                 if ($cfg.WriteExtraSub) { $dl.AddRange([string[]]@('--write-subs', '--all-subs')) }
 
                 $pathRecord = $null
-                if ($cfg.SubEnabled -and $priSrt) {
+                if ($doSubHere -and $priSrt) {
                     $pathRecord = Join-Path $workDir "batch_path_$i.txt"
                     $dl.AddRange([string[]]@('--print-to-file', 'after_move:filepath', $pathRecord))
                 }
 
                 $dl.Add($u)
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-                $rc = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel ("批量$($i + 1)/$($cfg.SelectedUrls.Count)")
+                $rc = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel ("批量$($i + 1)/$($cfg.SelectedItems.Count)")
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 
                 $itemOk = ($rc -eq 0)
@@ -3772,8 +4292,8 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                     $vPath = (Get-Content -LiteralPath $pathRecord -Encoding UTF8 | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Last 1)
                     if ($vPath) {
                         if ($burnPipe) {
-                            $remAfter = $cfg.SelectedUrls.Count - 1 - $i
-                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -itemLabel "批量 $($i + 1)/$($cfg.SelectedUrls.Count) [$s]" -failKey $u -remainingAfterThis $remAfter
+                            $remAfter = $cfg.SelectedItems.Count - 1 - $i
+                            Submit-BurnPipelineJob -pipe $burnPipe -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -itemLabel "批量 $($i + 1)/$($cfg.SelectedItems.Count) [$s]" -failKey $u -remainingAfterThis $remAfter
                             $submittedToPipe = $true
                         } else {
                             $itemOk = Invoke-BurnSubtitleOnVideo -videoPath $vPath -priSrt $priSrt -secSrt $secSrt -choice $cfg -workDir $workDir
@@ -3804,7 +4324,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
     }
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedUrls.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
+    Write-Host "  批量下载结束：成功 $okCount / $($cfg.SelectedItems.Count)，失败 $($failList.Count)" -ForegroundColor $(if ($failList.Count -eq 0) { 'Green' } else { 'Yellow' })
     Write-Host "  保存目录：$($state.DownloadDir)" -ForegroundColor Gray
     if ($failList.Count -gt 0) {
         Write-Host "  失败链接：" -ForegroundColor Red
