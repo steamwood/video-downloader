@@ -125,9 +125,10 @@ function Get-SystemProxyAddress {
 # ============================================================================
 function New-CurlArgs($state, [string[]]$extraArgs) {
     $argsList = [System.Collections.Generic.List[string]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) {
+    $effProxy = if ($state -and -not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy.Trim() } else { Get-SystemProxyAddress }
+    if (-not [string]::IsNullOrWhiteSpace($effProxy)) {
         $argsList.Add('-x')
-        $argsList.Add($state.Proxy)
+        $argsList.Add($effProxy)
     }
     if ($extraArgs) { $argsList.AddRange($extraArgs) }
     return $argsList
@@ -354,35 +355,57 @@ function Format-CompactIndexSpec([int[]]$indices) {
 # ============================================================================
 # 4. Component Version, First-Run Bootstrap & Update Engine
 # ============================================================================
+function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs) {
+    # Never pipe native exe into `Select-Object -First 1` in PS 5.1: it kills upstream early with $LASTEXITCODE = -1!
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        try {
+            $global:LASTEXITCODE = 0
+            $out = @(& $exePath @exeArgs 2>$null)
+            $ec  = $LASTEXITCODE
+            $first = ''
+            foreach ($ln in $out) {
+                if ($null -ne $ln -and -not [string]::IsNullOrWhiteSpace([string]$ln)) {
+                    $first = ([string]$ln).Trim()
+                    break
+                }
+            }
+            if ($ec -eq 0 -and -not [string]::IsNullOrEmpty($first)) {
+                return [PSCustomObject]@{ ExitCode = 0; FirstLine = $first; ErrorText = '' }
+            }
+            if ($attempt -eq 0) { Start-Sleep -Milliseconds 350; continue }
+            return [PSCustomObject]@{ ExitCode = $ec; FirstLine = $first; ErrorText = "ExitCode=$ec" }
+        } catch {
+            if ($attempt -eq 0) { Start-Sleep -Milliseconds 350; continue }
+            return [PSCustomObject]@{ ExitCode = -1; FirstLine = ''; ErrorText = $_.Exception.Message }
+        }
+    }
+    return [PSCustomObject]@{ ExitCode = -1; FirstLine = ''; ErrorText = 'Unknown' }
+}
+
 function Get-LocalYtDlpVersion {
     if (-not (Test-Path -LiteralPath $YtDlpExe)) { return '' }
-    try { return (& $YtDlpExe --version 2>$null | Select-Object -First 1).Trim() } catch { return '' }
+    $r = Invoke-ExeFirstLine $YtDlpExe @('--version')
+    return $r.FirstLine
 }
 
 function Get-LocalDenoVersion {
     if (-not (Test-Path -LiteralPath $DenoExe)) { return '' }
-    try {
-        $line = (& $DenoExe --version 2>$null | Select-Object -First 1)
-        if ($line -match 'deno\s+([^\s]+)') { return $Matches[1].Trim() }
-    } catch {}
+    $r = Invoke-ExeFirstLine $DenoExe @('--version')
+    if ($r.FirstLine -match 'deno\s+([^\s]+)') { return $Matches[1].Trim() }
     return ''
 }
 
 function Get-LocalFfmpegVersion {
     if (-not (Test-Path -LiteralPath $FfmpegExe)) { return '' }
-    try {
-        $line = (& $FfmpegExe -version 2>$null | Select-Object -First 1)
-        if ($line -match '-(\d{8})\b') { return $Matches[1] }
-    } catch {}
+    $r = Invoke-ExeFirstLine $FfmpegExe @('-version')
+    if ($r.FirstLine -match '-(\d{8})\b') { return $Matches[1] }
     return ''
 }
 
 function Get-LocalAria2Version {
     if (-not (Test-Path -LiteralPath $Aria2Exe)) { return '' }
-    try {
-        $line = (& $Aria2Exe --version 2>$null | Select-Object -First 1)
-        if ($line -match 'aria2\s+version\s+([^\s]+)') { return $Matches[1].Trim() }
-    } catch {}
+    $r = Invoke-ExeFirstLine $Aria2Exe @('--version')
+    if ($r.FirstLine -match 'aria2\s+version\s+([^\s]+)') { return $Matches[1].Trim() }
     return ''
 }
 
@@ -423,15 +446,16 @@ function Invoke-GitHubDownload($state, [string]$url, [string]$destPath, [int]$co
 
 function Install-YtDlpBinary($state, [string]$banner = '更新') {
     Write-Host "`n[$banner] 正在下载 yt-dlp 核心程序（约 23MB）..." -ForegroundColor Yellow
-    $tmpExe = Join-Path $BaseDir 'yt-dlp.exe.new'
+    # Temp filename MUST end with .exe so Windows/PowerShell can execute it for version verification!
+    $tmpExe = Join-Path $BaseDir '_tmp_yt-dlp.exe'
     if (-not (Invoke-GitHubDownload $state 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' $tmpExe)) {
         Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
         Write-Host "[失败] yt-dlp 下载失败，请检查网络或代理设置。" -ForegroundColor Red
         return $false
     }
-    $newVer = ''
-    try { $newVer = (& $tmpExe --version 2>$null | Select-Object -First 1).Trim() } catch {}
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($newVer)) {
+    $probe = Invoke-ExeFirstLine $tmpExe @('--version')
+    $newVer = $probe.FirstLine
+    if ($probe.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($newVer)) {
         try {
             Move-Item -LiteralPath $tmpExe -Destination $YtDlpExe -Force
             $script:YtDlpLocalVer = $newVer
@@ -444,7 +468,8 @@ function Install-YtDlpBinary($state, [string]$banner = '更新') {
             Write-Host "[失败] 替换 yt-dlp.exe 失败: $_" -ForegroundColor Red
         }
     } else {
-        Write-Host "[失败] 新下载的 yt-dlp.exe 校验未通过。" -ForegroundColor Red
+        Write-Host "[失败] 新下载的 yt-dlp.exe 校验未通过（$($probe.ErrorText)）。" -ForegroundColor Red
+        Write-Host "  提示：若被杀毒软件拦截，请将目录 $BaseDir 加入白名单后重试。" -ForegroundColor Yellow
     }
     Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
     return $false
@@ -562,8 +587,8 @@ function Invoke-DenoInstallUpdate($state, [string]$BannerLabel = '预约更新')
     $newExe = Join-Path $tmpDir 'deno.exe'
     $ok = $false
     if (Test-Path -LiteralPath $newExe) {
-        $verLine = (& $newExe --version 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $verLine -match 'deno\s+([^\s]+)') {
+        $probe = Invoke-ExeFirstLine $newExe @('--version')
+        if ($probe.ExitCode -eq 0 -and $probe.FirstLine -match 'deno\s+([^\s]+)') {
             try {
                 Move-Item -LiteralPath $newExe -Destination $DenoExe -Force
                 $script:DenoLocalVer = $Matches[1].Trim()
@@ -601,8 +626,8 @@ function Invoke-FfmpegInstallUpdate($state, [string]$BannerLabel = '预约更新
     $newFfprobe = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'ffprobe.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     $ok = $false
     if ($newFfmpeg -and $newFfprobe) {
-        $verLine = (& $newFfmpeg.FullName -version 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $verLine) {
+        $probe = Invoke-ExeFirstLine $newFfmpeg.FullName @('-version')
+        if ($probe.ExitCode -eq 0 -and $probe.FirstLine) {
             try {
                 Move-Item -LiteralPath $newFfmpeg.FullName  -Destination $FfmpegExe  -Force
                 Move-Item -LiteralPath $newFfprobe.FullName -Destination $FfprobeExe -Force
@@ -645,8 +670,8 @@ function Invoke-Aria2InstallUpdate($state, [string]$BannerLabel = '组件部署'
     $newExe = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'aria2c.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     $ok = $false
     if ($newExe) {
-        $verLine = (& $newExe.FullName --version 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $verLine -match 'aria2\s+version\s+([^\s]+)') {
+        $probe = Invoke-ExeFirstLine $newExe.FullName @('--version')
+        if ($probe.ExitCode -eq 0 -and $probe.FirstLine -match 'aria2\s+version\s+([^\s]+)') {
             try {
                 Move-Item -LiteralPath $newExe.FullName -Destination $Aria2Exe -Force
                 $script:Aria2LocalVer = $Matches[1].Trim()
@@ -747,8 +772,9 @@ function Start-BackgroundMaintenance($state, [bool]$skipYtDlpCheck = $false) {
     if (-not (Get-Command 'curl.exe' -ErrorAction SilentlyContinue)) { return }
 
     $biliCookie = if ($state.CookieMode -eq 'file') { Resolve-CookieFile 'Bilibili' } else { $null }
+    $effBgProxy = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy.Trim() } else { Get-SystemProxyAddress }
     $cfg = @{
-        Proxy        = [string]$state.Proxy
+        Proxy        = $effBgProxy
         AppRepo      = $AppRepo
         CheckYtDlp   = ([bool]$state.AutoUpdate -and -not $skipYtDlpCheck -and -not [string]::IsNullOrWhiteSpace($script:YtDlpLocalVer))
         CheckDeno    = ((-not [string]::IsNullOrWhiteSpace($script:DenoLocalVer)) -and (Test-CheckIntervalDue $state.DenoLastCheck 7))
@@ -1646,10 +1672,8 @@ function Parse-SrtFile([string]$srtPath) {
 }
 
 function Get-VideoDimensions([string]$videoPath) {
-    try {
-        $dim = (& $FfprobeExe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x $videoPath 2>$null | Select-Object -First 1).Trim()
-        if ($dim -match '^(\d+)x(\d+)$') { return [PSCustomObject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] } }
-    } catch {}
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', $videoPath)
+    if ($r.FirstLine -match '^(\d+)x(\d+)$') { return [PSCustomObject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] } }
     return [PSCustomObject]@{ Width = 1920; Height = 1080 }
 }
 
@@ -1889,9 +1913,8 @@ function Get-AvailableEncoders {
 }
 
 function Get-AudioCodecName([string]$videoPath) {
-    try {
-        return (& $FfprobeExe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 $videoPath 2>$null | Select-Object -First 1).Trim().ToLowerInvariant()
-    } catch { return '' }
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', $videoPath)
+    return $r.FirstLine.ToLowerInvariant()
 }
 
 function Get-EncoderFfmpegArgs([string]$encoderId, [int]$qualityTier, [switch]$SingleEngineWorker) {
@@ -2723,13 +2746,11 @@ function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$pref
 }
 
 function Get-VideoDurationSeconds([string]$videoPath) {
-    try {
-        $d = (& $FfprobeExe -v error -show_entries format=duration -of csv=p=0 $videoPath 2>$null | Select-Object -First 1).Trim()
-        $val = 0.0
-        if ([double]::TryParse($d, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and $val -gt 0) {
-            return $val
-        }
-    } catch {}
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', $videoPath)
+    $val = 0.0
+    if ([double]::TryParse($r.FirstLine, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and $val -gt 0) {
+        return $val
+    }
     return 0.0
 }
 

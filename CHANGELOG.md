@@ -17,7 +17,7 @@
   - 仅在用户主动预约更新或上次后台已发现 `yt-dlp` 新版时才在下次启动前安全升级。
 - **新增 `aria2c` 周期更新检测与预约管理**：纳入每月后台静默检测（`[U] 更新管理` 支持 `[4]` 预约下次启动更新或一键安装、`[5]` 一次性手动检测 Deno / FFmpeg / aria2c 全部组件）。
 - **新增全链路「纯视频模式（无音频）」（v1.5.0 热修）**：单视频快捷菜单 `[6]`、批量快捷菜单 `[6]`、单视频工作台「仅选纯视频(无声)」、批量工作台预设与逐条选轨弹窗全线支持；DASH 站直下纯视频轨省流量，混合流站点自动无损剥离音轨（`ffmpeg -c:v copy -an`），并兼容无声原片直接压制字幕。
-- **深度审计与稳定性修复（v1.5.0 热修）**：升级为语义版本号比较（`Test-RemoteVersionNewer`，避免本地新版误报旧版为更新）、修复批量工作台仅勾 1 个视频时 `SubEnabled` 的 PowerShell 5.1 单元素 `.Count` 解包隐患、修复多 P 纯视频模式回退规则与无声原片字幕压制参数。
+- **深度审计与稳定性修复（v1.5.0 热修）**：升级为语义版本号比较（`Test-RemoteVersionNewer`，避免本地新版误报旧版为更新）、修复批量工作台仅勾 1 个视频时 `SubEnabled` 的 PowerShell 5.1 单元素 `.Count` 解包隐患、修复多 P 纯视频模式回退规则与无声原片字幕压制参数；**彻底修复全新 Windows 电脑首次部署 100% 后报“校验未通过”的致命缺陷**（将临时文件名 `yt-dlp.exe.new` 改为可执行 `_tmp_yt-dlp.exe`，全面改用 `Invoke-ExeFirstLine` 消除 PowerShell 5.1 管道 `Select-Object -First 1` 导致的 `ExitCode=-1`，并让 `curl.exe` 自动跟随 Windows 系统代理）。
 - **新增 Linux 完整版与 Debian `.deb` 安装包（`video-downloader_1.5.0_all.deb`）**：纯 Python 3 零第三方依赖，支持 Debian / Ubuntu / Mint / Kali（x86_64 & ARM64 `Architecture: all`），具备秒开后台异步检测、纯视频无声模式、按站点智能分流、零重叠双语 ASS 合并、NVIDIA NVENC / Intel-AMD VAAPI 硬件加速、Tkinter 图形工作台 + SSH 终端双模及 `.desktop` 原链快捷方式。
 
 ## [v1.4.2] - 2026-12-25
