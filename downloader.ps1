@@ -974,14 +974,20 @@ function Parse-MediaFormats($infoJson) {
         $abr = if ($f.abr) { [double]$f.abr } elseif ($f.tbr -and $vcodec -eq 'none') { [double]$f.tbr } else { 0 }
         $tbr = if ($f.tbr) { [double]$f.tbr } else { $vbr + $abr }
         $fps = if ($f.fps) { [int][Math]::Round([double]$f.fps) } else { 0 }
+        $proto = if ($f.protocol) { ([string]$f.protocol).ToLowerInvariant() } else { '' }
+        $isHls = ($proto -like 'm3u8*')
 
         if ($vcodec -ne 'none') {
             $res = Get-ResolutionLabel $f.width $f.height
             $vc  = Get-VideoCodecInfo $vcodec
             $hasAudio = ($acodec -ne 'none')
+            $desc = if ($hasAudio) { "$($vc.Desc) [已含音频]" } else { $vc.Desc }
+            if ($isHls) { $desc = "$desc [HLS分片·较慢]" }
             $videoItems.Add([PSCustomObject]@{
                 FormatId     = [string]$f.format_id
                 Ext          = $ext
+                Protocol     = $proto
+                IsHls        = $isHls
                 QualityRank  = $res.Rank
                 ResLabel     = $res.Label
                 ResDetail    = $res.Detail
@@ -989,22 +995,25 @@ function Parse-MediaFormats($infoJson) {
                 CodecFamily  = $vc.Family
                 CodecShort   = $vc.Short
                 CodecRaw     = $vcodec
-                CodecDesc    = if ($hasAudio) { "$($vc.Desc) [已含音频]" } else { $vc.Desc }
+                CodecDesc    = $desc
                 BitrateKbps  = [int][Math]::Round($tbr)
                 SizeBytes    = $sizeBytes
-                SizeText     = Format-FileSize $sizeBytes
+                SizeText     = if ($isHls -and $sizeBytes -gt 0) { "约 $(Format-FileSize $sizeBytes)" } else { Format-FileSize $sizeBytes }
                 HasAudio     = $hasAudio
                 TierTag      = ''
                 DynamicRange = if ($f.dynamic_range -and $f.dynamic_range -ne 'SDR') { [string]$f.dynamic_range } else { '' }
             })
         } elseif ($acodec -ne 'none') {
             $ac = Get-AudioCodecInfo $acodec $ext
+            $aDesc = if ($isHls) { "$($ac.Desc) [HLS分片·较慢]" } else { $ac.Desc }
             $audioItems.Add([PSCustomObject]@{
                 FormatId    = [string]$f.format_id
                 Ext         = $ext
+                Protocol    = $proto
+                IsHls       = $isHls
                 CodecShort  = $ac.Short
                 CodecRaw    = $acodec
-                CodecDesc   = $ac.Desc
+                CodecDesc   = $aDesc
                 BitrateKbps = [int][Math]::Round($(if ($abr -gt 0) { $abr } else { $tbr }))
                 SizeBytes   = $sizeBytes
                 SizeText    = Format-FileSize $sizeBytes
@@ -1013,7 +1022,8 @@ function Parse-MediaFormats($infoJson) {
         }
     }
 
-    foreach ($g in ($videoItems | Group-Object { "$($_.QualityRank)|$($_.CodecFamily)" })) {
+    # Only compare non-HLS direct streams when assigning [高码率] badge (YouTube m3u8 reports inflated peak bandwidth!)
+    foreach ($g in ($videoItems | Where-Object { -not $_.IsHls } | Group-Object { "$($_.QualityRank)|$($_.CodecFamily)" })) {
         if ($g.Count -ge 2) {
             $sorted = $g.Group | Sort-Object BitrateKbps -Descending
             if ($sorted[1].BitrateKbps -gt 0 -and ($sorted[0].BitrateKbps / $sorted[1].BitrateKbps) -ge 1.35) {
@@ -1031,13 +1041,16 @@ function Parse-MediaFormats($infoJson) {
     }
 
     $codecRank = @{ 'H264' = 3; 'H265' = 2; 'VP9' = 2; 'AV1' = 1 }
+    # Prefer direct HTTPS streams over segmented HLS (m3u8) at the same resolution so downloads run at full line speed
     $sortedVideos = @($videoItems | Sort-Object `
         @{ Expression = { $_.QualityRank }; Descending = $true }, `
+        @{ Expression = { if ($_.IsHls) { 0 } else { 1 } }; Descending = $true }, `
         @{ Expression = { if ($_.TierTag) { 1 } else { 0 } }; Descending = $true }, `
         @{ Expression = { $_.BitrateKbps }; Descending = $true }, `
         @{ Expression = { if ($codecRank.ContainsKey($_.CodecFamily)) { $codecRank[$_.CodecFamily] } else { 0 } }; Descending = $true })
 
     $sortedAudios = @($audioItems | Sort-Object `
+        @{ Expression = { if ($_.IsHls) { 0 } else { 1 } }; Descending = $true }, `
         @{ Expression = { if ($_.CodecShort -eq 'FLAC') { 3 } elseif ($_.CodecShort -eq 'Dolby') { 2 } else { 1 } }; Descending = $true }, `
         @{ Expression = { $_.BitrateKbps }; Descending = $true }, `
         @{ Expression = { $_.SizeBytes }; Descending = $true })
@@ -2019,10 +2032,12 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
 function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [string]$url = '', [object]$overrideSiteSubfolder = $null) {
     $effectiveDir = Get-EffectiveDownloadDir -site $site -state $state -url $url -overrideSiteSubfolder $overrideSiteSubfolder
     $argsList = [System.Collections.Generic.List[string]]::new()
-    $argsList.Add('--encoding');        $argsList.Add('utf-8')
-    $argsList.Add('--ffmpeg-location'); $argsList.Add($BaseDir)
+    $argsList.Add('--encoding');           $argsList.Add('utf-8')
+    $argsList.Add('--ffmpeg-location');    $argsList.Add($BaseDir)
     $argsList.Add('--embed-metadata')
-    $argsList.Add('-P');                $argsList.Add($effectiveDir)
+    $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
+    $argsList.Add('-S');                   $argsList.Add('res,fps,proto:https')
+    $argsList.Add('-P');                   $argsList.Add($effectiveDir)
     if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $argsList.Add('--proxy'); $argsList.Add($state.Proxy) }
 
     $tempCookie = $null; $cookieLabel = '无'
@@ -3304,12 +3319,14 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
 
                 $argsList = [System.Collections.Generic.List[string]]::new()
                 $argsList.AddRange([string[]]@(
-                    '--newline', '--color', 'never', '--concurrent-fragments', '4', '--progress-delta', '0.25',
+                    '--newline', '--color', 'never', '--progress-delta', '0.25',
                     '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress.status)s|%(progress._speed_str)s|%(info.vcodec)s|%(info.acodec)s',
                     '--progress-template', 'postprocess:@@POST@@|%(progress.postprocessor)s|%(progress.status)s',
                     '--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $wRec
                 ))
                 $argsList.AddRange($wCtx.BaseArgs)
+                # Override BaseArgs's -N 8 down to 4 per worker (2 workers x 4 = 8 total) to prevent site rate-limiting
+                $argsList.AddRange([string[]]@('--concurrent-fragments', '4'))
                 if ($t.ExtraArgs) { $argsList.AddRange([string[]]$t.ExtraArgs) }
                 $argsList.Add($t.Url)
 
@@ -3827,7 +3844,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         $v = $parsed.Videos[$i]
         $ri = $gridV.Rows.Add(($i -eq 0), $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $v.BitrateText, $v.FormatId)
         $gridV.Rows[$ri].Tag = $v
-        $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($v.RawVCodec) | 封装: $($v.Ext)"
+        $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($v.CodecRaw) | 协议: $($v.Protocol) | 封装: $($v.Ext)"
     }
     $grpV.Controls.Add($gridV)
 
@@ -3847,7 +3864,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         $tagA = if ($i -eq 0) { "[最高音质] $($a.CodecDesc)" } else { $a.CodecDesc }
         $ri = $gridA.Rows.Add(($i -eq 0), $tagA, $a.Ext, $a.SizeText, $a.BitrateText, $a.FormatId)
         $gridA.Rows[$ri].Tag = $a
-        $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "原始编码: $($a.RawACodec)"
+        $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "原始编码: $($a.CodecRaw) | 协议: $($a.Protocol)"
     }
     $grpA.Controls.Add($gridA)
 
