@@ -6,31 +6,33 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.3.2 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.4.0 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
-$AppVersion         = 'v1.3.2'
+$AppVersion         = 'v1.4.0'
 $AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
 $DenoExe            = Join-Path $BaseDir 'deno.exe'
 $FfmpegExe          = Join-Path $BaseDir 'ffmpeg.exe'
 $FfprobeExe         = Join-Path $BaseDir 'ffprobe.exe'
+$Aria2Exe           = Join-Path $BaseDir 'aria2c.exe'
 $IconFile           = Join-Path $BaseDir 'app.ico'
 $ConfFile           = Join-Path $BaseDir 'yt-dlp.conf'
 $StateFile          = Join-Path $BaseDir 'launcher.json'
 $DefaultDownloadDir = Join-Path $BaseDir 'Downloads'
 
-# Prepend BaseDir to PATH so portable ffmpeg/ffprobe/deno always resolve cleanly
+# Prepend BaseDir to PATH so portable ffmpeg/ffprobe/deno/aria2c always resolve cleanly
 $env:PATH = "$BaseDir;$env:PATH"
 $env:PYTHONUNBUFFERED = '1'
 
 $script:VersionStatus     = ''
 $script:DenoLocalVer      = ''
 $script:FfmpegLocalVer    = ''
+$script:Aria2LocalVer     = ''
 $script:BiliAccount       = $null
 $script:YtCookieStatus    = $null
 $script:AvailableEncoders = $null
@@ -66,6 +68,7 @@ function Load-LauncherState {
         PreferredEncoder       = ''          # '' (auto best) | 'hevc_nvenc_dual' | 'hevc_nvenc' | 'h264_nvenc' | 'libx264' | ...
         SiteSubfolder          = $true       # Auto-organize downloads into platform subfolders (Bilibili / YouTube / ...)
         SaveUrlShortcut        = $true       # Save matching .url web shortcut alongside every downloaded/burned media file
+        UseAria2               = $true       # Enable aria2c multi-connection acceleration for HTTP/HTTPS streams
         GuideShown             = $hasExisting
         DenoLastCheck          = ''
         DenoAvailableVersion   = ''
@@ -82,7 +85,7 @@ function Load-LauncherState {
                     $state.$prop = [string]$loaded.$prop
                 }
             }
-            foreach ($prop in @('AutoUpdate', 'SiteSubfolder', 'SaveUrlShortcut', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate')) {
+            foreach ($prop in @('AutoUpdate', 'SiteSubfolder', 'SaveUrlShortcut', 'UseAria2', 'GuideShown', 'DenoPendingUpdate', 'FfmpegPendingUpdate')) {
                 if ($null -ne $loaded.$prop) { $state.$prop = [bool]$loaded.$prop }
             }
         } catch {}
@@ -319,6 +322,15 @@ function Get-LocalFfmpegVersion {
     return ''
 }
 
+function Get-LocalAria2Version {
+    if (-not (Test-Path -LiteralPath $Aria2Exe)) { return '' }
+    try {
+        $line = (& $Aria2Exe --version 2>$null | Select-Object -First 1)
+        if ($line -match 'aria2\s+version\s+([^\s]+)') { return $Matches[1].Trim() }
+    } catch {}
+    return ''
+}
+
 function Expand-PortableZip([string]$zipPath, [string]$destDir) {
     if (Test-Path -LiteralPath $destDir) { Remove-Item -LiteralPath $destDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $destDir -Force | Out-Null
@@ -528,10 +540,50 @@ function Invoke-FfmpegInstallUpdate($state, [string]$BannerLabel = '预约更新
     Start-Sleep -Milliseconds 800
 }
 
+function Invoke-Aria2InstallUpdate($state, [string]$BannerLabel = '组件部署') {
+    Write-Host "`n[$BannerLabel] 正在下载并部署 aria2c 多线程加速引擎（约 2.4MB）..." -ForegroundColor Yellow
+    $ver = '1.37.0'
+    if (Get-Command 'curl.exe' -ErrorAction SilentlyContinue) {
+        $cArgs = New-CurlArgs $state @('-sI', '-L', '--max-time', '6', '-o', 'NUL', '-w', '%{url_effective}', 'https://github.com/aria2/aria2/releases/latest')
+        $effUrl = (& curl.exe @cArgs 2>$null) -join ''
+        if ($effUrl -match '/releases/tag/release-([0-9\.]+)$') { $ver = $Matches[1].Trim() }
+    }
+    $dlUrl  = "https://github.com/aria2/aria2/releases/download/release-$ver/aria2-$ver-win-64bit-build1.zip"
+    $tmpZip = Join-Path $BaseDir '_tmp_aria2.zip'
+    $tmpDir = Join-Path $BaseDir '_tmp_aria2'
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    if (-not (Invoke-GitHubDownload $state $dlUrl $tmpZip 10)) {
+        if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        Write-Host "[提示] aria2c 下载失败，将自动使用 yt-dlp 原生 10M 分块模式（稍后可在 [U] 中补充安装）。" -ForegroundColor Yellow
+        return $false
+    }
+    [void](Expand-PortableZip $tmpZip $tmpDir)
+    $newExe = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'aria2c.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $ok = $false
+    if ($newExe) {
+        $verLine = (& $newExe.FullName --version 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $verLine -match 'aria2\s+version\s+([^\s]+)') {
+            try {
+                Move-Item -LiteralPath $newExe.FullName -Destination $Aria2Exe -Force
+                $script:Aria2LocalVer = $Matches[1].Trim()
+                Write-Host "[完成] aria2c $($script:Aria2LocalVer) 已就绪（已启用多线程下载加速）！" -ForegroundColor Green
+                $ok = $true
+            } catch { Write-Host "[失败] 替换 aria2c.exe 失败: $_" -ForegroundColor Red }
+        }
+    }
+    if (-not $ok) { Write-Host "[失败] aria2c 校验未通过。" -ForegroundColor Red }
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    return $ok
+}
+
 function Initialize-MissingDependencies($state) {
     $needYtDlp  = -not (Test-Path -LiteralPath $YtDlpExe)
     $needDeno   = -not (Test-Path -LiteralPath $DenoExe)
     $needFfmpeg = (-not (Test-Path -LiteralPath $FfmpegExe)) -or (-not (Test-Path -LiteralPath $FfprobeExe))
+    $needAria2  = -not (Test-Path -LiteralPath $Aria2Exe)
     if (-not ($needYtDlp -or $needDeno -or $needFfmpeg)) { return $false }
 
     if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
@@ -544,6 +596,7 @@ function Initialize-MissingDependencies($state) {
     if ($needYtDlp)  { Write-Host "    - yt-dlp.exe (视频下载核心，约 23 MB)" -ForegroundColor White }
     if ($needDeno)   { Write-Host "    - deno.exe   (YouTube 解析加速组件，约 42 MB)" -ForegroundColor White }
     if ($needFfmpeg) { Write-Host "    - FFmpeg     (高清音视频合并与字幕压制工具，约 200 MB)" -ForegroundColor White }
+    if ($needAria2)  { Write-Host "    - aria2c.exe (多线程下载加速引擎，约 2.4 MB)" -ForegroundColor White }
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 
     $sysProxy = Get-SystemProxyAddress
@@ -573,6 +626,7 @@ function Initialize-MissingDependencies($state) {
     }
     if ($needDeno)   { Invoke-DenoInstallUpdate   -state $state -BannerLabel '首次部署' }
     if ($needFfmpeg) { Invoke-FfmpegInstallUpdate -state $state -BannerLabel '首次部署' }
+    if ($needAria2)  { [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '首次部署') }
     if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
 
     Write-Host "`n自动部署完成！接下来进入极速上手引导..." -ForegroundColor Green
@@ -593,7 +647,11 @@ function Get-ComponentStatusLine($state) {
             elseif ($state.FfmpegAvailableVersion) { "FFmpeg $d [发现新版 $(Format-CompactDate $state.FfmpegAvailableVersion)]" }
             else                                   { "FFmpeg $d (最新)" }
         }
-    return "$denoPart  |  $ffPart"
+
+    $ariaPart = if (-not $script:Aria2LocalVer) { 'aria2c 未安装' }
+        elseif ($state.UseAria2)                { "aria2c $($script:Aria2LocalVer) (多线程开)" }
+        else                                    { "aria2c $($script:Aria2LocalVer) (已关)" }
+    return "$denoPart  |  $ffPart  |  $ariaPart"
 }
 
 # ============================================================================
@@ -2031,16 +2089,39 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
 # ============================================================================
 # 8. Download Execution Engine (Protected Cookie Copy + Unified Studio Runner)
 # ============================================================================
-function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [string]$url = '', [object]$overrideSiteSubfolder = $null) {
+function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [string]$url = '', [object]$overrideSiteSubfolder = $null, [int]$aria2Connections = 0) {
     $effectiveDir = Get-EffectiveDownloadDir -site $site -state $state -url $url -overrideSiteSubfolder $overrideSiteSubfolder
     $argsList = [System.Collections.Generic.List[string]]::new()
     $argsList.Add('--encoding');           $argsList.Add('utf-8')
     $argsList.Add('--ffmpeg-location');    $argsList.Add($BaseDir)
     $argsList.Add('--embed-metadata')
     $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
+    $argsList.Add('--http-chunk-size');    $argsList.Add('10M')
     $argsList.Add('-S');                   $argsList.Add('res,fps,proto:https')
     $argsList.Add('-P');                   $argsList.Add($effectiveDir)
-    if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $argsList.Add('--proxy'); $argsList.Add($state.Proxy) }
+
+    $manualProxy = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy.Trim() } else { '' }
+    if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
+
+    $aria2Active = $false; $aria2Conn = 0; $aria2Note = 'yt-dlp 原生 10M 分块'
+    if ($state.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
+        $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
+        $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
+        if ($effProxy -match '(?i)^socks') {
+            $aria2Note = 'yt-dlp 原生 10M 分块（SOCKS 代理自动回退）'
+        } else {
+            $aria2Conn = if ($aria2Connections -gt 0) { $aria2Connections } elseif ($site -eq 'Bilibili') { 4 } else { 8 }
+            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            if (-not $manualProxy -and $sysProxy) {
+                $aria2Opts += " --all-proxy=$sysProxy"
+            }
+            $argsList.Add('--downloader');      $argsList.Add('http:aria2c')
+            $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
+            $argsList.Add('--downloader-args'); $argsList.Add("aria2c:$aria2Opts")
+            $aria2Active = $true
+            $aria2Note   = "aria2c 多线程加速 ($aria2Conn 线程) + 10M 分块"
+        }
+    }
 
     $tempCookie = $null; $cookieLabel = '无'
     if ($state.CookieMode -eq 'browser') {
@@ -2056,7 +2137,15 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [st
             $cookieLabel = Split-Path -Leaf $srcCookie
         }
     }
-    return [PSCustomObject]@{ BaseArgs = $argsList; TempCookie = $tempCookie; CookieLabel = $cookieLabel; EffectiveDownloadDir = $effectiveDir }
+    return [PSCustomObject]@{
+        BaseArgs             = $argsList
+        TempCookie           = $tempCookie
+        CookieLabel          = $cookieLabel
+        EffectiveDownloadDir = $effectiveDir
+        Aria2Active          = $aria2Active
+        Aria2Connections     = $aria2Conn
+        Aria2Note            = $aria2Note
+    }
 }
 
 function Dispose-YtDlpContext($ctx) {
@@ -2135,8 +2224,8 @@ function Read-LogDelta([string]$path, $cursor, [switch]$FlushTail) {
                     $chars = New-Object char[] $cc
                     [void]$cursor.Decoder.GetChars($buf, 0, $n, $chars, 0, [bool]$FlushTail)
                     $chunk = $cursor.Pending + ([string]::new($chars))
-                    $parts = $chunk -split "`r?`n"
-                    if ($chunk.EndsWith("`n") -or $FlushTail) {
+                    $parts = $chunk -split "`r`n|`r|`n"
+                    if ($chunk.EndsWith("`n") -or $chunk.EndsWith("`r") -or $FlushTail) {
                         $cursor.Pending = ''
                         foreach ($p in $parts) { if ($p.Length -gt 0) { $lines.Add($p) } }
                     } else {
@@ -2166,7 +2255,7 @@ function Clear-PartialDownloadFiles([string[]]$dirs, [DateTime]$sinceTime) {
         foreach ($f in (Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue)) {
             if ($f.LastWriteTime -lt $cutoff) { continue }
             $n = $f.Name
-            if ($n -match '(?i)(\.part(-Frag\d+)?|\.ytdl|\.temp\.[a-z0-9]+|\.f\d+\.(mp4|m4a|webm|mkv|mp3|opus|ts))$') {
+            if ($n -match '(?i)(\.part(-Frag\d+)?|\.aria2|\.ytdl|\.temp\.[a-z0-9]+|\.f\d+\.(mp4|m4a|webm|mkv|mp3|opus|ts))$') {
                 $found.Add($f)
             }
         }
@@ -2271,6 +2360,49 @@ function Set-TerminalProgressState([int]$stateCode, [int]$percent, [string]$titl
     }
 }
 
+function Get-ConsoleDisplayWidth([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return 0 }
+    $w = 0
+    foreach ($ch in $text.ToCharArray()) {
+        $c = [int]$ch
+        if ($c -ge 0x1100 -and (
+            $c -le 0x115F -or $c -eq 0x2329 -or $c -eq 0x232A -or
+            ($c -ge 0x2E80 -and $c -le 0xA4CF -and $c -ne 0x303F) -or
+            ($c -ge 0xAC00 -and $c -le 0xD7A3) -or
+            ($c -ge 0xF900 -and $c -le 0xFAFF) -or
+            ($c -ge 0xFE10 -and $c -le 0xFE6F) -or
+            ($c -ge 0xFF00 -and $c -le 0xFF60) -or
+            ($c -ge 0xFFE0 -and $c -le 0xFFE6)
+        )) { $w += 2 } else { $w += 1 }
+    }
+    return $w
+}
+
+function Limit-ConsoleDisplayText([string]$text, [int]$maxCols) {
+    if ([string]::IsNullOrEmpty($text) -or $maxCols -le 0) { return '' }
+    if ((Get-ConsoleDisplayWidth $text) -le $maxCols) { return $text }
+    $sb = [System.Text.StringBuilder]::new()
+    $w = 0
+    $limit = [Math]::Max(1, $maxCols - 3)
+    foreach ($ch in $text.ToCharArray()) {
+        $c = [int]$ch
+        $cw = if ($c -ge 0x1100 -and (
+            $c -le 0x115F -or $c -eq 0x2329 -or $c -eq 0x232A -or
+            ($c -ge 0x2E80 -and $c -le 0xA4CF -and $c -ne 0x303F) -or
+            ($c -ge 0xAC00 -and $c -le 0xD7A3) -or
+            ($c -ge 0xF900 -and $c -le 0xFAFF) -or
+            ($c -ge 0xFE10 -and $c -le 0xFE6F) -or
+            ($c -ge 0xFF00 -and $c -le 0xFF60) -or
+            ($c -ge 0xFFE0 -and $c -le 0xFFE6)
+        )) { 2 } else { 1 }
+        if (($w + $cw) -gt $limit) { break }
+        [void]$sb.Append($ch)
+        $w += $cw
+    }
+    if ($maxCols -ge 4) { [void]$sb.Append('...') }
+    return $sb.ToString()
+}
+
 function Write-InlineProgressBar([string]$label, [double]$percent, [string]$detailText, [switch]$Completed) {
     $pct = [Math]::Max(0.0, [Math]::Min(100.0, $percent))
     if ([Console]::IsOutputRedirected) {
@@ -2278,7 +2410,7 @@ function Write-InlineProgressBar([string]$label, [double]$percent, [string]$deta
         return
     }
     $winW = 100
-    try { $winW = [Console]::WindowWidth } catch {}
+    try { $winW = [Math]::Max(40, [Console]::WindowWidth) } catch {}
     $barLen = if ($winW -ge 96) { 20 } elseif ($winW -ge 76) { 14 } else { 10 }
     $filled = [int][Math]::Round(($pct / 100.0) * $barLen)
     $filled = [Math]::Max(0, [Math]::Min($barLen, $filled))
@@ -2287,6 +2419,11 @@ function Write-InlineProgressBar([string]$label, [double]$percent, [string]$deta
     $barFilled = [string]::new([char]0x2588, $filled)
     $barEmpty  = [string]::new([char]0x2591, $empty)
     $pctStr    = ('{0,5:F1}%' -f $pct)
+
+    $prefixCols    = (Get-ConsoleDisplayWidth "[$label] ") + $barLen + 3 + $pctStr.Length + 3
+    $maxDetailCols = [Math]::Max(8, ($winW - 1) - $prefixCols)
+    $detailOut     = Limit-ConsoleDisplayText $detailText $maxDetailCols
+    $curCols       = $prefixCols + (Get-ConsoleDisplayWidth $detailOut)
 
     $origColor = [Console]::ForegroundColor
     try {
@@ -2303,15 +2440,18 @@ function Write-InlineProgressBar([string]$label, [double]$percent, [string]$deta
         [Console]::ForegroundColor = [ConsoleColor]::White
         [Console]::Write($pctStr)
         [Console]::ForegroundColor = [ConsoleColor]::Gray
-        [Console]::Write(" | $detailText")
+        [Console]::Write(" | $detailOut")
         if ($env:WT_SESSION) {
             [Console]::Write("$([char]27)[K")
         } else {
-            $curLen = $label.Length + $barLen + $pctStr.Length + $detailText.Length + 12
-            $padCnt = [Math]::Max(4, ($script:LastBarLen - $curLen) + 2)
-            $script:LastBarLen = $curLen
-            [Console]::Write((' ' * [Math]::Min(40, $padCnt)))
+            if ($script:LastBarLen -gt $curCols) {
+                $padCnt = [Math]::Min(($winW - 1) - $curCols, $script:LastBarLen - $curCols)
+                if ($padCnt -gt 0) {
+                    [Console]::Write((' ' * $padCnt) + ("`b" * $padCnt))
+                }
+            }
         }
+        $script:LastBarLen = $curCols
         if ($Completed) { $script:LastBarLen = 0; [Console]::WriteLine() }
     } finally {
         [Console]::ForegroundColor = $origColor
@@ -2323,8 +2463,10 @@ function Clear-InlineProgressLine {
     if ($env:WT_SESSION) {
         [Console]::Write("`r$([char]27)[K")
     } else {
-        $w = [Math]::Max(80, $script:LastBarLen + 8)
-        [Console]::Write("`r" + (' ' * [Math]::Min(160, $w)) + "`r")
+        $winW = 100
+        try { $winW = [Math]::Max(40, [Console]::WindowWidth) } catch {}
+        $w = [Math]::Min($winW - 1, [Math]::Max(1, $script:LastBarLen + 2))
+        [Console]::Write("`r" + (' ' * $w) + "`r")
     }
     $script:LastBarLen = 0
 }
@@ -2351,13 +2493,18 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
     $outCur  = New-LogCursor
     $errCur  = New-LogCursor
 
-    $barActive      = $false
-    $lastSpeed      = ''
-    $lastEta        = ''
-    $lastSpeedTime  = [DateTime]::MinValue
-    $lastTitleTick  = [DateTime]::MinValue
-    $lastRedirected = -25
-    $proc           = $null
+    $pState = @{
+        BarActive      = $false
+        IsAria2        = $false
+        StreamTag      = ''
+        LastSize       = ''
+        LastSpeed      = ''
+        LastEta        = ''
+        LastSpeedTime  = [DateTime]::MinValue
+        LastTitleTick  = [DateTime]::MinValue
+        LastRedirected = -25
+    }
+    $proc = $null
 
     $handleLine = {
         param([string]$line)
@@ -2372,9 +2519,11 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
                 $vcStr   = if ($parts.Count -ge 6) { $parts[5].Trim().ToLowerInvariant() } else { '' }
                 $acStr   = if ($parts.Count -ge 7) { $parts[6].Trim().ToLowerInvariant() } else { '' }
 
-                $streamTag = ''
+                $streamTag = $pState.StreamTag
                 if ($vcStr -and $vcStr -notin @('none', 'na') -and ($acStr -in @('', 'none', 'na'))) { $streamTag = '·视频' }
                 elseif ($acStr -and $acStr -notin @('none', 'na') -and ($vcStr -in @('', 'none', 'na'))) { $streamTag = '·音轨' }
+                $pState.StreamTag = $streamTag
+                $pState.IsAria2   = $false
                 $curLabel = "$barLabel$streamTag"
 
                 $pct = 0.0
@@ -2382,32 +2531,32 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
                 $now = [DateTime]::UtcNow
 
                 if ($spdStr -and $spdStr -notmatch '(?i)Unknown|NA') {
-                    $lastSpeed = $spdStr; $lastSpeedTime = $now
-                } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
-                    $lastSpeed = '缓冲中...'
+                    $pState.LastSpeed = $spdStr; $pState.LastSpeedTime = $now
+                } elseif ($pState.LastSpeedTime -ne [DateTime]::MinValue -and ($now - $pState.LastSpeedTime).TotalSeconds -gt 3.0) {
+                    $pState.LastSpeed = '缓冲中...'
                 }
                 if ($etaStr -and $etaStr -notmatch '(?i)Unknown|NA') {
-                    $lastEta = $etaStr
-                } elseif (($now - $lastSpeedTime).TotalSeconds -gt 3.0) {
-                    $lastEta = '--:--'
+                    $pState.LastEta = $etaStr
+                } elseif ($pState.LastSpeedTime -ne [DateTime]::MinValue -and ($now - $pState.LastSpeedTime).TotalSeconds -gt 3.0) {
+                    $pState.LastEta = '--:--'
                 }
 
-                $dispSize  = if ($sizeStr -and $sizeStr -notmatch '(?i)Unknown|NA') { $sizeStr } else { '计算中' }
-                $dispSpeed = if ($lastSpeed) { $lastSpeed } else { '连接中...' }
-                $dispEta   = if ($pct -ge 100.0) { '完成' } elseif ($lastEta) { "剩余 $lastEta" } else { '剩余 --:--' }
+                $dispSize  = if ($sizeStr -and $sizeStr -notmatch '(?i)Unknown|NA') { $pState.LastSize = $sizeStr; $sizeStr } else { '计算中' }
+                $dispSpeed = if ($pState.LastSpeed) { $pState.LastSpeed } else { '连接中...' }
+                $dispEta   = if ($pct -ge 100.0) { '完成' } elseif ($pState.LastEta) { "剩余 $($pState.LastEta)" } else { '剩余 --:--' }
                 $detail    = "$dispSize | $dispSpeed | $dispEta | Esc急停"
 
                 if ([Console]::IsOutputRedirected) {
                     $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
-                    if ($bucket -gt $lastRedirected -or $pct -ge 100.0) {
-                        $lastRedirected = $bucket
+                    if ($bucket -gt $pState.LastRedirected -or $pct -ge 100.0) {
+                        $pState.LastRedirected = $bucket
                         Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
                     }
                 } else {
-                    $barActive = $true
+                    $pState.BarActive = $true
                     Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
-                    if (($now - $lastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
-                        $lastTitleTick = $now
+                    if (($now - $pState.LastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
+                        $pState.LastTitleTick = $now
                         Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}%] {1}" -f $pct, $origTitle)
                     }
                 }
@@ -2415,15 +2564,82 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
             return
         }
 
-        if ($barActive) {
-            if (-not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
-            $barActive = $false
-            $lastSpeed = ''; $lastEta = ''; $lastSpeedTime = [DateTime]::MinValue; $lastRedirected = -25
+        if ($line -match '^\s*\[#[0-9a-fA-F]+\s+([0-9\.]+[A-Za-z]+)/([0-9\.]+[A-Za-z]+)(?:\((\d+)%\))?(?:\s+CN:(\d+))?(?:\s+DL:([0-9\.]+[A-Za-z]+))?(?:\s+ETA:([^\s\]]+))?') {
+            $totalStr = $Matches[2]
+            $pctStr   = $Matches[3]
+            $cnStr    = $Matches[4]
+            $dlStr    = $Matches[5]
+            $etaStr   = $Matches[6]
+
+            $pct = 0.0
+            if ($pctStr) { [void][double]::TryParse($pctStr, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pct) }
+            $now = [DateTime]::UtcNow
+            $pState.IsAria2 = $true
+
+            if ($dlStr -and $dlStr -ne '0B') {
+                $pState.LastSpeed = "$dlStr/s"; $pState.LastSpeedTime = $now
+            } elseif ($pState.LastSpeedTime -ne [DateTime]::MinValue -and ($now - $pState.LastSpeedTime).TotalSeconds -gt 3.0) {
+                $pState.LastSpeed = '缓冲中...'
+            }
+            if ($etaStr) { $pState.LastEta = $etaStr }
+            elseif ($pct -ge 95.0) { $pState.LastEta = '' }
+
+            $curLabel  = "$barLabel$($pState.StreamTag)"
+            $dispSize  = if ($totalStr -and $totalStr -ne '0B') { $pState.LastSize = $totalStr; $totalStr } else { '计算中' }
+            $cnTag     = if ($cnStr -and ([int]$cnStr -gt 1)) { " ($($cnStr)连)" } else { '' }
+            $dispSpeed = if ($pState.LastSpeed) { "$($pState.LastSpeed)$cnTag" } else { '连接中...' }
+            $dispEta   = if ($pct -ge 100.0) { '完成' } elseif ($pState.LastEta) { "剩余 $($pState.LastEta)" } elseif ($pct -ge 95.0) { '即将完成' } else { '剩余 --:--' }
+            $detail    = "$dispSize | $dispSpeed | $dispEta | Esc急停"
+
+            if ([Console]::IsOutputRedirected) {
+                $bucket = [int]([Math]::Floor($pct / 25.0) * 25)
+                if ($bucket -gt $pState.LastRedirected -or $pct -ge 100.0) {
+                    $pState.LastRedirected = $bucket
+                    $pState.BarActive = $true
+                    Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
+                }
+            } else {
+                $pState.BarActive = $true
+                Write-InlineProgressBar -label $curLabel -percent $pct -detailText $detail
+                if (($now - $pState.LastTitleTick).TotalMilliseconds -ge 200 -or $pct -ge 100.0) {
+                    $pState.LastTitleTick = $now
+                    Set-TerminalProgressState 1 ([int][Math]::Round($pct)) ("[{0:F1}%] {1}" -f $pct, $origTitle)
+                }
+            }
+            return
         }
 
-        if ($line -match '^ERROR:')        { Write-Host $line -ForegroundColor Red }
+        if ($line -match '^\s*(\*\*\* Download Progress Summary|={10,}|-{10,}|FILE:|Download Results:|gid\s+\|stat\||Status Legend:|\(OK\):download completed\.)') {
+            return
+        }
+
+        if ($line -match '^\[download\]\s+100%\s+of\s+(\S+)\s+in\s+(\S+)\s+at\s+(\S+)') {
+            $curLabel = "$barLabel$($pState.StreamTag)"
+            Write-InlineProgressBar -label $curLabel -percent 100.0 -detailText "$($Matches[1]) | 均速 $($Matches[3]) | 用时 $($Matches[2])" -Completed
+            $pState.BarActive = $false; $pState.IsAria2 = $false
+            $pState.LastSize = ''; $pState.LastSpeed = ''; $pState.LastEta = ''; $pState.LastSpeedTime = [DateTime]::MinValue; $pState.LastRedirected = -25
+            return
+        }
+
+        if ($pState.BarActive) {
+            if ($pState.IsAria2 -and $line -match '^\[(Merger|ExtractAudio|Fixup[^\]]*|EmbedThumbnail|Metadata|download)\]') {
+                $curLabel = "$barLabel$($pState.StreamTag)"
+                $sz = if ($pState.LastSize) { "$($pState.LastSize) | " } else { '' }
+                Write-InlineProgressBar -label $curLabel -percent 100.0 -detailText "${sz}下载完成" -Completed
+            } elseif (-not [Console]::IsOutputRedirected) {
+                [Console]::WriteLine(); $script:LastBarLen = 0
+            }
+            $pState.BarActive = $false; $pState.IsAria2 = $false
+            $pState.LastSize = ''; $pState.LastSpeed = ''; $pState.LastEta = ''; $pState.LastSpeedTime = [DateTime]::MinValue; $pState.LastRedirected = -25
+        }
+
+        if ($line -match '^\[download\] Destination:\s*(.+)$') {
+            $destLow = $Matches[1].Trim().ToLowerInvariant()
+            $pState.StreamTag = if ($destLow -match '\.(m4a|opus|mp3|flac|aac|wav|ogg)$') { '·音轨' } else { '·视频' }
+            Write-Host $line -ForegroundColor DarkCyan
+        } elseif ($line -match '^ERROR:')        { Write-Host $line -ForegroundColor Red }
         elseif ($line -match '^WARNING:')  { Write-Host $line -ForegroundColor Yellow }
-        elseif ($line -match '^\[Merger\]|^\[ExtractAudio\]|^\[EmbedThumbnail\]|^\[Metadata\]|^\[download\] Destination:') {
+        elseif ($line -match '^\[Merger\]|^\[ExtractAudio\]|^\[EmbedThumbnail\]|^\[Metadata\]') {
             Write-Host $line -ForegroundColor DarkCyan
         } else {
             Write-Host $line -ForegroundColor DarkGray
@@ -2440,7 +2656,7 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
             if ($exited) { break }
 
             if (Test-CancelKeyPressed) {
-                if ($barActive) { Clear-InlineProgressLine; $barActive = $false }
+                if ($pState.BarActive) { Clear-InlineProgressLine; $pState.BarActive = $false }
                 Write-Host "[已急停] 收到急停指令，正在立即终止下载进程..." -ForegroundColor Yellow
                 Stop-ProcessTree $proc
                 return -99
@@ -2448,7 +2664,15 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
             Start-Sleep -Milliseconds 100
         }
         $exitCode = $proc.ExitCode
-        if ($barActive -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine() }
+        if ($pState.BarActive) {
+            if ($exitCode -eq 0 -and $pState.IsAria2) {
+                $curLabel = "$barLabel$($pState.StreamTag)"
+                $sz = if ($pState.LastSize) { "$($pState.LastSize) | " } else { '' }
+                Write-InlineProgressBar -label $curLabel -percent 100.0 -detailText "${sz}下载完成" -Completed
+            } elseif (-not [Console]::IsOutputRedirected) {
+                [Console]::WriteLine(); $script:LastBarLen = 0
+            }
+        }
         return $exitCode
     } finally {
         Exit-CancelCapture
@@ -2596,7 +2820,7 @@ function Read-YtDlpProgressFile([string]$logPath, [bool]$priorSawVideo = $false)
     $destCount = 0; $sawVideo = $priorSawVideo
     $curStage  = 'init'; $curKind = ''; $streamPct = 0.0; $lastSpeed = ''
 
-    foreach ($l in ($txt -split "`r?`n")) {
+    foreach ($l in ($txt -split "`r`n|`r|`n")) {
         if ([string]::IsNullOrWhiteSpace($l)) { continue }
         if ($l -match '^\[download\] Destination:\s*(.+)$') {
             $destCount++
@@ -2606,7 +2830,7 @@ function Read-YtDlpProgressFile([string]$logPath, [bool]$priorSawVideo = $false)
             if ($destName -match '\.(m4a|opus|mp3|flac|aac|wav|ogg)$') { $curKind = '音轨' }
             elseif ($destCount -eq 1) { $curKind = '视频'; $sawVideo = $true }
             else { $curKind = '音轨' }
-        } elseif ($l -match '^\[download\].+has already been downloaded') {
+        } elseif ($l -match '^\[download\].+(has already been downloaded|100%\s+of\s+)') {
             $curStage = 'stream_done'; $streamPct = 100.0
         } elseif ($l.StartsWith('@@PROG@@|')) {
             $parts = $l -split '\|'
@@ -2628,6 +2852,12 @@ function Read-YtDlpProgressFile([string]$logPath, [bool]$priorSawVideo = $false)
                 }
                 $curStage = if ($st -eq 'finished' -or $streamPct -ge 100.0) { 'stream_done' } else { 'download' }
             }
+        } elseif ($l -match '^\s*\[#[0-9a-fA-F]+\s+[0-9\.]+[A-Za-z]+/[0-9\.]+[A-Za-z]+(?:\((\d+)%\))?(?:\s+CN:\d+)?(?:\s+DL:([0-9\.]+[A-Za-z]+))?') {
+            $p = 0.0
+            if ($Matches[1]) { [void][double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$p) }
+            $streamPct = [Math]::Max(0.0, [Math]::Min(100.0, $p))
+            if ($Matches[2] -and $Matches[2] -ne '0B') { $lastSpeed = "$($Matches[2])/s" }
+            $curStage = if ($streamPct -ge 100.0) { 'stream_done' } else { 'download' }
         } elseif ($l.StartsWith('@@POST@@|')) {
             $parts = $l -split '\|'
             $pp = if ($parts.Count -ge 2) { $parts[1].Trim() } else { '' }
@@ -3313,7 +3543,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                 $wId = $nextIdx
                 $nextIdx++
                 $ovSub = if ($null -ne $t.PSObject.Properties['SiteSubfolder']) { $t.SiteSubfolder } else { $null }
-                $wCtx = New-YtDlpContext -site $t.Site -state $state -workerSuffix "w$wId" -url $t.Url -overrideSiteSubfolder $ovSub
+                $wCtx = New-YtDlpContext -site $t.Site -state $state -workerSuffix "w$wId" -url $t.Url -overrideSiteSubfolder $ovSub -aria2Connections 4
                 $touchedDirs.Add($wCtx.EffectiveDownloadDir)
                 $wOut = Join-Path $dlRoot "w_${wId}_out.log"
                 $wErr = Join-Path $dlRoot "w_${wId}_err.log"
@@ -3667,6 +3897,7 @@ function Invoke-Download([string]$url, $state) {
         Write-Host "解析链接 : $url" -ForegroundColor White
         $authHint = if ($site -eq 'Bilibili' -and $script:BiliAccount) { " ($($script:BiliAccount.ShortTag))" } else { '' }
         Write-Host "凭据来源 : $($ctx.CookieLabel)$authHint" -ForegroundColor DarkGreen
+        Write-Host "下载引擎 : $($ctx.Aria2Note)" -ForegroundColor $(if ($ctx.Aria2Active) { 'DarkCyan' } else { 'Gray' })
         Write-Host ""
         Write-Host "请选择下载模式（直接回车默认 [1]）：" -ForegroundColor Yellow
         Write-Host "  [1] 极速下载：最佳画质 MP4（自动合并音视频 + 封面/元数据）"
@@ -4834,17 +5065,20 @@ function Show-UpdateManager($state) {
         $fTxt = if ($state.FfmpegPendingUpdate) { '已预约（下次启动自动更新）' } elseif ($state.FfmpegAvailableVersion) { "有新版 $(Format-CompactDate $state.FfmpegAvailableVersion)（未预约）" } else { '已是最新（每月检测一次）' }
         Write-Host "  Deno   : $($script:DenoLocalVer) - $dTxt" -ForegroundColor $(if ($state.DenoPendingUpdate -or $state.DenoAvailableVersion) { 'Yellow' } else { 'Gray' })
         Write-Host "  FFmpeg : $(Format-CompactDate $script:FfmpegLocalVer) - $fTxt" -ForegroundColor $(if ($state.FfmpegPendingUpdate -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' })
+        $aTxt = if (-not $script:Aria2LocalVer) { '未安装（安装后可显著提速 YouTube 等直链下载）' } elseif ($state.UseAria2) { "v$($script:Aria2LocalVer) - 多线程加速已开启" } else { "v$($script:Aria2LocalVer) - 已在 [S] 中关闭" }
+        Write-Host "  aria2c : $aTxt" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
         Write-Host "------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] 立即检查并更新 yt-dlp"
         Write-Host "  [2] $(if ($state.DenoPendingUpdate) { '取消预约' } else { '预约' }) Deno 在下次启动时自动更新"
         Write-Host "  [3] $(if ($state.FfmpegPendingUpdate) { '取消预约' } else { '预约' }) FFmpeg 在下次启动时自动更新"
         Write-Host "  [4] 立即检测 Deno & FFmpeg 是否有新版（仅检测不下载）"
         Write-Host "  [5] 检查并在线更新启动器脚本本身（自动备份可回滚）" -ForegroundColor Green
-        if ($hasBak) { Write-Host "  [6] 一键回滚启动器到更新前备份 (downloader.ps1.bak)" -ForegroundColor Yellow }
+        Write-Host "  [6] $(if ($script:Aria2LocalVer) { '重装 / 更新' } else { '安装' }) aria2c 多线程下载加速引擎（约 2.4MB）"
+        if ($hasBak) { Write-Host "  [7] 一键回滚启动器到更新前备份 (downloader.ps1.bak)" -ForegroundColor Yellow }
         Write-Host "  [0] 返回主界面"
         Write-Host ""
 
-        switch ((Read-Host "请选择操作 [0-$(if ($hasBak) { '6' } else { '5' })]").Trim()) {
+        switch ((Read-Host "请选择操作 [0-$(if ($hasBak) { '7' } else { '6' })]").Trim()) {
             '1' { Invoke-YtDlpUpdate -state $state }
             '2' {
                 $state.DenoPendingUpdate = -not $state.DenoPendingUpdate; Save-LauncherState $state
@@ -4856,7 +5090,8 @@ function Show-UpdateManager($state) {
             }
             '4' { Check-DenoUpdate -state $state -VerboseOutput; Check-FfmpegUpdate -state $state -VerboseOutput }
             '5' { Invoke-LauncherSelfUpdate -state $state }
-            '6' {
+            '6' { [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '组件更新') }
+            '7' {
                 if (-not $hasBak) { Write-Host "未找到本地备份文件 downloader.ps1.bak。" -ForegroundColor Red }
                 elseif (Read-YesNoPrompt '确认将启动器回滚为更新前的备份版本？' $true) {
                     $curPs = Join-Path $BaseDir 'downloader.ps1'
@@ -4922,8 +5157,14 @@ function Show-DeviceDiagnostics($state) {
     }
 
     $sysProxy = Get-SystemProxyAddress
+    $effProxyDiag = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy } else { $sysProxy }
     $proxyDisp = if ($state.Proxy) { "手动指定 ($($state.Proxy))" } elseif ($sysProxy) { "自动跟随系统代理 ($sysProxy)" } else { '直连（未检测到系统代理）' }
     Write-Host "  网络代理 : $proxyDisp" -ForegroundColor Gray
+    $ariaDiag = if (-not $script:Aria2LocalVer) { 'aria2c 未安装（使用 yt-dlp 原生 10M 分块，可在 [U] 安装）' }
+        elseif (-not $state.UseAria2)           { "aria2c $($script:Aria2LocalVer) 已关闭（可在 [S] 重新开启）" }
+        elseif ($effProxyDiag -match '(?i)^socks') { "aria2c $($script:Aria2LocalVer)（当前 SOCKS 代理将自动回退原生 10M 分块）" }
+        else                                    { "aria2c $($script:Aria2LocalVer) 多线程加速已启用（单任务 8 线程 / B站 4 线程 + 10M 分块）" }
+    Write-Host "  下载引擎 : $ariaDiag" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
 
     try {
         $rootDrive = [System.IO.Path]::GetPathRoot($state.DownloadDir)
@@ -5037,19 +5278,22 @@ function Show-BeginnerGuide($state) {
 function Show-StorageSettings($state) {
     while ($true) {
         Write-Host ""
-        Write-Host "================ 归档目录与原始链接设置 ================" -ForegroundColor Cyan
+        Write-Host "================ 归档目录、原链与下载加速设置 ================" -ForegroundColor Cyan
         Write-Host "  下载根目录   : $($state.DownloadDir)" -ForegroundColor White
         Write-Host "  按平台分目录 : $(if ($state.SiteSubfolder) { '已开启（自动归档至 Bilibili / YouTube / Douyin / X_Twitter 等）' } else { '已关闭（全部直接存入根目录）' })" -ForegroundColor $(if ($state.SiteSubfolder) { 'Green' } else { 'Gray' })
         Write-Host "  附带原链快捷 : $(if ($state.SaveUrlShortcut) { '已开启（视频旁生成同名 .url 网页快捷方式，双击直达原视频）' } else { '已关闭（仅保留视频内置元数据）' })" -ForegroundColor $(if ($state.SaveUrlShortcut) { 'Green' } else { 'Gray' })
         Write-Host "  内置视频标签 : 始终开启（原始链接自动写入 MP4/MKV 元数据，压制字幕后也保留）" -ForegroundColor DarkCyan
-        Write-Host "--------------------------------------------------------" -ForegroundColor DarkGray
+        $aStat = if (-not $script:Aria2LocalVer) { '未安装（按 [U] -> [6] 可一键安装，当前用 10M 分块）' } elseif ($state.UseAria2) { "已开启（aria2c $($script:Aria2LocalVer) 单任务 8 线程 / B站 4 线程 + 10M 分块；SOCKS 代理自动回退）" } else { '已关闭（仅使用 yt-dlp 原生 10M 分块下载）' }
+        Write-Host "  多线程加速   : $aStat" -ForegroundColor $(if ($script:Aria2LocalVer -and $state.UseAria2) { 'Green' } else { 'Gray' })
+        Write-Host "--------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] $(if ($state.SiteSubfolder) { '关闭' } else { '开启' }) 按平台自动建立子目录保存"
         Write-Host "  [2] $(if ($state.SaveUrlShortcut) { '关闭' } else { '开启' }) 视频旁生成同名 .url 网页快捷方式"
-        Write-Host "  [3] 更改下载根目录"
+        Write-Host "  [3] $(if ($state.UseAria2) { '关闭' } else { '开启' }) aria2c 多线程下载加速引擎（默认开启）"
+        Write-Host "  [4] 更改下载根目录"
         Write-Host "  [0] 返回主界面"
         Write-Host ""
 
-        switch ((Read-Host "请选择操作 [0-3]").Trim()) {
+        switch ((Read-Host "请选择操作 [0-4]").Trim()) {
             '1' {
                 $state.SiteSubfolder = -not $state.SiteSubfolder; Save-LauncherState $state
                 Write-Host "按平台自动分子目录：$(if ($state.SiteSubfolder) { '已开启' } else { '已关闭' })" -ForegroundColor Green
@@ -5059,6 +5303,13 @@ function Show-StorageSettings($state) {
                 Write-Host "同名 .url 网页快捷方式：$(if ($state.SaveUrlShortcut) { '已开启' } else { '已关闭' })" -ForegroundColor Green
             }
             '3' {
+                $state.UseAria2 = -not $state.UseAria2; Save-LauncherState $state
+                Write-Host "aria2c 多线程下载加速：$(if ($state.UseAria2) { '已开启' } else { '已关闭' })" -ForegroundColor Green
+                if ($state.UseAria2 -and -not $script:Aria2LocalVer) {
+                    [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '加速引擎')
+                }
+            }
+            '4' {
                 $newDir = (Read-Host "输入新的下载根目录（留空取消）").Trim().Trim('"')
                 if (-not [string]::IsNullOrWhiteSpace($newDir)) {
                     $state.DownloadDir = $newDir; Save-LauncherState $state
@@ -5089,7 +5340,7 @@ function Show-Header($state) {
     $compColor = if ($state.DenoPendingUpdate -or $state.FfmpegPendingUpdate -or $state.DenoAvailableVersion -or $state.FfmpegAvailableVersion) { 'Yellow' } else { 'Gray' }
     Write-Host "  配套组件 : $(Get-ComponentStatusLine $state)" -ForegroundColor $compColor
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [S] 归档与原链  [U] 更新管理  [P] 代理" -ForegroundColor DarkCyan
+    Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [S] 归档与加速  [U] 更新管理  [P] 代理" -ForegroundColor DarkCyan
     Write-Host "             [O] 打开目录  [D] 更改目录  [L] 桌面图标  [A] 自动更新  [C] 配置  [Q] 退出" -ForegroundColor DarkCyan
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ""
@@ -5109,6 +5360,11 @@ $state = Load-LauncherState
 $justBootstrappedYtDlp = Initialize-MissingDependencies -state $state
 $script:DenoLocalVer   = Get-LocalDenoVersion
 $script:FfmpegLocalVer = Get-LocalFfmpegVersion
+$script:Aria2LocalVer  = Get-LocalAria2Version
+
+if (-not $justBootstrappedYtDlp -and -not $script:Aria2LocalVer -and $state.UseAria2) {
+    [void](Invoke-Aria2InstallUpdate -state $state -BannerLabel '加速引擎')
+}
 
 if (-not $justBootstrappedYtDlp) {
     if ($state.AutoUpdate) { Invoke-YtDlpUpdate -state $state -OnStartup }
