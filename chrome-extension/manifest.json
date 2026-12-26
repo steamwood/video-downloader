@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "视频下载器助手 (B站 / YouTube / 全站)",
+  "short_name": "视频下载器",
+  "version": "1.6.0",
+  "description": "在视频页原生工具栏一键唤起本地极简 Material 3 下载窗口，自动同步当前站点登录态 Cookie，支持纯视频与零重叠双语字幕。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApvlC5z3sRCAYZGYgHIL/G39+MZx2f1Trp4MTI0YtTtASpfJ61EgNcJxhqv2bPP2Dx9JcEMeIENpZF91ovFriTAg/NT7iFJ1O7bY87mlmRR1NA5+6N2aTrw18656YoqL3Ey3Ri1x3qpsmZf9XtGA4VJsYGV+vbYScGoHEvAOpmriAjVM4uMj+rhqmJiUuepg+Prv0yuU5R9SghalT+9WAxVouBggCaYfBToGVf0m9DggY8+RINIu4ZfAV6S3IdSeqtPYhLhhZZY5rLN/x4/XmQtqWfR+Hd/C3oNUo3IrgOiANwHb/SLh1PDlDzePgnVcnWVJsqZBZisor1N1R0dvCNQIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "视频下载器",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "cookies",
+    "tabs",
+    "activeTab",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://music.youtube.com/*",
+        "https://www.bilibili.com/*"
+      ],
+      "css": ["content.css"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

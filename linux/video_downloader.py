@@ -41,7 +41,7 @@ try:
 except ImportError:
     HAS_TERMIOS = False
 
-APP_VERSION = "v1.5.0"
+APP_VERSION = "v1.6.0"
 APP_REPO = "steamwood/video-downloader"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "video-downloader"
@@ -1208,6 +1208,9 @@ def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", overrid
         "--embed-metadata",
         "--concurrent-fragments", "8",
         "--http-chunk-size", "10M",
+        "--socket-timeout", "15",
+        "--retries", "6",
+        "--fragment-retries", "6",
         "-S", "res,fps,proto:https",
         "-P", str(out_dir),
     ]
@@ -1226,7 +1229,7 @@ def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", overrid
             aria2_note = "yt-dlp 原生 10M 分块（SOCKS 代理自动回退）"
         else:
             conn = aria2_conn if aria2_conn > 0 else (4 if site == "Bilibili" else 8)
-            a_opts = f"-x {conn} -s {conn} -k 1M --min-split-size=1M --file-allocation=none --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            a_opts = f"-x {conn} -s {conn} -k 1M --min-split-size=1M --file-allocation=none --check-certificate=false --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
             if not manual_proxy and eff_proxy:
                 a_opts += f" --all-proxy={eff_proxy}"
             args += ["--downloader", "http:aria2c", "--downloader", "https:aria2c", "--downloader-args", f"aria2c:{a_opts}"]
@@ -1718,17 +1721,61 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
             ttk.Checkbutton(tab2, text=f"启用单语/双语字幕压制（共 {len(tracks)} 条可用，统一时间轴零重叠）", variable=var_sub, state=("normal" if tracks else "disabled")).pack(anchor="w", pady=4)
 
             sub_names = [t["label"] for t in tracks]
+            # Default bilingual selection: Primary = Chinese, Secondary = English (or Japanese)
+            def _pick_bilingual_defaults(tlist):
+                if not tlist:
+                    return 0, 0
+                best_p, best_ps = -1, 9999
+                for idx, tr in enumerate(tlist):
+                    lc = str(tr.get("code", "")).lower()
+                    src = str(tr.get("source", ""))
+                    if not re.match(r"^(ai-)?zh($|-)", lc):
+                        continue
+                    if src != "auto":
+                        sc = 10 if lc in ("zh-hans", "zh-cn", "zh") else (12 if lc.startswith(("zh-hans", "zh-cn")) else (16 if lc.startswith("ai-zh") else 20))
+                    else:
+                        sc = 30 if lc in ("zh-hans", "zh-cn", "zh") else (32 if lc.startswith(("zh-hans", "zh-cn")) else 38)
+                    if sc < best_ps:
+                        best_ps, best_p = sc, idx
+                pri_i = best_p if best_p >= 0 else 0
+                if len(tlist) < 2:
+                    return pri_i, 0
+                pri_lc = str(tlist[pri_i].get("code", "")).lower()
+                pri_zh = bool(re.match(r"^(ai-)?zh($|-)", pri_lc))
+                best_s, best_ss = -1, 9999
+                for idx, tr in enumerate(tlist):
+                    if idx == pri_i:
+                        continue
+                    lc = str(tr.get("code", "")).lower()
+                    src = str(tr.get("source", ""))
+                    is_en = bool(re.match(r"^(ai-)?en($|-)", lc))
+                    is_ja = bool(re.match(r"^(ai-)?(ja|jpn)($|-)", lc))
+                    sc = 9999
+                    if pri_zh:
+                        if is_en:
+                            sc = (10 if lc in ("en", "en-orig", "en-us", "en-gb") else 14) if src != "auto" else (30 if lc == "en-orig" else (50 if lc in ("en", "en-us", "en-gb") else 54))
+                        elif is_ja:
+                            sc = (18 if lc in ("ja", "ja-orig", "ja-jp") else 22) if src != "auto" else (32 if lc == "ja-orig" else (60 if lc in ("ja", "ja-jp") else 64))
+                    elif re.match(r"^(ai-)?en($|-)", pri_lc) and is_ja:
+                        sc = 10 if src != "auto" else (20 if lc == "ja-orig" else 30)
+                    elif re.match(r"^(ai-)?(ja|jpn)($|-)", pri_lc) and is_en:
+                        sc = 10 if src != "auto" else (20 if lc == "en-orig" else 30)
+                    if sc < best_ss:
+                        best_ss, best_s = sc, idx
+                return pri_i, (best_s + 1 if best_s >= 0 else 0)
+
+            def_pri_i, def_sec_i = _pick_bilingual_defaults(tracks)
             f_sub = ttk.Frame(tab2)
             f_sub.pack(fill="x", pady=4)
             ttk.Label(f_sub, text="主字幕 (白字):").grid(row=0, column=0, sticky="w", padx=4, pady=4)
             cmb_pri = ttk.Combobox(f_sub, values=sub_names, state="readonly", width=42)
             if sub_names:
-                cmb_pri.current(0)
+                cmb_pri.current(def_pri_i)
             cmb_pri.grid(row=0, column=1, sticky="w", padx=4)
 
             ttk.Label(f_sub, text="副字幕 (黄字):").grid(row=1, column=0, sticky="w", padx=4, pady=4)
             cmb_sec = ttk.Combobox(f_sub, values=["（不选 — 单语）"] + sub_names, state="readonly", width=42)
-            cmb_sec.current(0)
+            cmb_sec.current(def_sec_i)
             cmb_sec.grid(row=1, column=1, sticky="w", padx=4)
 
             ttk.Label(f_sub, text="压制方式:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
@@ -2085,8 +2132,8 @@ def show_header(state: Dict[str, Any]) -> None:
     a2_s = f"aria2c {ENV.aria2_ver} ({'智能开' if state.get('UseAria2') else '已关'})" if ENV.aria2_ver else "aria2c 未装"
     cprint(f"  配套组件 : {dn_s}  |  {ff_s}  |  {a2_s}", C.GRAY)
     cprint("-" * 64, C.GRAY)
-    cprint("  快捷命令 : [H] 新手指南/体检  [K] 账号Cookie  [S] 归档与加速  [U] 更新管理", C.CYAN)
-    cprint("             [P] 代理  [O] 打开目录  [D] 改目录  [A] 自动更新  [Q] 退出", C.CYAN)
+    cprint("  快捷命令 : [H] 新手指南/体检  [K] 账号Cookie  [B] 浏览器插件  [S] 归档与加速", C.CYAN)
+    cprint("             [U] 更新管理  [P] 代理  [O] 打开目录  [D] 改目录  [A] 自动更新  [Q] 退出", C.CYAN)
     cprint("=" * 64 + "\n", C.CYAN)
 
 
@@ -2171,6 +2218,81 @@ def show_cookie_menu(state: Dict[str, Any]) -> None:
             return
 
 
+def show_browser_extension_menu(state: Dict[str, Any]) -> None:
+    host_name = "com.steamwood.videodownloader"
+    chrome_id = "bpkddlfdkddbleehclcfmonjdpjlfokp"
+    firefox_id = "video-downloader@steamwood.dev"
+    base_dir = Path(__file__).resolve().parent
+    native_py = base_dir / "native_host.py"
+    if not native_py.exists():
+        native_py = Path("/usr/share/video-downloader/native_host.py")
+    chrome_ext = base_dir / "chrome-extension"
+    if not chrome_ext.exists():
+        chrome_ext = Path("/usr/share/video-downloader/chrome-extension")
+    ff_ext = base_dir / "firefox-extension"
+    if not ff_ext.exists():
+        ff_ext = Path("/usr/share/video-downloader/firefox-extension")
+
+    home = Path.home()
+    user_targets = [
+        ("Chrome", "chromium", home / ".config/google-chrome/NativeMessagingHosts" / f"{host_name}.json"),
+        ("Chromium", "chromium", home / ".config/chromium/NativeMessagingHosts" / f"{host_name}.json"),
+        ("Edge", "chromium", home / ".config/microsoft-edge/NativeMessagingHosts" / f"{host_name}.json"),
+        ("Brave", "chromium", home / ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts" / f"{host_name}.json"),
+        ("Firefox", "firefox", home / ".mozilla/native-messaging-hosts" / f"{host_name}.json"),
+    ]
+    sys_targets = [
+        Path(f"/etc/opt/chrome/native-messaging-hosts/{host_name}.json"),
+        Path(f"/etc/chromium/native-messaging-hosts/{host_name}.json"),
+        Path(f"/usr/lib/mozilla/native-messaging-hosts/{host_name}.json"),
+    ]
+
+    while True:
+        reg_ok = any(p.exists() for _, _, p in user_targets) or any(p.exists() for p in sys_targets)
+        cprint("\n================ 浏览器插件与极简窗口管理 (Linux) ================", C.CYAN)
+        cprint(f"  宿主路径 : {native_py} ({'就绪' if native_py.exists() else '缺失'})", C.GRAY)
+        cprint(f"  关联状态 : {'已关联 Chrome / Chromium / Edge / Brave / Firefox' if reg_ok else '尚未注册（按 [1] 一键写入用户级清单）'}", C.GREEN if reg_ok else C.YELLOW)
+        cprint(f"  Chromium : {chrome_ext}", C.WHITE)
+        cprint(f"  Firefox  : {ff_ext}", C.WHITE)
+        cprint("------------------------------------------------------------------", C.GRAY)
+        cprint("  [1] 一键注册当前用户全浏览器关联（Chrome / Chromium / Edge / Brave / Firefox）", C.GREEN)
+        cprint("  [2] 清理用户级浏览器关联清单", C.YELLOW)
+        cprint("  [0] 返回主界面", C.GRAY)
+        c = input("请选择 [0-2]: ").strip()
+        if c == "1":
+            if not native_py.exists():
+                cprint("[失败] 未找到 native_host.py。", C.RED)
+                continue
+            chrome_manifest = json.dumps({
+                "name": host_name,
+                "description": "Video Downloader Companion Native Messaging Host",
+                "path": str(native_py),
+                "type": "stdio",
+                "allowed_origins": [f"chrome-extension://{chrome_id}/"],
+            }, indent=2, ensure_ascii=False) + "\n"
+            ff_manifest = json.dumps({
+                "name": host_name,
+                "description": "Video Downloader Companion Native Messaging Host (Firefox)",
+                "path": str(native_py),
+                "type": "stdio",
+                "allowed_extensions": [firefox_id],
+            }, indent=2, ensure_ascii=False) + "\n"
+            for name, kind, dst in user_targets:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(ff_manifest if kind == "firefox" else chrome_manifest, encoding="utf-8")
+            cprint("[完成] 已为当前用户写入 Chrome / Chromium / Edge / Brave / Firefox 宿主清单！", C.GREEN)
+            cprint(f"       Chromium系加载目录 : {chrome_ext}", C.GRAY)
+            cprint(f"       Firefox 载入文件   : {ff_ext / 'manifest.json'} (about:debugging)", C.GRAY)
+            input("按回车键继续...")
+        elif c == "2":
+            for _, _, dst in user_targets:
+                dst.unlink(missing_ok=True)
+            cprint("[完成] 已清理用户级 Native Messaging 宿主清单。", C.YELLOW)
+            time.sleep(0.8)
+        else:
+            return
+
+
 def show_update_menu(state: Dict[str, Any]) -> None:
     sync_background_maintenance(state, 1.5)
     while True:
@@ -2199,14 +2321,285 @@ def show_update_menu(state: Dict[str, Any]) -> None:
             return
 
 
+def run_minimal_gui_job(job_path: Path, state: Dict[str, Any]) -> int:
+    """Dedicated minimalist Material-light GUI window launched from Chrome/Edge Native Messaging."""
+    try:
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+    except Exception:
+        return 1
+    finally:
+        job_path.unlink(missing_ok=True)
+
+    url = str(job.get("url") or "").strip()
+    if not url:
+        return 0
+    site = str(job.get("site") or detect_site(url))
+    title = str(job.get("title") or url)
+    init_mode = str(job.get("mode") or "window")
+    theme = str(job.get("theme") or "system")
+    cookie_synced = bool(job.get("cookieSynced"))
+    temp_cookie = str(job.get("tempCookieFile") or "")
+    inst_file = Path(tempfile.gettempdir()) / "vd_gui_instance.json"
+    is_dark = (theme == "dark")
+
+    pal = {
+        "bg": "#1E1F20" if is_dark else "#FFFFFF",
+        "surface": "#28292A" if is_dark else "#F8F9FA",
+        "border": "#3C4043" if is_dark else "#E8EAED",
+        "fg": "#E3E3E3" if is_dark else "#1F1F1F",
+        "muted": "#9AA0A6" if is_dark else "#5F6368",
+        "pri": "#8AB4F8" if is_dark else "#1A73E8",
+        "pri_fg": "#062E6F" if is_dark else "#FFFFFF",
+        "pri_active": "#AECBFA" if is_dark else "#1557B0",
+        "chip_bg": "#1F3A5F" if is_dark else "#E8F0FE",
+        "chip_fg": "#A8C7FA" if is_dark else "#1A73E8",
+        "ok_bg": "#1A3525" if is_dark else "#E6F4EA",
+        "ok_fg": "#81C995" if is_dark else "#137333",
+        "neu_bg": "#303134" if is_dark else "#F1F3F4",
+        "neu_fg": "#C4C7C5" if is_dark else "#444746",
+        "prog_bg": "#252A33" if is_dark else "#F0F4F9",
+        "trough": "#344156" if is_dark else "#D3E3FD",
+        "danger_bg": "#3E1F1E" if is_dark else "#FCE8E6",
+        "danger_fg": "#F28B82" if is_dark else "#C5221F",
+    }
+
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception:
+        # Headless fallback: download directly in background
+        ctx = build_ytdlp_context(site, state, url)
+        try:
+            yt = find_ytdlp()
+            if yt:
+                subprocess.run([yt] + ctx["args"] + ["-f", "bv*+ba/b", "--merge-output-format", "mp4", url], check=False)
+        finally:
+            dispose_context(ctx)
+            if temp_cookie:
+                Path(temp_cookie).unlink(missing_ok=True)
+        return 0
+
+    root = tk.Tk()
+    root.title(f"视频下载器 {APP_VERSION}")
+    root.configure(bg=pal["bg"])
+    root.resizable(False, False)
+    w, h = 500, 340
+    sx = (root.winfo_screenwidth() - w) // 2
+    sy = (root.winfo_screenheight() - h) // 2
+    root.geometry(f"{w}x{h}+{sx}+{sy}")
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("M3.Horizontal.TProgressbar", troughcolor=pal["trough"], background=pal["pri"], bordercolor=pal["trough"], lightcolor=pal["pri"], darkcolor=pal["pri"])
+
+    # Header bar
+    hdr = tk.Frame(root, bg=pal["bg"], padx=18, pady=12)
+    hdr.pack(fill="x")
+    tk.Label(hdr, text="视频下载器", font=("Sans", 13, "bold"), fg=pal["fg"], bg=pal["bg"]).pack(side="left")
+    tk.Label(hdr, text=f" {APP_VERSION} ", font=("Sans", 9, "bold"), fg=pal["chip_fg"], bg=pal["chip_bg"]).pack(side="left", padx=(8, 0))
+    if cookie_synced:
+        tk.Label(hdr, text=" ● 已同步登录态 ", font=("Sans", 9), fg=pal["ok_fg"], bg=pal["ok_bg"]).pack(side="right")
+    tk.Label(hdr, text=f" {site} ", font=("Sans", 9), fg=pal["neu_fg"], bg=pal["neu_bg"]).pack(side="right", padx=(0, 6))
+
+    # Info card
+    card = tk.Frame(root, bg=pal["surface"], padx=14, pady=10, highlightbackground=pal["border"], highlightthickness=1)
+    card.pack(fill="x", padx=18, pady=(0, 10))
+    tk.Label(card, text=title, font=("Sans", 11, "bold"), fg=pal["fg"], bg=pal["surface"], wraplength=435, justify="left", anchor="w").pack(fill="x")
+    eff_dir = get_effective_download_dir(site, state, url)
+    tk.Label(card, text=f"保存到：{eff_dir}", font=("Sans", 9), fg=pal["muted"], bg=pal["surface"], anchor="w").pack(fill="x", pady=(4, 0))
+
+    # Mode radio row
+    mode_var = tk.StringVar(value=init_mode if init_mode in ("best_mp4", "best_1080", "video_only", "audio_mp3") else "best_mp4")
+    mode_frame = tk.Frame(root, bg=pal["bg"], padx=18)
+    mode_frame.pack(fill="x", pady=(0, 10))
+    mode_opts = [("最佳 MP4", "best_mp4"), ("最高 1080P", "best_1080"), ("纯视频(无声)", "video_only"), ("纯音频 MP3", "audio_mp3")]
+    radios = []
+    for txt, val in mode_opts:
+        rb = tk.Radiobutton(
+            mode_frame, text=txt, variable=mode_var, value=val, indicatoron=False,
+            bg=pal["surface"], selectcolor=pal["chip_bg"], fg=pal["fg"], activeforeground=pal["pri"],
+            relief="flat", bd=1, padx=10, pady=7, font=("Sans", 9, "bold"), cursor="hand2"
+        )
+        rb.pack(side="left", expand=True, fill="x", padx=3)
+        radios.append(rb)
+
+    # Progress / Status area
+    prog_frame = tk.Frame(root, bg=pal["prog_bg"], padx=14, pady=10)
+    status_var = tk.StringVar(value="就绪，点击下方按钮开始下载")
+    detail_var = tk.StringVar(value="")
+    tk.Label(prog_frame, textvariable=status_var, font=("Sans", 10, "bold"), fg=pal["fg"], bg=pal["prog_bg"], anchor="w").pack(fill="x")
+    pbar = ttk.Progressbar(prog_frame, style="M3.Horizontal.TProgressbar", maximum=100, mode="determinate")
+    pbar.pack(fill="x", pady=(6, 4))
+    tk.Label(prog_frame, textvariable=detail_var, font=("Sans", 9), fg=pal["muted"], bg=pal["prog_bg"], anchor="w").pack(fill="x")
+    prog_frame.pack(fill="x", padx=18, pady=(0, 12))
+
+    # Footer
+    auto_close_var = tk.BooleanVar(value=True)
+    foot = tk.Frame(root, bg=pal["bg"], padx=18, pady=6)
+    foot.pack(fill="x", side="bottom")
+    tk.Checkbutton(foot, text="完成后自动关闭", variable=auto_close_var, bg=pal["bg"], fg=pal["fg"], selectcolor=pal["surface"], activebackground=pal["bg"], font=("Sans", 9)).pack(side="left")
+
+    run_state: Dict[str, Any] = {"proc": None, "cancelled": False, "last_file": "", "countdown": 3, "timer_id": None}
+
+    def cancel_countdown() -> None:
+        if run_state["timer_id"]:
+            try:
+                root.after_cancel(run_state["timer_id"])
+            except Exception:
+                pass
+            run_state["timer_id"] = None
+
+    def open_folder() -> None:
+        cancel_countdown()
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(eff_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def tick_close() -> None:
+        run_state["countdown"] -= 1
+        if run_state["countdown"] <= 0:
+            root.destroy()
+            return
+        detail_var.set(f"已保存至 {eff_dir} · {run_state['countdown']} 秒后自动关闭")
+        run_state["timer_id"] = root.after(1000, tick_close)
+
+    def stop_download() -> None:
+        run_state["cancelled"] = True
+        p = run_state.get("proc")
+        if p is not None:
+            kill_process_group(p)
+
+    btn_primary = tk.Button(foot, text="开始下载", bg=pal["pri"], fg=pal["pri_fg"], activebackground=pal["pri_active"], activeforeground=pal["pri_fg"], relief="flat", padx=18, pady=7, font=("Sans", 10, "bold"), cursor="hand2")
+    btn_secondary = tk.Button(foot, text="关闭", bg=pal["neu_bg"], fg=pal["neu_fg"], relief="flat", padx=14, pady=7, font=("Sans", 10), cursor="hand2", command=root.destroy)
+    btn_primary.pack(side="right")
+    btn_secondary.pack(side="right", padx=(0, 8))
+
+    def start_job() -> None:
+        yt = find_ytdlp()
+        if not yt:
+            status_var.set("缺少 yt-dlp，请先在终端运行 video-downloader 完成初始化")
+            return
+        for rb in radios:
+            rb.configure(state="disabled")
+        btn_primary.configure(text="急停取消", bg=pal["danger_bg"], fg=pal["danger_fg"], command=stop_download)
+        run_state["cancelled"] = False
+        sel = mode_var.get()
+        status_var.set("正在建立高速连接...")
+        detail_var.set(url[:70])
+        pbar["value"] = 0
+
+        def worker() -> None:
+            ctx = build_ytdlp_context(site, state, url)
+            args = list(ctx["args"])
+            if temp_cookie and Path(temp_cookie).exists():
+                args += ["--cookies", temp_cookie]
+            rec_file = Path(tempfile.gettempdir()) / f"vd_gui_rec_{os.getpid()}.txt"
+            rec_file.unlink(missing_ok=True)
+            args += ["--newline", "--progress", "--no-playlist", "--embed-thumbnail"]
+            if sel == "audio_mp3":
+                args += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
+            elif sel == "video_only":
+                args += ["-f", "bv*[acodec=none]/bv*", "--merge-output-format", "mp4"]
+            elif sel == "best_1080":
+                args += ["-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "--merge-output-format", "mp4"]
+            else:
+                args += ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
+            args += ["--print-to-file", "after_move:%(filepath)s@@URL@@%(webpage_url)s", str(rec_file), url]
+
+            re_pct = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?(\S+)(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?")
+            re_aria = re.compile(r"\[#[0-9a-fA-F]+\s+(\S+?)/(\S+?)\((\d+)%\)\s+CN:(\d+)\s+DL:(\S+?)(?:\s+ETA:([^\]]+))?\]")
+            rc = 1
+            try:
+                proc = subprocess.Popen([yt] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, errors="replace")
+                run_state["proc"] = proc
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    s = ln.strip()
+                    m = re_pct.search(s)
+                    if m:
+                        pct = float(m.group(1))
+                        det = f"{m.group(3) or ''} · {m.group(2)} {('· 剩余 ' + m.group(4)) if m.group(4) else ''}"
+                        root.after(0, lambda p=pct, d=det: (pbar.configure(value=p), status_var.set(f"正在下载 · {p:.1f}%"), detail_var.set(d)))
+                        continue
+                    ma = re_aria.search(s)
+                    if ma:
+                        pct = float(ma.group(3))
+                        det = f"{ma.group(5)}/s ({ma.group(4)}线程) · {ma.group(1)}/{ma.group(2)}"
+                        root.after(0, lambda p=pct, d=det: (pbar.configure(value=p), status_var.set(f"高速下载中 · {p:.1f}%"), detail_var.set(d)))
+                rc = proc.wait()
+                if rc == 0 and rec_file.exists():
+                    for ent in read_downloaded_entries(rec_file, url):
+                        if sel == "video_only":
+                            strip_audio_if_present(ent[0])
+                        write_url_shortcut_for_media(ent[0], ent[1], state)
+                        run_state["last_file"] = str(ent[0])
+            finally:
+                run_state["proc"] = None
+                rec_file.unlink(missing_ok=True)
+                dispose_context(ctx)
+
+            def finish_ui() -> None:
+                for rb in radios:
+                    rb.configure(state="normal")
+                if run_state["cancelled"]:
+                    status_var.set("已急停取消")
+                    detail_var.set("任务已终止。")
+                    btn_primary.configure(text="重试", bg="#1A73E8", fg="#FFFFFF", command=start_job)
+                elif rc == 0:
+                    pbar["value"] = 100
+                    status_var.set("下载完成 ✓")
+                    btn_secondary.configure(text="打开文件夹", command=open_folder)
+                    btn_primary.configure(text="立即关闭", bg="#137333", fg="#FFFFFF", command=root.destroy)
+                    if auto_close_var.get():
+                        run_state["countdown"] = 3
+                        detail_var.set(f"已保存至 {eff_dir} · 3 秒后自动关闭")
+                        run_state["timer_id"] = root.after(1000, tick_close)
+                    else:
+                        detail_var.set(f"已保存至 {eff_dir}")
+                else:
+                    status_var.set(f"下载失败（退出码 {rc}）")
+                    detail_var.set("请检查网络、代理或登录态后重试")
+                    btn_primary.configure(text="重试", bg="#1A73E8", fg="#FFFFFF", command=start_job)
+
+            root.after(0, finish_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_primary.configure(command=start_job)
+
+    def on_close() -> None:
+        stop_download()
+        cancel_countdown()
+        if temp_cookie:
+            Path(temp_cookie).unlink(missing_ok=True)
+        try:
+            if inst_file.exists() and json.loads(inst_file.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                inst_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    if init_mode != "window":
+        root.after(120, start_job)
+    root.mainloop()
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="video-downloader", description="B站 / YouTube / 全站视频下载器 (Linux)")
     parser.add_argument("urls", nargs="*", help="直接传入一个或多个视频链接开始下载")
     parser.add_argument("--version", action="store_true", help="显示版本信息")
     parser.add_argument("--check", action="store_true", help="输出本机环境与硬件加速诊断")
+    parser.add_argument("--gui-job", default="", help="由浏览器扩展 Native Messaging 唤起的极简下载任务 JSON")
     ns = parser.parse_args()
 
     state = load_state()
+    if ns.gui_job:
+        detect_local_versions()
+        return run_minimal_gui_job(Path(ns.gui_job), state)
     if ns.version:
         detect_local_versions()
         print(f"video-downloader {APP_VERSION} (Linux) | yt-dlp {ENV.ytdlp_ver or 'n/a'} | ffmpeg {ENV.ffmpeg_ver or 'n/a'} | aria2c {ENV.aria2_ver or 'n/a'}")
@@ -2264,6 +2657,8 @@ def main() -> int:
             input("\n按回车键返回...")
         elif low == "k":
             show_cookie_menu(state)
+        elif low == "b":
+            show_browser_extension_menu(state)
         elif low == "s":
             show_settings_menu(state)
         elif low == "u":

@@ -8,6 +8,7 @@
 ## 目录导航
 
 - [一、零基础安装与打开（3 分钟搞定）](#一零基础安装与打开3-分钟搞定)
+- [Chrome / Edge / Chromium / Firefox 伴侣插件（网页一键唤起极简窗口 + 队列 + 自动同步 Cookie）](#chrome--edge--chromium--firefox-伴侣插件网页一键唤起极简窗口--队列--自动同步-cookie)
 - [Linux / Debian / Ubuntu `.deb` 安装包指南](./linux/README_LINUX.md)
 - [二、日常怎么下视频？（最常用 3 步）](#二日常怎么下视频最常用-3-步)
 - [三、常用场景速查（按需求直接用）](#三常用场景速查按需求直接用)
@@ -68,7 +69,23 @@
 
 ### 快捷命令一览（主界面直接输入字母并回车）
 
-`[H]` 新手指南与体检 · `[K]` 账号与 Cookie · `[S]` 归档与加速 · `[O]` 打开下载目录 · `[D]` 更改保存目录 · `[L]` 创建桌面图标 · `[P]` 代理设置 · `[U]` 更新管理 · `[A]` 开关自动更新 · `[C]` 编辑配置 · `[Q]` 退出
+`[H]` 新手指南与体检 · `[B]` 浏览器插件关联 · `[K]` 账号与 Cookie · `[S]` 归档与加速 · `[O]` 打开下载目录 · `[D]` 更改保存目录 · `[L]` 创建桌面图标 · `[P]` 代理设置 · `[U]` 更新管理 · `[A]` 开关自动更新 · `[C]` 编辑配置 · `[Q]` 退出
+
+---
+
+## Chrome / Edge / Chromium / Firefox 伴侣插件（网页一键唤起极简窗口 + 队列 + 自动同步 Cookie）
+
+从 **`v1.6.0`** 开始，压缩包内同时提供 **Chromium 系（Chrome / Edge / Brave / Chromium）** 扩展（`chrome-extension\`）与 **Firefox 火狐** 专用扩展（`firefox-extension\`）：
+
+- **告别碍眼悬浮窗，100% 原生设计语言融入**：在 **YouTube**（36×36 细线圆标）与 **B 站**（普通投稿页、播放列表及带「一起看」的新版番剧/影视页，自动对齐原生图标色彩、尺寸与基线）直接融入播放器下方工具栏；同时支持**浏览器右上角插件图标弹窗**与**网页/链接右键菜单**（全站 1000+ 站点可用），全面适配深色 / 浅色网页主题。
+- **零延迟原生宿主 + 谷歌 Material Design 3 极简独立窗口（含独立队列）**：通过浏览器官方 **Native Messaging**（Windows 自动从开源 `native_host.cs` 编译为 23 KB 原生 `native_host.exe`，响应低至 ~80 ms）直连本地，**零黑框闪现**；内置**独立下载与处理队列**，前一个视频下载/压制时点击新视频不会打断原任务，可无缝排队或置顶；默认极简收起态、高级抽屉支持挑画质/纯视频/纯音频、多 P 选集自动分级兜底、**默认主中副英（或日）零重叠双语字幕 GPU 一步直压**（实时压制进度条与剩余时间），**全部完成后 3 秒自动关闭**（传统启动器体验完全不变）。
+- **YouTube 字幕 429 自动破壁**：遇到 YouTube 机翻字幕返回 `HTTP 429` 时，自动拉取无 `tlang=` 的原声底轨，通过上下文连句合并与 4 线程并发译制出与原声毫秒级锁定的双语字幕，彻底告别字幕缺失。
+- **实时同步当前站点登录态 Cookie**：点击下载时自动提取当前网页登录态 Cookie 并原子更新到主目录（`bilibili_cookies.txt` / `youtube_cookies.txt`）；未登录/游客页面绝不覆盖已保存的大会员 Cookie！
+
+### 3 步安装启用（无需管理员权限）
+1. 在主启动器按 **`B`** → 选 **`[1]`** 一键编译原生宿主并注册 **Chrome / Edge / Brave / Chromium / Firefox** 全浏览器关联（如后续移动了程序目录，重按一次即可）。
+2. **Chrome / Edge / Chromium / Brave**：地址栏输入 `chrome://extensions`（或 `edge://extensions`）→ 开启右上角 **「开发者模式」** → 点击 **「加载已解压的扩展程序」** → 选择本目录下的 **`chrome-extension`** 文件夹。
+3. **Firefox 火狐浏览器**：地址栏输入 `about:debugging#/runtime/this-firefox` → 点击 **「临时载入附加组件」** → 选择本目录下的 **`firefox-extension\manifest.json`** 即可！
 
 ---
 
@@ -127,17 +144,21 @@ B 站不登录账号通常会被限制在 480P / 720P。在主界面输入 **`K`
 | --- | --- |
 | `启动下载器.bat` | 一键双击入口（自动处理编码与权限，出错停留显示日志） |
 | `downloader.ps1` | 启动器、可视化工作台与并行加速引擎主程序（开源明文可审计） |
+| `gui_downloader.ps1` | 浏览器插件专属 Google Material Design 3 极简独立下载窗口（WPF 亮暗联动 + 队列 + 一步直压 + 自动关闭） |
+| `native_host.cs` / `native_host.cmd` / `native_host.ps1` | 全浏览器 Native Messaging 零延迟原生宿主源码（自动本地编译为 `native_host.exe`）与 429 上下文字幕译制引擎 |
+| `chrome-extension/` | Chrome / Edge / Brave / Chromium Manifest V3 伴侣插件源码（固定扩展 ID，纯图标原生融入） |
+| `firefox-extension/` | Firefox Manifest V3 伴侣插件源码（`video-downloader@steamwood.dev`，纯图标原生融入） |
 | `yt-dlp.conf` | 便携默认下载配置（Windows 安全文件名、自动封装 MP4、嵌入封面与元数据） |
 | `app.ico` | 窗口与桌面快捷方式专属图标 |
 | `使用说明.txt` | 随包附带的离线小白速查说明书 |
-| `linux/` | Linux 完整版（Python 3 零依赖，含 Tkinter GUI / SSH TUI）与标准 Debian `.deb` 构建器 |
+| `linux/` | Linux 完整版（Python 3 零依赖，含 Native Messaging / 极简窗口 / Tkinter GUI / SSH TUI）与标准 Debian `.deb` 构建器 |
 
 ### Linux（Debian / Ubuntu）一键安装
 
-从 [Releases 页面](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.5.0_all.deb` 后执行：
+从 [Releases 页面](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.0_all.deb` 后执行：
 
 ```bash
-sudo apt update && sudo apt install ./video-downloader_1.5.0_all.deb
+sudo apt update && sudo apt install ./video-downloader_1.6.0_all.deb
 video-downloader
 ```
 

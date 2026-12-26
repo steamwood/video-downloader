@@ -6,13 +6,13 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.5.0 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.6.0 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
-$AppVersion         = 'v1.5.0'
+$AppVersion         = 'v1.6.0'
 $AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
@@ -24,6 +24,17 @@ $IconFile           = Join-Path $BaseDir 'app.ico'
 $ConfFile           = Join-Path $BaseDir 'yt-dlp.conf'
 $StateFile          = Join-Path $BaseDir 'launcher.json'
 $DefaultDownloadDir = Join-Path $BaseDir 'Downloads'
+$NativeHostName            = 'com.steamwood.videodownloader'
+$ChromeExtId               = 'bpkddlfdkddbleehclcfmonjdpjlfokp'
+$FirefoxExtId              = 'video-downloader@steamwood.dev'
+$NativeManifestFile        = Join-Path $BaseDir 'native_host_manifest.json'
+$NativeManifestFirefoxFile = Join-Path $BaseDir 'native_host_manifest_firefox.json'
+$NativeHostCmd             = Join-Path $BaseDir 'native_host.cmd'
+$NativeHostExe             = Join-Path $BaseDir 'native_host.exe'
+$NativeHostCs              = Join-Path $BaseDir 'native_host.cs'
+$GuiDownloaderPs1          = Join-Path $BaseDir 'gui_downloader.ps1'
+$ChromeExtDir              = Join-Path $BaseDir 'chrome-extension'
+$FirefoxExtDir             = Join-Path $BaseDir 'firefox-extension'
 
 # Prepend BaseDir to PATH so portable ffmpeg/ffprobe/deno/aria2c always resolve cleanly
 $env:PATH = "$BaseDir;$env:PATH"
@@ -2166,12 +2177,45 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     [void]$cmbSec.Items.Add('（无 — 仅压制单语字幕）')
     if ($hasSubs) {
         foreach ($t in $tracks) { [void]$cmbPri.Items.Add($t.DisplayText); [void]$cmbSec.Items.Add($t.DisplayText) }
-        $cmbPri.SelectedIndex = 0
+        # Default bilingual selection: Primary = Chinese, Secondary = English (or Japanese)
+        $defPriIdx = -1; $bestPriSc = 9999
+        for ($i = 0; $i -lt $tracks.Count; $i++) {
+            $lc = ([string]$tracks[$i].Code).ToLowerInvariant(); $src = [string]$tracks[$i].Source
+            if ($lc -notmatch '^(ai-)?zh($|-)') { continue }
+            $sc = if ($src -ne 'auto') {
+                if ($lc -in @('zh-hans','zh-cn','zh')) { 10 } elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*') { 12 } elseif ($lc -like 'ai-zh*') { 16 } else { 20 }
+            } else {
+                if ($lc -in @('zh-hans','zh-cn','zh')) { 30 } elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*') { 32 } else { 38 }
+            }
+            if ($sc -lt $bestPriSc) { $bestPriSc = $sc; $defPriIdx = $i }
+        }
+        if ($defPriIdx -lt 0) { $defPriIdx = 0 }
+        $cmbPri.SelectedIndex = $defPriIdx
+
+        $defSecCombo = 0; $bestSecSc = 9999
+        $priLc = ([string]$tracks[$defPriIdx].Code).ToLowerInvariant()
+        $priIsZh = ($priLc -match '^(ai-)?zh($|-)')
+        for ($k = 0; $k -lt $tracks.Count; $k++) {
+            if ($k -eq $defPriIdx) { continue }
+            $lc = ([string]$tracks[$k].Code).ToLowerInvariant(); $src = [string]$tracks[$k].Source
+            $isEn = ($lc -match '^(ai-)?en($|-)'); $isJa = ($lc -match '^(ai-)?(ja|jpn)($|-)')
+            $sc = 9999
+            if ($priIsZh) {
+                if ($isEn)     { $sc = if ($src -ne 'auto') { if ($lc -in @('en','en-orig','en-us','en-gb')) { 10 } else { 14 } } elseif ($lc -eq 'en-orig') { 30 } elseif ($lc -in @('en','en-us','en-gb')) { 50 } else { 54 } }
+                elseif ($isJa) { $sc = if ($src -ne 'auto') { if ($lc -in @('ja','ja-orig','ja-jp')) { 18 } else { 22 } } elseif ($lc -eq 'ja-orig') { 32 } elseif ($lc -in @('ja','ja-jp')) { 60 } else { 64 } }
+            } elseif ($priLc -match '^(ai-)?en($|-)' -and $isJa) {
+                $sc = if ($src -ne 'auto') { 10 } elseif ($lc -eq 'ja-orig') { 20 } else { 30 }
+            } elseif ($priLc -match '^(ai-)?(ja|jpn)($|-)' -and $isEn) {
+                $sc = if ($src -ne 'auto') { 10 } elseif ($lc -eq 'en-orig') { 20 } else { 30 }
+            }
+            if ($sc -lt $bestSecSc) { $bestSecSc = $sc; $defSecCombo = $k + 1 }
+        }
+        $cmbSec.SelectedIndex = $defSecCombo
     } else {
         [void]$cmbPri.Items.Add('（无可用字幕）')
         $cmbPri.SelectedIndex = 0
+        $cmbSec.SelectedIndex = 0
     }
-    $cmbSec.SelectedIndex = 0
 
     $cmbBurnMode = New-Object System.Windows.Forms.ComboBox; $cmbBurnMode.DropDownStyle = 'DropDownList'
     $cmbBurnMode.Items.AddRange(@(
@@ -2500,6 +2544,9 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [st
     $argsList.Add('--embed-metadata')
     $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
     $argsList.Add('--http-chunk-size');    $argsList.Add('10M')
+    $argsList.Add('--socket-timeout');     $argsList.Add('15')
+    $argsList.Add('--retries');            $argsList.Add('6')
+    $argsList.Add('--fragment-retries');   $argsList.Add('6')
     $argsList.Add('-S');                   $argsList.Add('res,fps,proto:https')
     $argsList.Add('-P');                   $argsList.Add($effectiveDir)
 
@@ -2518,7 +2565,7 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [st
             $aria2Note = 'yt-dlp 原生 10M 分块（SOCKS 代理自动回退）'
         } else {
             $aria2Conn = if ($aria2Connections -gt 0) { $aria2Connections } elseif ($site -eq 'Bilibili') { 4 } else { 8 }
-            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=false --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
             if (-not $manualProxy -and $sysProxy) {
                 $aria2Opts += " --all-proxy=$sysProxy"
             }
@@ -4098,9 +4145,14 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
         foreach ($v in $choice.Videos) {
             $isVidOnly = ($null -eq $pa)
             $baseSpec = if ($v.HasAudio -or $isVidOnly) { $v.FormatId } else { "$($v.FormatId)+$($pa.FormatId)" }
-            # On multi-P videos, append fallback matching video-only vs video+audio intent
+            # On multi-P videos, append resolution-capped fallback matching video-only vs video+audio intent
+            $capH = [int]$v.QualityRank
             $spec = if ($choice.IsMultiP) {
-                if ($isVidOnly) { "$baseSpec/bv*[acodec=none]/bv*" } else { "$baseSpec/bv*+ba/b" }
+                if ($isVidOnly) {
+                    if ($capH -gt 0) { "$baseSpec/bv*[height<=$capH][acodec=none]/bv*[height<=$capH]/bv*[acodec=none]/bv*" } else { "$baseSpec/bv*[acodec=none]/bv*" }
+                } else {
+                    if ($capH -gt 0) { "$baseSpec/$($v.FormatId)+ba/bv*[height<=$capH]+ba/b[height<=$capH]/bv*+ba/b" } else { "$baseSpec/bv*+ba/b" }
+                }
             } else { $baseSpec }
             $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($pa -and -not $v.HasAudio) { " + $($pa.CodecShort)" } elseif ($isVidOnly) { ' [纯视频·无音频]' })"
             $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = $lbl; IsAudioOnly = $false; IsVideoOnly = $isVidOnly })
@@ -5710,10 +5762,11 @@ function Show-BeginnerGuide($state) {
         Write-Host "  [4] B 站只能下 720P？如何登录账号解锁 1080P60 / 4K / 大会员"
         Write-Host "  [5] YouTube 连不上或速度慢？代理怎么设置"
         Write-Host "  [6] 一键检测本机硬件适配状态（显卡加速 / 代理 / 磁盘空间）" -ForegroundColor Green
+        Write-Host "  [7] Chrome / Edge 浏览器插件（网页内一键唤起极简窗口并同步 Cookie）" -ForegroundColor Cyan
         Write-Host "  [0] 返回主界面"
         Write-Host ""
 
-        switch ((Read-Host "输入编号查看详细说明 [0-6]").Trim()) {
+        switch ((Read-Host "输入编号查看详细说明 [0-7]").Trim()) {
             '1' {
                 Write-Host "`n--- [1] 3 步快速下载视频 ---" -ForegroundColor Yellow
                 Write-Host "  第 1 步：在浏览器地址栏或手机分享中复制视频链接（带中文标题文案也没关系，会自动提取）。"
@@ -5756,9 +5809,10 @@ function Show-BeginnerGuide($state) {
                 Write-Host "  • 以后想恢复直连，按 [P] 输入 clear 回车即可清除。"
             }
             '6' { Show-DeviceDiagnostics $state }
+            '7' { Show-BrowserExtensionManager -state $state }
             '0' { return }
             ''  { return }
-            default { Write-Host "无效选项，请输入 0 到 6 之间的数字。" -ForegroundColor Red }
+            default { Write-Host "无效选项，请输入 0 到 7 之间的数字。" -ForegroundColor Red }
         }
     }
 }
@@ -5811,6 +5865,238 @@ function Show-StorageSettings($state) {
     }
 }
 
+function Get-BrowserNativeHostRegPaths {
+    return @(
+        @{ Name = 'Chrome';   Kind = 'chromium'; Path = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$NativeHostName" }
+        @{ Name = 'Edge';     Kind = 'chromium'; Path = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$NativeHostName" }
+        @{ Name = 'Brave';    Kind = 'chromium'; Path = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$NativeHostName" }
+        @{ Name = 'Chromium'; Kind = 'chromium'; Path = "HKCU:\Software\Chromium\NativeMessagingHosts\$NativeHostName" }
+        @{ Name = 'Firefox';  Kind = 'firefox';  Path = "HKCU:\Software\Mozilla\NativeMessagingHosts\$NativeHostName" }
+    )
+}
+
+function Ensure-CompiledNativeHost {
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $needBuild = (-not (Test-Path -LiteralPath $NativeHostExe))
+    if (-not $needBuild -and (Test-Path -LiteralPath $NativeHostCs)) {
+        try {
+            if ((Get-Item -LiteralPath $NativeHostCs).LastWriteTimeUtc -gt (Get-Item -LiteralPath $NativeHostExe).LastWriteTimeUtc) {
+                $needBuild = $true
+            }
+        } catch {}
+    }
+    if ($needBuild -and (Test-Path -LiteralPath $csc) -and (Test-Path -LiteralPath $NativeHostCs)) {
+        $r = Invoke-ExeFirstLine $csc @('/nologo','/optimize+','/target:exe','/r:System.Web.Extensions.dll',"/out:$NativeHostExe",$NativeHostCs) 20000
+        if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $NativeHostExe)) { return $NativeHostExe }
+    }
+    if (Test-Path -LiteralPath $NativeHostExe) { return $NativeHostExe }
+    return $NativeHostCmd
+}
+
+function Get-BrowserNativeHostStatus {
+    $manifestOk = $false
+    if (Test-Path -LiteralPath $NativeManifestFile) {
+        try {
+            $m = Get-Content -LiteralPath $NativeManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (($m.path -ieq $NativeHostExe -and (Test-Path -LiteralPath $NativeHostExe)) -or ($m.path -ieq $NativeHostCmd -and (Test-Path -LiteralPath $NativeHostCmd))) { $manifestOk = $true }
+        } catch {}
+    }
+    $ffManifestOk = $false
+    if (Test-Path -LiteralPath $NativeManifestFirefoxFile) {
+        try {
+            $mf = Get-Content -LiteralPath $NativeManifestFirefoxFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (($mf.path -ieq $NativeHostExe -and (Test-Path -LiteralPath $NativeHostExe)) -or ($mf.path -ieq $NativeHostCmd -and (Test-Path -LiteralPath $NativeHostCmd))) { $ffManifestOk = $true }
+        } catch {}
+    }
+    $regOk = $false; $ffRegOk = $false
+    foreach ($entry in (Get-BrowserNativeHostRegPaths)) {
+        if (Test-Path -LiteralPath $entry.Path) {
+            try {
+                $val = (Get-ItemProperty -LiteralPath $entry.Path -Name '(default)' -ErrorAction SilentlyContinue).'(default)'
+                if ($entry.Kind -eq 'firefox') {
+                    if ($val -ieq $NativeManifestFirefoxFile) { $ffRegOk = $true }
+                } else {
+                    if ($val -ieq $NativeManifestFile) { $regOk = $true }
+                }
+            } catch {}
+        }
+    }
+    return [PSCustomObject]@{
+        Ready           = ($manifestOk -and $regOk -and ((Test-Path -LiteralPath $NativeHostExe) -or (Test-Path -LiteralPath $NativeHostCmd)) -and (Test-Path -LiteralPath $GuiDownloaderPs1))
+        FirefoxReady    = ($ffManifestOk -and $ffRegOk)
+        ManifestOk      = $manifestOk
+        RegistryOk      = $regOk
+        ExtensionDir    = (Test-Path -LiteralPath $ChromeExtDir)
+        FirefoxExtDirOk = (Test-Path -LiteralPath $FirefoxExtDir)
+    }
+}
+
+function Register-BrowserNativeHost {
+    if (-not (Test-Path -LiteralPath $GuiDownloaderPs1) -or (-not (Test-Path -LiteralPath $NativeHostCmd) -and -not (Test-Path -LiteralPath $NativeHostCs))) {
+        Write-Host "[失败] 当前目录缺少 native_host.cs / native_host.cmd 或 gui_downloader.ps1，无法注册浏览器关联。" -ForegroundColor Red
+        return $false
+    }
+    $hostTarget = Ensure-CompiledNativeHost
+    $utf8NoBomLoc = [System.Text.UTF8Encoding]::new($false)
+
+    $manifestObj = [ordered]@{
+        name            = $NativeHostName
+        description     = 'Video Downloader Companion Native Messaging Host'
+        path            = $hostTarget
+        type            = 'stdio'
+        allowed_origins = @("chrome-extension://$ChromeExtId/")
+    }
+    [System.IO.File]::WriteAllText($NativeManifestFile, ($manifestObj | ConvertTo-Json -Depth 4) + "`r`n", $utf8NoBomLoc)
+
+    $ffManifestObj = [ordered]@{
+        name               = $NativeHostName
+        description        = 'Video Downloader Companion Native Messaging Host (Firefox)'
+        path               = $hostTarget
+        type               = 'stdio'
+        allowed_extensions = @($FirefoxExtId)
+    }
+    [System.IO.File]::WriteAllText($NativeManifestFirefoxFile, ($ffManifestObj | ConvertTo-Json -Depth 4) + "`r`n", $utf8NoBomLoc)
+
+    foreach ($entry in (Get-BrowserNativeHostRegPaths)) {
+        if (-not (Test-Path -LiteralPath $entry.Path)) {
+            New-Item -Path $entry.Path -Force | Out-Null
+        }
+        $targetJson = if ($entry.Kind -eq 'firefox') { $NativeManifestFirefoxFile } else { $NativeManifestFile }
+        Set-ItemProperty -LiteralPath $entry.Path -Name '(default)' -Value $targetJson
+    }
+    return $true
+}
+
+function Unregister-BrowserNativeHost {
+    foreach ($entry in (Get-BrowserNativeHostRegPaths)) {
+        if (Test-Path -LiteralPath $entry.Path) {
+            Remove-Item -LiteralPath $entry.Path -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($mf in @($NativeManifestFile, $NativeManifestFirefoxFile)) {
+        if (Test-Path -LiteralPath $mf) {
+            Remove-Item -LiteralPath $mf -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-BrowserNativeHostPing {
+    $hostTarget = Ensure-CompiledNativeHost
+    if (-not (Test-Path -LiteralPath $hostTarget)) {
+        return [PSCustomObject]@{ Ok = $false; Detail = '缺少 native_host.exe / native_host.cmd' }
+    }
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $hostTarget
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $utf8 = [System.Text.UTF8Encoding]::new($false)
+        $reqBytes = $utf8.GetBytes('{"action":"ping"}')
+        $lenBytes = [System.BitConverter]::GetBytes([uint32]$reqBytes.Length)
+        $p.StandardInput.BaseStream.Write($lenBytes, 0, 4)
+        $p.StandardInput.BaseStream.Write($reqBytes, 0, $reqBytes.Length)
+        $p.StandardInput.BaseStream.Flush()
+        $p.StandardInput.Close()
+
+        $outMs = [System.IO.MemoryStream]::new()
+        $p.StandardOutput.BaseStream.CopyTo($outMs)
+        [void]$p.WaitForExit(8000)
+        $raw = $outMs.ToArray()
+        if ($raw.Length -lt 4) { return [PSCustomObject]@{ Ok = $false; Detail = '宿主无响应' } }
+        $rLen = [System.BitConverter]::ToUInt32($raw, 0)
+        if ($raw.Length -ne (4 + $rLen)) { return [PSCustomObject]@{ Ok = $false; Detail = "协议帧异常（期望 $($rLen + 4) 字节，实际 $($raw.Length) 字节）" } }
+        $resp = $utf8.GetString($raw, 4, [int]$rLen) | ConvertFrom-Json
+        if ($resp.ok -eq $true) {
+            return [PSCustomObject]@{ Ok = $true; Detail = "通道正常 · 版本 $($resp.version) · 极简窗口$(if ($resp.guiReady) { '就绪' } else { '缺失' })" }
+        }
+        return [PSCustomObject]@{ Ok = $false; Detail = [string]$resp.error }
+    } catch {
+        return [PSCustomObject]@{ Ok = $false; Detail = $_.Exception.Message }
+    }
+}
+
+function Show-BrowserExtensionManager($state) {
+    while ($true) {
+        $st = Get-BrowserNativeHostStatus
+        Write-Host ""
+        Write-Host "================ 浏览器插件与极简窗口管理 ================" -ForegroundColor Cyan
+        Write-Host "  通信通道 : Chrome / Edge / Brave / Chromium / Firefox Native Messaging（零后台常驻）" -ForegroundColor Gray
+        Write-Host "  宿主标识 : $NativeHostName" -ForegroundColor Gray
+        Write-Host "  关联状态 : $(if ($st.Ready -and $st.FirefoxReady) { '已关联 Chrome / Edge / Brave / Chromium / Firefox（即装即用）' } elseif ($st.Ready) { '已关联 Chromium 系（按 [1] 可同步补全 Firefox 关联）' } else { '尚未关联（请按 [1] 一键注册，无需管理员权限）' })" -ForegroundColor $(if ($st.Ready -and $st.FirefoxReady) { 'Green' } else { 'Yellow' })
+        Write-Host "  Chromium : $ChromeExtDir $(if ($st.ExtensionDir) { '[就绪]' } else { '[缺失]' })" -ForegroundColor $(if ($st.ExtensionDir) { 'Gray' } else { 'Red' })
+        Write-Host "  Firefox  : $FirefoxExtDir $(if ($st.FirefoxExtDirOk) { '[就绪]' } else { '[缺失]' })" -ForegroundColor $(if ($st.FirefoxExtDirOk) { 'Gray' } else { 'Red' })
+        Write-Host "----------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  三步上手：" -ForegroundColor White
+        Write-Host "    1. 在下方输入 1 一键编译原生宿主并注册全浏览器关联（移动目录后重按一次即可）" -ForegroundColor Gray
+        Write-Host "    2. Chrome/Edge/Chromium/Brave：扩展页开「开发者模式」-> 加载 chrome-extension 文件夹" -ForegroundColor Gray
+        Write-Host "    3. Firefox：地址栏输入 about:debugging#/runtime/this-firefox -> 临时载入附加组件 -> 选 firefox-extension\manifest.json" -ForegroundColor Gray
+        Write-Host "----------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  [1] 一键注册 / 更新全浏览器关联（Chrome / Edge / Brave / Chromium / Firefox）" -ForegroundColor Green
+        Write-Host "  [2] 打开 chrome-extension 文件夹（Chrome / Edge / Chromium / Brave）" -ForegroundColor Cyan
+        Write-Host "  [3] 打开 firefox-extension 文件夹（Firefox 专用）" -ForegroundColor Cyan
+        Write-Host "  [4] 预览谷歌 Material Design 3 极简下载窗口" -ForegroundColor White
+        Write-Host "  [5] 自检 Native Messaging 本地通道连通性" -ForegroundColor White
+        Write-Host "  [6] 取消全浏览器关联（清理注册表与本地清单）" -ForegroundColor DarkYellow
+        Write-Host "  [0] 返回主界面" -ForegroundColor Gray
+        $c = (Read-Host "请选择 [0-6]").Trim()
+        switch ($c) {
+            '1' {
+                if (Register-BrowserNativeHost) {
+                    Write-Host "[完成] 已为当前用户注册 Chrome / Edge / Brave / Chromium / Firefox 本地通信关联！" -ForegroundColor Green
+                    Write-Host "       Chromium 清单: $NativeManifestFile" -ForegroundColor Gray
+                    Write-Host "       Firefox  清单: $NativeManifestFirefoxFile" -ForegroundColor Gray
+                }
+                Start-Sleep -Milliseconds 1000
+            }
+            '2' {
+                if (Test-Path -LiteralPath $ChromeExtDir) {
+                    Start-Process explorer.exe -ArgumentList "`"$ChromeExtDir`""
+                } else {
+                    Write-Host "[提示] 未找到 $ChromeExtDir 文件夹。" -ForegroundColor Red
+                    Start-Sleep -Milliseconds 900
+                }
+            }
+            '3' {
+                if (Test-Path -LiteralPath $FirefoxExtDir) {
+                    Start-Process explorer.exe -ArgumentList "`"$FirefoxExtDir`""
+                } else {
+                    Write-Host "[提示] 未找到 $FirefoxExtDir 文件夹。" -ForegroundColor Red
+                    Start-Sleep -Milliseconds 900
+                }
+            }
+            '4' {
+                if (Test-Path -LiteralPath $GuiDownloaderPs1) {
+                    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                    $psi = [System.Diagnostics.ProcessStartInfo]::new($psExe, "-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$GuiDownloaderPs1`" -PreviewMode")
+                    $psi.WorkingDirectory = $BaseDir; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                    [void][System.Diagnostics.Process]::Start($psi)
+                    Write-Host "[已启动] 极简窗口已弹出（无黑框）。" -ForegroundColor Green
+                } else {
+                    Write-Host "[提示] 未找到 gui_downloader.ps1。" -ForegroundColor Red
+                }
+                Start-Sleep -Milliseconds 900
+            }
+            '5' {
+                Write-Host "正在发送 Native Messaging 协议 ping..." -ForegroundColor Cyan
+                $res = Test-BrowserNativeHostPing
+                if ($res.Ok) { Write-Host "[通过] $($res.Detail)" -ForegroundColor Green }
+                else         { Write-Host "[失败] $($res.Detail)" -ForegroundColor Red }
+                Read-Host "按回车键继续"
+            }
+            '6' {
+                Unregister-BrowserNativeHost
+                Write-Host "[完成] 已移除全浏览器本地关联项。" -ForegroundColor Yellow
+                Start-Sleep -Milliseconds 900
+            }
+            default { return }
+        }
+    }
+}
+
 function Show-Header($state) {
     Sync-BackgroundMaintenance -state $state -WaitMs 0
     if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch {} }
@@ -5831,8 +6117,8 @@ function Show-Header($state) {
     $compColor = if ($state.DenoPendingUpdate -or $state.FfmpegPendingUpdate -or $state.Aria2PendingUpdate -or $state.DenoAvailableVersion -or $state.FfmpegAvailableVersion -or $state.Aria2AvailableVersion) { 'Yellow' } else { 'Gray' }
     Write-Host "  配套组件 : $(Get-ComponentStatusLine $state)" -ForegroundColor $compColor
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  快捷命令 : [H] 新手指南  [K] 账号与Cookie  [S] 归档与加速  [U] 更新管理  [P] 代理" -ForegroundColor DarkCyan
-    Write-Host "             [O] 打开目录  [D] 更改目录  [L] 桌面图标  [A] 自动更新  [C] 配置  [Q] 退出" -ForegroundColor DarkCyan
+    Write-Host "  快捷命令 : [H] 新手指南  [B] 浏览器插件  [K] 账号与Cookie  [S] 归档与加速  [U] 更新管理" -ForegroundColor DarkCyan
+    Write-Host "             [P] 代理  [O] 打开目录  [D] 更改目录  [L] 桌面图标  [A] 自动更新  [C] 配置  [Q] 退出" -ForegroundColor DarkCyan
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ""
 }
@@ -5911,6 +6197,7 @@ try {
         switch -Regex ($userInput) {
             '^[qQ]$' { break }
             '^[hH\?]$' { Show-BeginnerGuide -state $state; continue }
+            '^[bB]$' { Show-BrowserExtensionManager -state $state; continue }
             '^[kK]$' { Show-CookieManager -state $state; continue }
             '^[sS]$' { Show-StorageSettings -state $state; continue }
             '^[uU]$' { Show-UpdateManager -state $state; continue }

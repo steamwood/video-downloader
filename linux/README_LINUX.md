@@ -1,16 +1,16 @@
 # 视频下载器 Linux 版（Debian / Ubuntu `.deb` 安装包指南）
 
-本目录提供与 Windows `v1.5.0` 核心功能对齐的 **Linux 完整版**（纯 Python 3 零第三方 pip 依赖，跨架构 `Architecture: all`，支持 x86_64 与 ARM64 / 树莓派），并附带标准 Debian `.deb` 安装包构建器。
+本目录提供与 Windows `v1.6.0` 核心功能对齐的 **Linux 完整版**（纯 Python 3 零第三方 pip 依赖，跨架构 `Architecture: all`，支持 x86_64 与 ARM64 / 树莓派），并附带标准 Debian `.deb` 安装包构建器（自动注册 **Chrome / Chromium / Edge / Brave / Firefox** Native Messaging 本地宿主并内置双端浏览器插件）。
 
 ---
 
 ## 一、一键安装（Debian 11/12/13 · Ubuntu 20.04/22.04/24.04 · Mint · Kali）
 
-从 [GitHub Releases](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.5.0_all.deb` 后执行：
+从 [GitHub Releases](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.0_all.deb` 后执行：
 
 ```bash
 sudo apt update
-sudo apt install ./video-downloader_1.5.0_all.deb
+sudo apt install ./video-downloader_1.6.0_all.deb
 ```
 
 > 使用 `sudo apt install ./xxx.deb`（而非裸 `dpkg -i`）会自动安装所需依赖（`python3`、`ffmpeg`、`curl`）以及推荐组件（`aria2` 多线程引擎、`python3-tk` 图形工作台、`fonts-noto-cjk` 中文字体、`xdg-utils`）。
@@ -46,6 +46,7 @@ sudo apt install ./video-downloader_1.5.0_all.deb
 | **Linux 硬件 GPU 自动加速** | 自动探测 NVIDIA `NVENC`、Intel/AMD `VAAPI` (`/dev/dri/renderD128`)，不可用时无缝回退 CPU `libx264` |
 | **图形工作台 + SSH 终端双模** | 桌面环境自动弹出 Tkinter 可视化工作台；无桌面的 SSH 服务器自动降级为完整终端交互选轨 |
 | **急停与原链留存** | 随时 `Esc` / `Ctrl+C` 整进程组毫秒级急停 + 清理半成品；自动按平台分子目录并生成 `.desktop` 网页原链快捷方式 + MP4/MKV 元数据 |
+| **Chrome / Chromium / Edge / Brave / Firefox 伴侣插件（`v1.6.0`）** | `.deb` 安装时已自动写入 Chrome / Chromium / Edge / Brave 与 Firefox (`/usr/lib/mozilla/native-messaging-hosts/`) 宿主清单（也可在主界面按 `[B]` 一键写入用户级清单）；Chromium 系加载 `/usr/share/video-downloader/chrome-extension`，Firefox 载入 `/usr/share/video-downloader/firefox-extension/manifest.json` 即可在视频页一键唤起亮暗联动极简窗口并自动同步登录态 Cookie（权限 `600`） |
 
 ---
 

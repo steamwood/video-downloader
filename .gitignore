@@ -5,6 +5,10 @@ _runtime_cookies_*
 
 # Local runtime state & temp working dirs
 launcher.json
+native_host_manifest.json
+native_host_manifest_firefox.json
+__pycache__/
+*.pyc
 _sub_work_*
 _dl_work_*
 _dl_rec_*
@@ -12,6 +16,7 @@ _run_work_*
 _tmp_*
 *.bak
 *.new
+*.deb
 
 # Large third-party binaries (auto-bootstrapped on first run)
 *.exe

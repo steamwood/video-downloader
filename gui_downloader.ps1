@@ -1,0 +1,3911 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Video Downloader Companion — Dedicated Minimalist Google Material Design 3 Window (WPF)
+    - Single-instance with live IPC Inbox + Built-in Download & Subtitle Processing Queue:
+        * Click same URL -> focus existing window
+        * Click different URL while idle -> seamlessly swap in-place (zero flicker)
+        * Click different URL while downloading/burning -> NEVER kills running download! Shows live
+          Queue Card below while letting you configure & enqueue the new video cleanly!
+    - Real-time Light & Dark Google Material Design 3 theme (follows webpage & Windows system theme + 1-click toggle)
+    - Fixed aria2c \r progress parsing + Bilibili PCDN TLS immunity + automatic native OpenSSL fallback
+    - 100% non-blocking async subtitle fetch & zero-overlap GPU bilingual burn (no 10s timeout!)
+    - Symmetrical Video/Audio pickers with explicit Video-Only, Audio-Only & mutual-empty guardrails
+#>
+param(
+    [string]$JobFile = '',
+    [string]$Url = '',
+    [string]$Mode = 'window',
+    [string]$Title = '',
+    [string]$ThemeOverride = '',
+    [switch]$PreviewMode,
+    [switch]$PreviewQueue,
+    [string]$ScreenshotOut = '',
+    [switch]$ExpandForScreenshot
+)
+
+$ErrorActionPreference = 'Continue'
+
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+
+$AppVersion         = 'v1.6.0'
+$BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
+$YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
+$FfmpegExe          = Join-Path $BaseDir 'ffmpeg.exe'
+$FfprobeExe         = Join-Path $BaseDir 'ffprobe.exe'
+$Aria2Exe           = Join-Path $BaseDir 'aria2c.exe'
+$NativeHostExe      = Join-Path $BaseDir 'native_host.exe'
+$NativeHostCs       = Join-Path $BaseDir 'native_host.cs'
+$IconFile           = Join-Path $BaseDir 'app.ico'
+$StateFile          = Join-Path $BaseDir 'launcher.json'
+$DefaultDownloadDir = Join-Path $BaseDir 'Downloads'
+$InstanceFile       = Join-Path $env:TEMP 'vd_gui_instance.json'
+$InboxDir           = Join-Path $env:TEMP 'vd_gui_inbox'
+
+$env:PATH = "$BaseDir;$env:PATH"
+$env:PYTHONUNBUFFERED = '1'
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+# ============================================================================
+# 1. Shared Engine Helpers
+# ============================================================================
+function Load-LauncherConfig {
+    $cfg = [PSCustomObject]@{
+        Proxy            = ''
+        DownloadDir      = $DefaultDownloadDir
+        CookieMode       = 'file'
+        CookieBrowser    = 'firefox'
+        PreferredEncoder = ''
+        SiteSubfolder    = $true
+        SaveUrlShortcut  = $true
+        UseAria2         = $true
+    }
+    if (Test-Path -LiteralPath $StateFile) {
+        try {
+            $loaded = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($p in @('Proxy', 'DownloadDir', 'CookieMode', 'CookieBrowser', 'PreferredEncoder')) {
+                if ($null -ne $loaded.$p -and ($p -ne 'DownloadDir' -or -not [string]::IsNullOrWhiteSpace([string]$loaded.$p))) {
+                    $cfg.$p = [string]$loaded.$p
+                }
+            }
+            foreach ($p in @('SiteSubfolder', 'SaveUrlShortcut', 'UseAria2')) {
+                if ($null -ne $loaded.$p) { $cfg.$p = [bool]$loaded.$p }
+            }
+        } catch {}
+    }
+    if ($cfg.CookieMode -notin @('file', 'browser')) { $cfg.CookieMode = 'file' }
+    if ([string]::IsNullOrWhiteSpace($cfg.CookieBrowser)) { $cfg.CookieBrowser = 'firefox' }
+    return $cfg
+}
+
+function Test-WindowsDarkTheme {
+    try {
+        $v = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme' -ErrorAction SilentlyContinue).AppsUseLightTheme
+        if ($null -ne $v -and [int]$v -eq 0) { return $true }
+    } catch {}
+    return $false
+}
+
+function Get-SystemProxyAddress {
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$reg.ProxyServer)) {
+            $srv = ([string]$reg.ProxyServer).Trim()
+            if ($srv -match '(?i)https?=([^;\s]+)') { return "http://$($Matches[1])" }
+            if ($srv -notmatch '^[a-zA-Z]+://') { return "http://$srv" }
+            return $srv
+        }
+    } catch {}
+    return ''
+}
+
+function Detect-Site([string]$u) {
+    if ($u -match '(?i)(bilibili\.com|b23\.tv|bili2233\.cn)') { return 'Bilibili' }
+    if ($u -match '(?i)(youtube\.com|youtu\.be)')             { return 'YouTube' }
+    if ($u -match '(?i)(douyin\.com|iesdouyin\.com)')         { return 'Douyin' }
+    if ($u -match '(?i)(twitter\.com|x\.com)')                { return 'X/Twitter' }
+    return '通用站点'
+}
+
+function Get-CanonicalVideoKey([string]$url) {
+    $u = ([string]$url).Trim()
+    if ($u -match '(?i)bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)') {
+        $vid = $Matches[1]
+        $pNum = '1'
+        if ($u -match '(?i)[?&]p=(\d+)') { $pNum = $Matches[1] }
+        return "bili:$($vid):p$pNum"
+    }
+    if ($u -match '(?i)bilibili\.com/bangumi/play/(ep\d+|ss\d+)') { return "bili:$($Matches[1].ToLowerInvariant())" }
+    if ($u -match '(?i)(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})') {
+        return "yt:$($Matches[1])"
+    }
+    try {
+        $uri = [System.Uri]::new($u)
+        return "$($uri.Scheme.ToLowerInvariant())://$($uri.Host.ToLowerInvariant())$($uri.AbsolutePath.TrimEnd('/'))$($uri.Query)"
+    } catch { return $u.Split('#')[0].TrimEnd('/') }
+}
+
+function Get-SiteFolderName([string]$site, [string]$u = '') {
+    switch ($site) {
+        'Bilibili'  { return 'Bilibili' }
+        'YouTube'   { return 'YouTube' }
+        'Douyin'    { return 'Douyin' }
+        'X/Twitter' { return 'X_Twitter' }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($u)) {
+        try {
+            $h = ([System.Uri]::new($u)).Host.ToLowerInvariant()
+            if ($h -like '*tiktok.com')       { return 'TikTok' }
+            if ($h -like '*nicovideo.jp')     { return 'Niconico' }
+            if ($h -like '*vimeo.com')        { return 'Vimeo' }
+            if ($h -like '*twitch.tv')        { return 'Twitch' }
+            if ($h -like '*instagram.com')    { return 'Instagram' }
+            if ($h -like '*weibo.com')        { return 'Weibo' }
+            if ($h -like '*xiaohongshu.com' -or $h -like '*xhslink.com') { return 'Xiaohongshu' }
+            if ($h -like '*facebook.com' -or $h -like '*fb.watch')       { return 'Facebook' }
+            if ($h -like '*acfun.cn')         { return 'AcFun' }
+            $cleanHost = ($h -replace '^(www\.|m\.)', '') -replace '[^a-zA-Z0-9\.\-_]', '_'
+            if (-not [string]::IsNullOrWhiteSpace($cleanHost)) { return $cleanHost }
+        } catch {}
+    }
+    return '其他站点'
+}
+
+function Get-EffectiveDownloadDir([string]$site, $cfg, [string]$u = '') {
+    $baseOut = if ($cfg -and -not [string]::IsNullOrWhiteSpace($cfg.DownloadDir)) { $cfg.DownloadDir } else { $DefaultDownloadDir }
+    $dir = if ($cfg -and $cfg.SiteSubfolder) { Join-Path $baseOut (Get-SiteFolderName $site $u) } else { $baseOut }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return $dir
+}
+
+function Resolve-CookieFile([string]$site) {
+    if ($site -eq 'Bilibili') {
+        $p = Join-Path $BaseDir 'bilibili_cookies.txt'
+        if (Test-Path -LiteralPath $p) { return $p }
+    } elseif ($site -eq 'YouTube') {
+        $p = Join-Path $BaseDir 'youtube_cookies.txt'
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    $common = Join-Path $BaseDir 'cookies.txt'
+    if (Test-Path -LiteralPath $common) { return $common }
+    return $null
+}
+
+function Format-FileSize($bytes) {
+    if ($null -eq $bytes -or $bytes -le 0) { return '未知大小' }
+    $b = [double]$bytes
+    if ($b -ge 1GB) { return ('{0:N2} GB' -f ($b / 1GB)) }
+    if ($b -ge 1MB) { return ('{0:N1} MB' -f ($b / 1MB)) }
+    if ($b -ge 1KB) { return ('{0:N0} KB' -f ($b / 1KB)) }
+    return ('{0:N0} B' -f $b)
+}
+
+function Parse-HumanSizeToBytes([string]$s) {
+    if ($s -match '^([0-9]+(?:\.[0-9]+)?)\s*(Ki?B|Mi?B|Gi?B|Ti?B|B)$') {
+        $v = [double]$Matches[1]
+        switch -Regex ($Matches[2]) {
+            '^Ti?B$' { return $v * 1099511627776.0 }
+            '^Gi?B$' { return $v * 1073741824.0 }
+            '^Mi?B$' { return $v * 1048576.0 }
+            '^Ki?B$' { return $v * 1024.0 }
+            default  { return $v }
+        }
+    }
+    return 0.0
+}
+
+function Format-Duration($seconds) {
+    if ($null -eq $seconds -or [double]$seconds -le 0) { return '' }
+    $ts = [TimeSpan]::FromSeconds([int][Math]::Round([double]$seconds))
+    if ($ts.TotalHours -ge 1) { return ('{0:D2}:{1:D2}:{2:D2}' -f [int]$ts.TotalHours, $ts.Minutes, $ts.Seconds) }
+    return ('{0:D2}:{1:D2}' -f $ts.Minutes, $ts.Seconds)
+}
+
+function Format-WinArgList([string[]]$argArray) {
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in $argArray) {
+        if ($null -eq $a -or $a -eq '') { $parts.Add('""'); continue }
+        if ($a -notmatch '[\s"]') { $parts.Add($a); continue }
+        $esc = $a -replace '(\\*)"', '$1$1\"'
+        $esc = $esc -replace '(\\+)$', '$1$1'
+        $parts.Add('"' + $esc + '"')
+    }
+    return ($parts -join ' ')
+}
+
+function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs, [int]$timeoutMs = 15000) {
+    if (-not (Test-Path -LiteralPath $exePath)) { return [PSCustomObject]@{ ExitCode = -1; FirstLine = '' } }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exePath
+    $psi.Arguments = Format-WinArgList $exeArgs
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $utf8NoBom
+    $psi.StandardErrorEncoding = $utf8NoBom
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outText = $p.StandardOutput.ReadToEnd()
+        [void]$p.StandardError.ReadToEnd()
+        $p.WaitForExit($timeoutMs) | Out-Null
+        $first = ''
+        foreach ($ln in ($outText -split "`r?`n")) {
+            $t = $ln.Trim()
+            if ($t -ne '') { $first = $t; break }
+        }
+        return [PSCustomObject]@{ ExitCode = $p.ExitCode; FirstLine = $first }
+    } catch {
+        return [PSCustomObject]@{ ExitCode = -1; FirstLine = '' }
+    }
+}
+
+function Start-HiddenProcess([string]$exePath, [string[]]$argList, [string]$workDir, [string]$stdoutFile, [string]$stderrFile) {
+    $cmdArgs = Format-WinArgList $argList
+    $p = Start-Process -FilePath $exePath -ArgumentList $cmdArgs -WorkingDirectory $workDir -NoNewWindow -PassThru `
+        -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+    # CRITICAL (PS 5.1): Access .Handle immediately so .NET retains the Win32 handle and populates .ExitCode after exit!
+    try { $null = $p.Handle } catch {}
+    return $p
+}
+
+function Stop-ProcessTree($proc) {
+    if ($null -eq $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new('taskkill.exe', "/F /T /PID $($proc.Id)")
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $tk = [System.Diagnostics.Process]::Start($psi)
+            if ($tk) { $tk.WaitForExit(4000) | Out-Null }
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+        }
+    } catch {}
+}
+
+function Read-SharedTextTail([string]$path, [int]$maxBytes = 16384) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return '' }
+    try {
+        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            $len = $fs.Length
+            if ($len -le 0) { return '' }
+            $start = [Math]::Max(0L, $len - [long]$maxBytes)
+            $fs.Position = $start
+            $buf = New-Object byte[] ($len - $start)
+            $read = $fs.Read($buf, 0, $buf.Length)
+            if ($read -le 0) { return '' }
+            return $utf8NoBom.GetString($buf, 0, $read)
+        } finally { $fs.Dispose() }
+    } catch { return '' }
+}
+
+function Write-UrlShortcutForMedia([string]$mediaPath, [string]$sourceUrl, $cfg) {
+    if ($cfg -and -not [bool]$cfg.SaveUrlShortcut) { return }
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or [string]::IsNullOrWhiteSpace($sourceUrl)) { return }
+    if (-not (Test-Path -LiteralPath $mediaPath)) { return }
+    try {
+        $dir = Split-Path -Parent $mediaPath
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($mediaPath)
+        $urlFile = Join-Path $dir "$base.url"
+        $content = "[InternetShortcut]`r`nURL=$($sourceUrl.Trim())`r`n"
+        [System.IO.File]::WriteAllText($urlFile, $content, $utf8NoBom)
+    } catch {}
+}
+
+function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') {
+    $list = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($recordFile) -or -not (Test-Path -LiteralPath $recordFile)) { return @() }
+    foreach ($line in (Get-Content -LiteralPath $recordFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $fp = $line.Trim(); $su = $fallbackUrl
+        $sepIdx = $line.IndexOf('@@URL@@')
+        if ($sepIdx -ge 0) {
+            $fp = $line.Substring(0, $sepIdx).Trim()
+            $uCand = $line.Substring($sepIdx + 7).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($uCand) -and $uCand -ne 'NA') { $su = $uCand }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($fp) -and (Test-Path -LiteralPath $fp)) {
+            $list.Add([PSCustomObject]@{ FilePath = $fp; SourceUrl = $su })
+        }
+    }
+    return @($list)
+}
+
+function Get-AudioCodecName([string]$videoPath) {
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', $videoPath)
+    return $r.FirstLine.ToLowerInvariant()
+}
+
+function Strip-AudioTrackIfPresent([string]$mediaPath) {
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-Path -LiteralPath $mediaPath)) { return }
+    if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return }
+    $aud = Get-AudioCodecName $mediaPath
+    if ([string]::IsNullOrEmpty($aud)) { return }
+    $dir = Split-Path -Parent $mediaPath
+    $ext = [System.IO.Path]::GetExtension($mediaPath)
+    $tmpOut = Join-Path $dir ("_noaud_{0}_{1}{2}" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 6), $ext)
+    $ffArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-i', $mediaPath, '-map', '0:v:0', '-c:v', 'copy', '-an', '-map_metadata', '0')
+    if ($ext -ieq '.mp4') { $ffArgs += @('-movflags', '+faststart') }
+    $ffArgs += $tmpOut
+    $r = Invoke-ExeFirstLine $FfmpegExe $ffArgs 120000
+    if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 4096) {
+        Move-Item -LiteralPath $tmpOut -Destination $mediaPath -Force
+    } elseif (Test-Path -LiteralPath $tmpOut) {
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Clear-PartialDownloadFiles([string[]]$dirs, [DateTime]$sinceTime) {
+    foreach ($d in $dirs) {
+        if ([string]::IsNullOrWhiteSpace($d) -or -not (Test-Path -LiteralPath $d)) { continue }
+        foreach ($f in (Get-ChildItem -LiteralPath $d -File -Recurse -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTime -lt $sinceTime.AddSeconds(-3)) { continue }
+            $n = $f.Name
+            if ($n -like '*.part' -or $n -like '*.aria2' -or $n -like '*.ytdl' -or $n -like '*.part-Frag*' -or $n -match '\.f\d+\.(mp4|m4a|webm|mkv|mp3)$' -or $n -match '\.temp\.(mp4|mkv|webm|m4a)$') {
+                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+# ---- Format & Subtitle Parsers ----
+function Get-VideoCodecShort([string]$vcodec) {
+    $v = ([string]$vcodec).ToLowerInvariant()
+    if ($v -like 'avc1*' -or $v -like 'h264*')                      { return 'H.264' }
+    if ($v -like 'hev1*' -or $v -like 'hvc1*' -or $v -like 'hevc*') { return 'H.265' }
+    if ($v -like 'av01*')                                           { return 'AV1' }
+    if ($v -like 'vp09*' -or $v -like 'vp9*')                       { return 'VP9' }
+    return $vcodec
+}
+
+function Get-AudioCodecShort([string]$acodec, [string]$ext) {
+    $a = ([string]$acodec).ToLowerInvariant()
+    if ($a -like 'flac*')                        { return 'FLAC 无损' }
+    if ($a -like 'ec-3*' -or $a -like 'ac-3*')   { return '杜比全景声' }
+    if ($a -like 'mp4a*')                        { return 'AAC' }
+    if ($a -like 'opus*')                        { return 'Opus' }
+    if ($ext -eq 'mp3')                          { return 'MP3' }
+    return $acodec
+}
+
+function Get-ResolutionLabel($w, $h) {
+    $shortSide = if ($w -and $h) { [Math]::Min([int]$w, [int]$h) } elseif ($h) { [int]$h } else { 0 }
+    if     ($shortSide -ge 4320) { return @{ Rank = 4320; Label = '8K' } }
+    elseif ($shortSide -ge 2160) { return @{ Rank = 2160; Label = '4K' } }
+    elseif ($shortSide -ge 1440) { return @{ Rank = 1440; Label = '2K' } }
+    elseif ($shortSide -ge 1080) { return @{ Rank = 1080; Label = '1080P' } }
+    elseif ($shortSide -ge 720)  { return @{ Rank = 720;  Label = '720P' } }
+    elseif ($shortSide -ge 480)  { return @{ Rank = 480;  Label = '480P' } }
+    elseif ($shortSide -gt 0)    { return @{ Rank = $shortSide; Label = "${shortSide}P" } }
+    return @{ Rank = 0; Label = '标清' }
+}
+
+function Parse-MediaFormats($infoJson) {
+    $videoItems = [System.Collections.Generic.List[object]]::new()
+    $audioItems = [System.Collections.Generic.List[object]]::new()
+    foreach ($f in $infoJson.formats) {
+        $ext = [string]$f.ext
+        $vc = if ($f.vcodec) { [string]$f.vcodec } else { 'none' }
+        $ac = if ($f.acodec) { [string]$f.acodec } else { 'none' }
+        if ($ext -eq 'mhtml' -or ($vc -eq 'none' -and $ac -eq 'none')) { continue }
+        $sz = if ($f.filesize) { [double]$f.filesize } elseif ($f.filesize_approx) { [double]$f.filesize_approx } else { 0 }
+        $tbr = if ($f.tbr) { [double]$f.tbr } elseif ($f.vbr) { [double]$f.vbr } elseif ($f.abr) { [double]$f.abr } else { 0 }
+        $fps = if ($f.fps) { [int][Math]::Round([double]$f.fps) } else { 0 }
+        $proto = if ($f.protocol) { ([string]$f.protocol).ToLowerInvariant() } else { '' }
+        $isHls = ($proto -like 'm3u8*')
+
+        if ($vc -ne 'none') {
+            $res = Get-ResolutionLabel $f.width $f.height
+            $cShort = Get-VideoCodecShort $vc
+            $fpsTag = if ($fps -ge 50) { " ${fps}fps" } else { '' }
+            $hlsTag = if ($isHls) { ' [HLS]' } else { '' }
+            $szTag = if ($sz -gt 0) { " · $(Format-FileSize $sz)" } elseif ($tbr -gt 0) { " · $([int][Math]::Round($tbr))kbps" } else { '' }
+            $videoItems.Add([PSCustomObject]@{
+                FormatId    = [string]$f.format_id
+                QualityRank = $res.Rank
+                IsHls       = $isHls
+                BitrateKbps = [int][Math]::Round($tbr)
+                HasAudio    = ($ac -ne 'none')
+                Label       = "$($res.Label)$fpsTag · $cShort$szTag$hlsTag"
+            })
+        } elseif ($ac -ne 'none') {
+            $aShort = Get-AudioCodecShort $ac $ext
+            $hlsTag = if ($isHls) { ' [HLS]' } else { '' }
+            $brTag = if ($tbr -gt 0) { " $([int][Math]::Round($tbr))kbps" } else { '' }
+            $audioItems.Add([PSCustomObject]@{
+                FormatId    = [string]$f.format_id
+                IsHls       = $isHls
+                BitrateKbps = [int][Math]::Round($tbr)
+                CodecShort  = $aShort
+                Label       = "$aShort$brTag ($(if ($sz -gt 0) { Format-FileSize $sz } else { $ext }))$hlsTag"
+            })
+        }
+    }
+    $sortedVideos = @($videoItems | Sort-Object `
+        @{ Expression = { $_.QualityRank }; Descending = $true }, `
+        @{ Expression = { if ($_.IsHls) { 0 } else { 1 } }; Descending = $true }, `
+        @{ Expression = { $_.BitrateKbps }; Descending = $true })
+    $sortedAudios = @($audioItems | Sort-Object `
+        @{ Expression = { if ($_.IsHls) { 0 } else { 1 } }; Descending = $true }, `
+        @{ Expression = { $_.BitrateKbps }; Descending = $true })
+    return [PSCustomObject]@{
+        Title       = [string]$infoJson.title
+        Uploader    = [string]$infoJson.uploader
+        Duration    = Format-Duration $infoJson.duration
+        DurationSec = if ($infoJson.duration) { [double]$infoJson.duration } else { 0.0 }
+        Videos      = $sortedVideos
+        Audios      = $sortedAudios
+    }
+}
+
+function Get-SubtitleLangLabel([string]$code, [string]$rawName) {
+    $map = @{
+        'zh-hans'='简体中文'; 'zh-cn'='简体中文'; 'zh'='简体中文'; 'zh-orig'='中文(原声)'; 'ai-zh'='中文(AI)'
+        'zh-hant'='繁体中文'; 'zh-tw'='繁体中文'; 'zh-hk'='繁体中文'
+        'en'='英语'; 'en-us'='英语'; 'en-gb'='英语'; 'en-orig'='英语(原声)'; 'ai-en'='英语(AI)'
+        'ja'='日语'; 'ja-jp'='日语'; 'ja-orig'='日语(原声)'; 'ai-ja'='日语(AI)'
+        'ko'='韩语'; 'ko-kr'='韩语'; 'ko-orig'='韩语(原声)'; 'ai-ko'='韩语(AI)'
+        'fr'='法语'; 'de'='德语'; 'es'='西班牙语'; 'ru'='俄语'
+    }
+    $lc = $code.ToLowerInvariant()
+    if ($map.ContainsKey($lc)) { return $map[$lc] }
+    if (-not [string]::IsNullOrWhiteSpace($rawName)) { return $rawName }
+    return $code
+}
+
+function Get-SubtitleLangPriority([string]$code, [string]$source) {
+    $lc = $code.ToLowerInvariant()
+    if ($source -ne 'auto') {
+        if     ($lc -in @('zh-hans','zh-cn','zh'))          { return 10 }
+        elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*'){ return 12 }
+        elseif ($lc -eq 'ai-zh' -or $lc -like 'ai-zh*')     { return 16 }
+        elseif ($lc -like 'zh*')                            { return 20 }
+        elseif ($lc -in @('en','en-orig','en-us','en-gb'))  { return 30 }
+        elseif ($lc -like 'en*' -or $lc -like 'ai-en*')     { return 34 }
+        elseif ($lc -in @('ja','ja-orig','ja-jp'))          { return 40 }
+        elseif ($lc -like 'ja*' -or $lc -like 'ai-ja*')     { return 44 }
+        elseif ($lc -like 'ko*' -or $lc -like 'ai-ko*')     { return 85 }
+        return 100
+    }
+    # Auto captions: keep Chinese, English & Japanese near the top so users never hunt past 100 languages
+    if     ($lc -in @('zh-hans','zh-cn','zh'))              { return 50 }
+    elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*')    { return 52 }
+    elseif ($lc -like 'zh*' -or $lc -like 'ai-zh*')         { return 56 }
+    elseif ($lc -eq 'en-orig')                              { return 60 }
+    elseif ($lc -in @('en','en-us','en-gb'))                { return 62 }
+    elseif ($lc -like 'en*' -or $lc -like 'ai-en*')         { return 66 }
+    elseif ($lc -eq 'ja-orig')                              { return 70 }
+    elseif ($lc -in @('ja','ja-jp'))                        { return 72 }
+    elseif ($lc -like 'ja*' -or $lc -like 'ai-ja*')         { return 76 }
+    return 600
+}
+
+function Select-DefaultBilingualIndices([object[]]$tracks) {
+    $res = @{ PriIdx = 0; SecComboIdx = 0 }
+    if ($null -eq $tracks -or $tracks.Count -eq 0) { return $res }
+
+    # 1. Pick Primary: ALWAYS prefer Chinese (Official Simplified -> AI-zh -> Official Traditional -> Auto Simplified -> Auto zh)
+    $bestPriIdx = -1; $bestPriScore = 9999
+    for ($i = 0; $i -lt $tracks.Count; $i++) {
+        $lc  = ([string]$tracks[$i].Code).ToLowerInvariant()
+        $src = [string]$tracks[$i].Source
+        if ($lc -notmatch '^(ai-)?zh($|-)') { continue }
+        $sc = if ($src -ne 'auto') {
+            if     ($lc -in @('zh-hans','zh-cn','zh'))          { 10 }
+            elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*'){ 12 }
+            elseif ($lc -eq 'ai-zh' -or $lc -like 'ai-zh*')     { 16 }
+            else                                                { 20 }
+        } else {
+            if     ($lc -in @('zh-hans','zh-cn','zh'))          { 30 }
+            elseif ($lc -like 'zh-hans*' -or $lc -like 'zh-cn*'){ 32 }
+            else                                                { 38 }
+        }
+        if ($sc -lt $bestPriScore) { $bestPriScore = $sc; $bestPriIdx = $i }
+    }
+    $priIdx = if ($bestPriIdx -ge 0) { $bestPriIdx } else { 0 }
+    $res.PriIdx = $priIdx
+
+    if ($tracks.Count -lt 2) { return $res }
+
+    # 2. Pick Secondary: when Primary is Chinese -> prefer English (or Japanese if Japanese is official/original or English is absent!)
+    $priCode = ([string]$tracks[$priIdx].Code).ToLowerInvariant()
+    $priIsZh = ($priCode -match '^(ai-)?zh($|-)')
+    $priIsEn = ($priCode -match '^(ai-)?en($|-)')
+    $priIsJa = ($priCode -match '^(ai-)?(ja|jpn)($|-)')
+
+    $bestSecIdx = -1; $bestSecScore = 9999
+    for ($k = 0; $k -lt $tracks.Count; $k++) {
+        if ($k -eq $priIdx) { continue }
+        $lc  = ([string]$tracks[$k].Code).ToLowerInvariant()
+        $src = [string]$tracks[$k].Source
+        $isEn = ($lc -match '^(ai-)?en($|-)')
+        $isJa = ($lc -match '^(ai-)?(ja|jpn)($|-)')
+
+        $sc = 9999
+        if ($priIsZh) {
+            if ($isEn) {
+                if ($src -ne 'auto') {
+                    $sc = if ($lc -in @('en','en-orig','en-us','en-gb')) { 10 } else { 14 }
+                } else {
+                    $sc = if ($lc -eq 'en-orig') { 30 } elseif ($lc -in @('en','en-us','en-gb')) { 50 } else { 54 }
+                }
+            } elseif ($isJa) {
+                if ($src -ne 'auto') {
+                    $sc = if ($lc -in @('ja','ja-orig','ja-jp')) { 18 } else { 22 }
+                } else {
+                    $sc = if ($lc -eq 'ja-orig') { 32 } elseif ($lc -in @('ja','ja-jp')) { 60 } else { 64 }
+                }
+            }
+        } elseif ($priIsEn) {
+            if ($isJa) {
+                $sc = if ($src -ne 'auto') { 10 } elseif ($lc -eq 'ja-orig') { 20 } else { 30 }
+            }
+        } elseif ($priIsJa) {
+            if ($isEn) {
+                $sc = if ($src -ne 'auto') { 10 } elseif ($lc -eq 'en-orig') { 20 } else { 30 }
+            }
+        } else {
+            if ($isEn)     { $sc = if ($src -ne 'auto') { 10 } else { 30 } }
+            elseif ($isJa) { $sc = if ($src -ne 'auto') { 20 } else { 40 } }
+        }
+        if ($sc -lt $bestSecScore) { $bestSecScore = $sc; $bestSecIdx = $k }
+    }
+    if ($bestSecIdx -ge 0) { $res.SecComboIdx = $bestSecIdx + 1 }
+    return $res
+}
+
+function Get-WindowsSafeFileName([string]$name) {
+    if ([string]::IsNullOrWhiteSpace($name)) { return 'video' }
+    $s = $name.Trim()
+    $s = $s -replace '\|', '｜' -replace ':', '：' -replace '\?', '？' -replace '\*', '＊' -replace '"', '＂' -replace '<', '＜' -replace '>', '＞' -replace '[/\\]', '_'
+    $s = ($s -replace '[\x00-\x1F]', '').Trim(' ', '.')
+    if ($s.Length -gt 140) { $s = $s.Substring(0, 140).Trim(' ', '.') }
+    if ([string]::IsNullOrWhiteSpace($s)) { return 'video' }
+    return $s
+}
+
+function Read-DirectBurnStreams([string]$recordFile, [string]$fallbackUrl, [string]$fallbackTitle) {
+    if ([string]::IsNullOrWhiteSpace($recordFile) -or -not (Test-Path -LiteralPath $recordFile)) { return $null }
+    $rawVid = ''; $rawAud = ''; $srcUrl = $fallbackUrl; $title = $fallbackTitle; $vidId = ''
+    foreach ($line in (Get-Content -LiteralPath $recordFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match '^(.*?)@@VC@@(.*?)@@AC@@(.*?)@@URL@@(.*?)@@TITLE@@(.*?)@@ID@@(.*)$') {
+            $fp = $Matches[1].Trim(); $vc = $Matches[2].Trim(); $ac = $Matches[3].Trim()
+            $u  = $Matches[4].Trim(); $ti = $Matches[5].Trim(); $id = $Matches[6].Trim()
+            if (-not (Test-Path -LiteralPath $fp)) { continue }
+            if (-not [string]::IsNullOrWhiteSpace($u) -and $u -ne 'NA')   { $srcUrl = $u }
+            if (-not [string]::IsNullOrWhiteSpace($ti) -and $ti -ne 'NA') { $title = $ti }
+            if (-not [string]::IsNullOrWhiteSpace($id) -and $id -ne 'NA') { $vidId = $id }
+            if ($vc -and $vc -ne 'none' -and $vc -ne 'NA') {
+                if ([string]::IsNullOrEmpty($rawVid)) { $rawVid = $fp }
+            } elseif ($ac -and $ac -ne 'none' -and $ac -ne 'NA') {
+                if ([string]::IsNullOrEmpty($rawAud)) { $rawAud = $fp }
+            }
+        }
+    }
+    if ([string]::IsNullOrEmpty($rawVid)) { return $null }
+    $safeT = Get-WindowsSafeFileName $title
+    $finalBase = if (-not [string]::IsNullOrWhiteSpace($vidId)) { "$safeT [$vidId]" } else { $safeT }
+    return [PSCustomObject]@{
+        FilePath     = $rawVid
+        RawAudioPath = $rawAud
+        SourceUrl    = $srcUrl
+        FinalBase    = $finalBase
+        IsDirectRaw  = $true
+    }
+}
+
+function Get-AvailableSubtitleTracks($infoJson) {
+    $tracks = [System.Collections.Generic.List[object]]::new()
+    foreach ($pair in @(@{ Dict = $infoJson.subtitles; Source = 'official'; Tag = '官方' }, @{ Dict = $infoJson.automatic_captions; Source = 'auto'; Tag = '自动' })) {
+        if (-not $pair.Dict) { continue }
+        foreach ($prop in $pair.Dict.PSObject.Properties) {
+            $code = [string]$prop.Name
+            if ($code -ieq 'danmaku' -or $code -ieq 'live_chat') { continue }
+            $fmts = @($prop.Value)
+            $exts = @($fmts | ForEach-Object { [string]$_.ext } | Where-Object { $_ })
+            if ($exts.Count -gt 0 -and @($exts | Where-Object { $_ -notin @('xml', 'live_chat') }).Count -eq 0) { continue }
+            $rawName = ''; $inlineData = ''; $directUrl = ''; $directExt = ''
+            foreach ($f in $fmts) {
+                if (-not $rawName -and $f.name) { $rawName = [string]$f.name }
+                if (-not $inlineData -and $f.data -and ([string]$f.ext -in @('srt','vtt',''))) { $inlineData = [string]$f.data }
+            }
+            # Pick best direct URL (prefer srt -> vtt -> ttml -> srv3), skipping m3u8_native playlists!
+            foreach ($prefExt in @('srt', 'vtt', 'ttml', 'srv3')) {
+                foreach ($f in $fmts) {
+                    $fProto = if ($f.protocol) { [string]$f.protocol } else { '' }
+                    $fUrl   = if ($f.url) { [string]$f.url } else { '' }
+                    if ([string]$f.ext -ieq $prefExt -and $fUrl -and $fProto -ne 'm3u8_native' -and $fUrl -notmatch '(?i)manifest\.googlevideo\.com|\.m3u8') {
+                        $directUrl = $fUrl; $directExt = $prefExt; break
+                    }
+                }
+                if ($directUrl) { break }
+            }
+            $label = Get-SubtitleLangLabel $code $rawName
+            $tag   = if ($pair.Source -eq 'official' -and $code -like 'ai-*') { 'AI' } else { $pair.Tag }
+            $prio  = Get-SubtitleLangPriority $code $pair.Source
+            $tracks.Add([PSCustomObject]@{
+                Code = $code; Source = $pair.Source; Priority = $prio
+                DisplayText = "$label [$tag] ($code)"
+                InlineData  = $inlineData
+                DirectUrl   = $directUrl
+                DirectExt   = $directExt
+            })
+        }
+    }
+    return @($tracks | Sort-Object Priority, Code)
+}
+
+# ---- Unified Sweep-Line Zero-Overlap Bilingual ASS Builder ----
+function Convert-SrtTimeToMs([string]$t) {
+    if ($t -match '^(\d+):(\d{2}):(\d{2})[,\.](\d{1,3})$') {
+        $ms = $Matches[4].PadRight(3, '0')
+        return ([int]$Matches[1] * 3600000L) + ([int]$Matches[2] * 60000L) + ([int]$Matches[3] * 1000L) + [int]$ms
+    }
+    return 0L
+}
+
+function Format-AssTime([long]$ms) {
+    if ($ms -lt 0) { $ms = 0 }
+    $cs = [int][Math]::Round($ms / 10.0)
+    $h = [int][Math]::Floor($cs / 360000); $cs = $cs % 360000
+    $m = [int][Math]::Floor($cs / 6000);   $cs = $cs % 6000
+    $s = [int][Math]::Floor($cs / 100);    $c  = $cs % 100
+    return ('{0}:{1:D2}:{2:D2}.{3:D2}' -f $h, $m, $s, $c)
+}
+
+function Parse-SrtFile([string]$srtPath) {
+    $raw = [System.IO.File]::ReadAllText($srtPath, $utf8NoBom)
+    $raw = $raw.TrimStart([char]0xFEFF) -replace "`r`n", "`n" -replace "`r", "`n"
+    $rawCues = [System.Collections.Generic.List[object]]::new()
+    foreach ($blk in ($raw -split "\n\n+")) {
+        $lines = @($blk -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        if ($lines.Count -lt 2) { continue }
+        $timeIdx = -1
+        for ($i = 0; $i -lt [Math]::Min(2, $lines.Count); $i++) {
+            if ($lines[$i] -match '(\d+:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d+:\d{2}:\d{2}[,\.]\d{1,3})') { $timeIdx = $i; break }
+        }
+        if ($timeIdx -lt 0 -or $timeIdx + 1 -ge $lines.Count) { continue }
+        $sMs = Convert-SrtTimeToMs $Matches[1]; $eMs = Convert-SrtTimeToMs $Matches[2]
+        if ($eMs -le $sMs) { continue }
+        $tLines = [System.Collections.Generic.List[string]]::new()
+        for ($j = $timeIdx + 1; $j -lt $lines.Count; $j++) {
+            $cl = (($lines[$j] -replace '<[^>]+>', '') -replace '\\h', ' ' -replace '&amp;', '&' -replace '&lt;', '<' -replace '&gt;', '>' -replace '&quot;', '"' -replace '&#39;', "'" -replace '&nbsp;', ' ').Trim()
+            if ($cl -ne '') { $tLines.Add($cl) }
+        }
+        if ($tLines.Count -gt 0) { $rawCues.Add([PSCustomObject]@{ StartMs = $sMs; EndMs = $eMs; Lines = $tLines }) }
+    }
+    $cleaned = [System.Collections.Generic.List[object]]::new()
+    foreach ($cue in $rawCues) {
+        $cur = [System.Collections.Generic.List[string]]::new($cue.Lines)
+        if ($cleaned.Count -gt 0) {
+            $prev = $cleaned[$cleaned.Count - 1]
+            if (($cur -join "`n") -eq ($prev.Lines -join "`n") -and ($cue.StartMs - $prev.EndMs) -le 150) {
+                if ($cue.EndMs -gt $prev.EndMs) { $prev.EndMs = $cue.EndMs }
+                continue
+            }
+            if ($cur.Count -ge 2 -and $prev.Lines.Count -ge 1 -and $cur[0] -eq $prev.Lines[$prev.Lines.Count - 1] -and ($cue.StartMs - $prev.EndMs) -le 180) {
+                $cur.RemoveAt(0)
+            }
+        }
+        if ($cur.Count -gt 0) { $cleaned.Add([PSCustomObject]@{ StartMs = $cue.StartMs; EndMs = $cue.EndMs; Lines = $cur }) }
+    }
+    return @($cleaned)
+}
+
+function Normalize-Cues([object[]]$cues) {
+    $ordered = @($cues | Sort-Object StartMs, EndMs)
+    $norm = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $ordered) {
+        $k = ($c.Lines -join "`n")
+        if ($norm.Count -gt 0) {
+            $prev = $norm[$norm.Count - 1]
+            if ($c.StartMs -lt $prev.EndMs) {
+                if ($k -eq ($prev.Lines -join "`n")) { if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }; continue }
+                if (($c.StartMs - $prev.StartMs) -ge 40L) {
+                    $prev.EndMs = $c.StartMs
+                    if (($prev.EndMs - $prev.StartMs) -lt 40L) { $norm.RemoveAt($norm.Count - 1) }
+                } else {
+                    foreach ($ln in $c.Lines) { if (-not $prev.Lines.Contains($ln)) { $prev.Lines.Add($ln) } }
+                    if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }
+                    continue
+                }
+            }
+        }
+        $norm.Add([PSCustomObject]@{ StartMs = [long]$c.StartMs; EndMs = [long]$c.EndMs; Lines = [System.Collections.Generic.List[string]]::new($c.Lines) })
+    }
+    return @($norm)
+}
+
+function Build-MergedAssFile([string]$primarySrt, [string]$secondarySrt, [string]$outAssPath, [int]$videoW, [int]$videoH) {
+    if ($videoH -gt $videoW) {
+        $playX = 1080; $playY = [int][Math]::Round(1080.0 * $videoH / [Math]::Max(1, $videoW))
+        $priSize = 50; $secSize = 36; $marginLR = 54; $baseMarginV = 88
+    } else {
+        $playY = 1080; $playX = [int][Math]::Round(1080.0 * $videoW / [Math]::Max(1, $videoH))
+        $priSize = 54; $secSize = 38; $marginLR = 48; $baseMarginV = 34
+    }
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.AppendLine('[Script Info]')
+    [void]$sb.AppendLine('ScriptType: v4.00+')
+    [void]$sb.AppendLine("PlayResX: $playX")
+    [void]$sb.AppendLine("PlayResY: $playY")
+    [void]$sb.AppendLine('WrapStyle: 0')
+    [void]$sb.AppendLine('ScaledBorderAndShadow: yes')
+    [void]$sb.AppendLine('Collisions: Normal')
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('[V4+ Styles]')
+    [void]$sb.AppendLine('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
+    [void]$sb.AppendLine("Style: SubPrimary,Microsoft YaHei,$priSize,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,$marginLR,$marginLR,$baseMarginV,1")
+    [void]$sb.AppendLine("Style: SubSecondary,Microsoft YaHei,$secSize,&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1.2,2,$marginLR,$marginLR,$baseMarginV,1")
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('[Events]')
+    [void]$sb.AppendLine('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
+
+    $priNorm = @(Normalize-Cues @(Parse-SrtFile $primarySrt))
+    $hasDual = (-not [string]::IsNullOrWhiteSpace($secondarySrt) -and (Test-Path -LiteralPath $secondarySrt))
+    $secNorm = if ($hasDual) { @(Normalize-Cues @(Parse-SrtFile $secondarySrt)) } else { @() }
+
+    if ($secNorm.Count -eq 0) {
+        foreach ($c in $priNorm) {
+            $txt = ($c.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $c.StartMs),$(Format-AssTime $c.EndMs),SubPrimary,,0,0,0,,$txt")
+        }
+        [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+        return
+    }
+
+    $events = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $priNorm) {
+        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 1; Cue = $c })
+        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 1; Cue = $c })
+    }
+    foreach ($c in $secNorm) {
+        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 2; Cue = $c })
+        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 2; Cue = $c })
+    }
+    $sortedEv = @($events | Sort-Object Time, Delta)
+    $curPri = $null; $curSec = $null
+    $merged = [System.Collections.Generic.List[object]]::new()
+    $idx = 0; $evCnt = $sortedEv.Count
+    while ($idx -lt $evCnt) {
+        $t = $sortedEv[$idx].Time
+        while ($idx -lt $evCnt -and $sortedEv[$idx].Time -eq $t) {
+            $ev = $sortedEv[$idx]
+            if ($ev.Track -eq 1) {
+                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curPri, $ev.Cue)) { $curPri = $null } } else { $curPri = $ev.Cue }
+            } else {
+                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curSec, $ev.Cue)) { $curSec = $null } } else { $curSec = $ev.Cue }
+            }
+            $idx++
+        }
+        if ($idx -ge $evCnt) { break }
+        $tNext = $sortedEv[$idx].Time
+        if (($tNext - $t) -lt 40L -or ($null -eq $curPri -and $null -eq $curSec)) { continue }
+        if ($null -ne $curPri -and $null -ne $curSec) {
+            $pTxt = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            $sTxt = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            $style = 'SubPrimary'; $aText = "$pTxt\N{\rSubSecondary}$sTxt"
+        } elseif ($null -ne $curPri) {
+            $style = 'SubPrimary'; $aText = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        } else {
+            $style = 'SubSecondary'; $aText = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        }
+        if ($merged.Count -gt 0) {
+            $prevM = $merged[$merged.Count - 1]
+            if ($prevM.Style -eq $style -and $prevM.Text -eq $aText -and ($t - $prevM.EndMs) -le 60L) { $prevM.EndMs = $tNext; continue }
+        }
+        $merged.Add([PSCustomObject]@{ StartMs = $t; EndMs = $tNext; Style = $style; Text = $aText })
+    }
+    foreach ($m in $merged) {
+        [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $m.StartMs),$(Format-AssTime $m.EndMs),$($m.Style),,0,0,0,,$($m.Text)")
+    }
+    [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+}
+
+function Select-BestEncoderArgs($cfg) {
+    $pref = if ($cfg -and $cfg.PreferredEncoder) { $cfg.PreferredEncoder } else { '' }
+    $probeBase = @('-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.1', '-frames:v', '2')
+    $map = @{
+        'hevc_nvenc_dual' = @{ Label = '双芯 NVENC H.265'; Args = @('-c:v','hevc_nvenc','-preset','p2','-split_encode_mode','forced','-rc','vbr','-cq','23','-b:v','0','-tag:v','hvc1','-pix_fmt','yuv420p') }
+        'hevc_nvenc'      = @{ Label = 'NVENC H.265';     Args = @('-c:v','hevc_nvenc','-preset','p2','-rc','vbr','-cq','23','-b:v','0','-tag:v','hvc1','-pix_fmt','yuv420p') }
+        'h264_nvenc'      = @{ Label = 'NVENC H.264';     Args = @('-c:v','h264_nvenc','-preset','p2','-rc','vbr','-cq','21','-b:v','0','-pix_fmt','yuv420p') }
+        'hevc_qsv'        = @{ Label = 'Intel QSV H.265'; Args = @('-c:v','hevc_qsv','-preset','medium','-global_quality','23','-tag:v','hvc1','-pix_fmt','nv12') }
+        'h264_qsv'        = @{ Label = 'Intel QSV H.264'; Args = @('-c:v','h264_qsv','-preset','medium','-global_quality','21','-pix_fmt','nv12') }
+        'hevc_amf'        = @{ Label = 'AMD AMF H.265';   Args = @('-c:v','hevc_amf','-quality','balanced','-rc','cqp','-qp_i','23','-qp_p','23','-tag:v','hvc1','-pix_fmt','yuv420p') }
+        'h264_amf'        = @{ Label = 'AMD AMF H.264';   Args = @('-c:v','h264_amf','-quality','balanced','-rc','cqp','-qp_i','21','-qp_p','21','-pix_fmt','yuv420p') }
+    }
+    $order = @('hevc_nvenc_dual','hevc_nvenc','h264_nvenc','hevc_qsv','h264_qsv','hevc_amf','h264_amf')
+    if ($pref -and $map.ContainsKey($pref)) { $order = @($pref) + @($order | Where-Object { $_ -ne $pref }) }
+    foreach ($id in $order) {
+        $entry = $map[$id]
+        $r = Invoke-ExeFirstLine $FfmpegExe @($probeBase + $entry.Args + @('-f','null','-'))
+        if ($r.ExitCode -eq 0) { return [PSCustomObject]@{ Id = $id; Label = $entry.Label; Args = $entry.Args } }
+    }
+    return [PSCustomObject]@{ Id = 'libx264'; Label = 'CPU libx264'; Args = @('-c:v','libx264','-preset','fast','-crf','19','-pix_fmt','yuv420p') }
+}
+
+function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCookieFile, [bool]$cookieSynced, [string]$taskWorkDir, [bool]$forceNative = $false) {
+    $effDir = Get-EffectiveDownloadDir -site $site -cfg $cfg -u $u
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('--encoding');            $argsList.Add('utf-8')
+    $argsList.Add('--ffmpeg-location');     $argsList.Add($BaseDir)
+    $argsList.Add('--embed-metadata')
+    $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
+    $argsList.Add('--http-chunk-size');     $argsList.Add('10M')
+    $argsList.Add('--socket-timeout');      $argsList.Add('15')
+    $argsList.Add('--retries');             $argsList.Add('6')
+    $argsList.Add('--fragment-retries');    $argsList.Add('6')
+    $argsList.Add('-S');                    $argsList.Add('res,fps,proto:https')
+    $argsList.Add('-P');                    $argsList.Add($effDir)
+
+    $manualProxy = if (-not [string]::IsNullOrWhiteSpace($cfg.Proxy)) { $cfg.Proxy.Trim() } else { '' }
+    if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
+
+    $usedAria2 = $false
+    $engineNote = '原生 10M 分块'
+    if ($forceNative) {
+        $engineNote = '原生 10M 分块（自动抗错续传）'
+    } elseif ($site -eq 'YouTube') {
+        $engineNote = '原生 10M 分块（YouTube 抗限速）'
+    } elseif ($cfg.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
+        $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
+        $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
+        if ($effProxy -notmatch '(?i)^socks') {
+            $conn = if ($site -eq 'Bilibili') { 4 } else { 8 }
+            # --check-certificate=false + --lowest-speed-limit=80K + tight timeouts defeat Bilibili PCDN TLS resets & slow residential peers!
+            $aria2Opts = "-x $conn -s $conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=false --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            if (-not $manualProxy -and $sysProxy) { $aria2Opts += " --all-proxy=$sysProxy" }
+            $argsList.Add('--downloader');      $argsList.Add('http:aria2c')
+            $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
+            $argsList.Add('--downloader-args'); $argsList.Add("aria2c:$aria2Opts")
+            $usedAria2 = $true
+            $engineNote = "aria2c ${conn}线程加速"
+        }
+    }
+
+    $runtimeCk = ''
+    if (-not [string]::IsNullOrWhiteSpace($tempCookieFile) -and (Test-Path -LiteralPath $tempCookieFile)) {
+        $runtimeCk = Join-Path $taskWorkDir 'runtime_cookies.txt'
+        Copy-Item -LiteralPath $tempCookieFile -Destination $runtimeCk -Force
+        $argsList.Add('--cookies'); $argsList.Add($runtimeCk)
+    } elseif ($cookieSynced -or $cfg.CookieMode -eq 'file') {
+        $srcCk = Resolve-CookieFile $site
+        if ($srcCk) {
+            $runtimeCk = Join-Path $taskWorkDir 'runtime_cookies.txt'
+            Copy-Item -LiteralPath $srcCk -Destination $runtimeCk -Force
+            $argsList.Add('--cookies'); $argsList.Add($runtimeCk)
+        }
+    } elseif ($cfg.CookieMode -eq 'browser') {
+        $argsList.Add('--cookies-from-browser'); $argsList.Add($cfg.CookieBrowser)
+    }
+
+    return [PSCustomObject]@{
+        BaseArgs     = $argsList
+        EffectiveDir = $effDir
+        EngineNote   = $engineNote
+        UsedAria2    = $usedAria2
+        RuntimeCk    = $runtimeCk
+    }
+}
+
+function Normalize-IncomingJob($raw) {
+    $u = if ($raw.url) { ([string]$raw.url).Trim() } else { '' }
+    $site = if ($raw.site -and [string]$raw.site -ne 'Other') { [string]$raw.site } else { Detect-Site $u }
+    $mode = if ($raw.mode -and ([string]$raw.mode) -in @('window','best_mp4','best_1080','video_only','audio_mp3')) { [string]$raw.mode } else { 'window' }
+    $theme = if ($raw.theme -and ([string]$raw.theme) -in @('dark','light')) { [string]$raw.theme } else { 'system' }
+    return [PSCustomObject]@{
+        url            = $u
+        canonicalKey   = if ($raw.canonicalKey) { [string]$raw.canonicalKey } else { Get-CanonicalVideoKey $u }
+        title          = if ($raw.title) { [string]$raw.title } else { $u }
+        mode           = $mode
+        theme          = $theme
+        site           = $site
+        cookieSynced   = if ($null -ne $raw.cookieSynced) { [bool]$raw.cookieSynced } else { $false }
+        syncedFile     = if ($raw.syncedFile) { [string]$raw.syncedFile } else { '' }
+        tempCookieFile = if ($raw.tempCookieFile) { [string]$raw.tempCookieFile } else { '' }
+    }
+}
+
+# ============================================================================
+# 2. Load Initial Job Payload & Resolve Theme
+# ============================================================================
+$cfg = Load-LauncherConfig
+$initRaw = [PSCustomObject]@{ url = $Url; title = $Title; mode = $Mode; theme = 'system' }
+
+if (-not [string]::IsNullOrWhiteSpace($JobFile) -and (Test-Path -LiteralPath $JobFile)) {
+    try { $initRaw = [System.IO.File]::ReadAllText($JobFile, $utf8NoBom) | ConvertFrom-Json } catch {}
+}
+
+if ($PreviewMode -and [string]::IsNullOrWhiteSpace([string]$initRaw.url)) {
+    $initRaw = [PSCustomObject]@{
+        url = 'https://www.bilibili.com/video/BV1xx411c7mD'
+        title = 'Google Material Design 3 极简下载窗口（支持队列 · 亮暗联动 · 零重叠字幕）'
+        mode = 'window'; site = 'Bilibili'; theme = 'system'; cookieSynced = $true; syncedFile = 'bilibili_cookies.txt'
+    }
+}
+
+$initJob = Normalize-IncomingJob $initRaw
+if ([string]::IsNullOrWhiteSpace($initJob.url)) { exit 0 }
+
+$initIsDark = if ($ThemeOverride -eq 'dark') { $true }
+              elseif ($ThemeOverride -eq 'light') { $false }
+              elseif ($initJob.theme -eq 'dark') { $true }
+              elseif ($initJob.theme -eq 'light') { $false }
+              else { Test-WindowsDarkTheme }
+
+$rootWorkDir = Join-Path $env:TEMP ("vd_gui_work_{0}_{1}" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 8))
+[void](New-Item -ItemType Directory -Path $rootWorkDir -Force)
+
+# ============================================================================
+# 3. Google Material Design 3 XAML UI (Dynamic Light/Dark + Integrated Queue Card)
+# ============================================================================
+$xamlText = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="视频下载器"
+        Width="574"
+        SizeToContent="Height"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextRenderingMode="ClearType"
+        FontFamily="Segoe UI, Microsoft YaHei UI, Microsoft YaHei">
+
+  <Window.Resources>
+    <SolidColorBrush x:Key="CardBg"            Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="CardBorder"        Color="#E0E3E7"/>
+    <SolidColorBrush x:Key="SurfaceBg"         Color="#F8F9FA"/>
+    <SolidColorBrush x:Key="SurfaceBorder"     Color="#ECEFF1"/>
+    <SolidColorBrush x:Key="DividerBg"         Color="#E8EAED"/>
+    <SolidColorBrush x:Key="TextPrimary"       Color="#1F1F1F"/>
+    <SolidColorBrush x:Key="TextSecondary"     Color="#5F6368"/>
+    <SolidColorBrush x:Key="TextMuted"         Color="#70757A"/>
+    <SolidColorBrush x:Key="IconBtnHover"      Color="#F1F3F4"/>
+    <SolidColorBrush x:Key="IconBtnPress"      Color="#E2E5E9"/>
+
+    <SolidColorBrush x:Key="PrimaryBg"         Color="#1A73E8"/>
+    <SolidColorBrush x:Key="PrimaryHover"      Color="#1557B0"/>
+    <SolidColorBrush x:Key="PrimaryPress"      Color="#174EA6"/>
+    <SolidColorBrush x:Key="PrimaryFg"         Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryDisabledBg" Color="#D2E3FC"/>
+    <SolidColorBrush x:Key="PrimaryDisabledFg" Color="#FFFFFF"/>
+
+    <SolidColorBrush x:Key="TonalBg"           Color="#F1F3F4"/>
+    <SolidColorBrush x:Key="TonalHover"        Color="#E4E7EB"/>
+    <SolidColorBrush x:Key="TonalFg"           Color="#3C4043"/>
+
+    <SolidColorBrush x:Key="LinkFg"            Color="#1A73E8"/>
+    <SolidColorBrush x:Key="LinkHoverBg"       Color="#EEF3FD"/>
+
+    <SolidColorBrush x:Key="ChipBlueBg"        Color="#E8F0FE"/>
+    <SolidColorBrush x:Key="ChipBlueFg"        Color="#1A73E8"/>
+    <SolidColorBrush x:Key="ChipNeutralBg"     Color="#F1F3F4"/>
+    <SolidColorBrush x:Key="ChipNeutralFg"     Color="#444746"/>
+    <SolidColorBrush x:Key="ChipOkBg"          Color="#E6F4EA"/>
+    <SolidColorBrush x:Key="ChipOkFg"          Color="#137333"/>
+
+    <SolidColorBrush x:Key="TileBg"            Color="#F8F9FA"/>
+    <SolidColorBrush x:Key="TileBorder"        Color="#E0E3E7"/>
+    <SolidColorBrush x:Key="TileHoverBg"       Color="#F1F5FE"/>
+    <SolidColorBrush x:Key="TileHoverBorder"   Color="#A8C7FA"/>
+    <SolidColorBrush x:Key="TileActiveBg"      Color="#E8F0FE"/>
+    <SolidColorBrush x:Key="TileActiveBorder"  Color="#1A73E8"/>
+
+    <SolidColorBrush x:Key="InputBg"           Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="InputBorder"       Color="#DADCE0"/>
+    <SolidColorBrush x:Key="InputHoverBorder"  Color="#A8C7FA"/>
+    <SolidColorBrush x:Key="InputFocusBorder"  Color="#1A73E8"/>
+    <SolidColorBrush x:Key="InputDisabledBg"   Color="#F1F3F4"/>
+    <SolidColorBrush x:Key="InputDisabledFg"   Color="#80868B"/>
+    <SolidColorBrush x:Key="PopupBg"           Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="ItemHoverBg"       Color="#EEF3FD"/>
+    <SolidColorBrush x:Key="ItemHoverFg"       Color="#0B57D0"/>
+    <SolidColorBrush x:Key="ItemSelectBg"      Color="#E8F0FE"/>
+    <SolidColorBrush x:Key="ItemSelectFg"      Color="#1A73E8"/>
+
+    <SolidColorBrush x:Key="CheckBoxBg"        Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="CheckBoxBorder"    Color="#9AA0A6"/>
+
+    <SolidColorBrush x:Key="DangerBg"          Color="#FCE8E6"/>
+    <SolidColorBrush x:Key="DangerHover"       Color="#FAD2CF"/>
+    <SolidColorBrush x:Key="DangerFg"          Color="#C5221F"/>
+
+    <SolidColorBrush x:Key="WarnBannerBg"      Color="#FEF7E0"/>
+    <SolidColorBrush x:Key="WarnBannerBorder"  Color="#F9AB00"/>
+    <SolidColorBrush x:Key="WarnBannerFg"      Color="#B06000"/>
+
+    <SolidColorBrush x:Key="ProgCardBg"        Color="#F0F4F9"/>
+    <SolidColorBrush x:Key="ProgTrackBg"       Color="#D3E3FD"/>
+    <SolidColorBrush x:Key="ProgFillBg"        Color="#1A73E8"/>
+    <SolidColorBrush x:Key="ScrollThumbBg"     Color="#BDC1C6"/>
+    <SolidColorBrush x:Key="ScrollThumbHover"  Color="#9AA0A6"/>
+
+    <!-- Sleek 6px Material Design 3 ScrollBar (zero bright white Windows legacy bar!) -->
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="7"/>
+      <Setter Property="MinWidth" Value="7"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Grid Background="Transparent" Margin="2,2,0,2">
+              <Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.Thumb>
+                  <Thumb Cursor="Hand">
+                    <Thumb.Template>
+                      <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="thumbBg" Background="{DynamicResource ScrollThumbBg}" CornerRadius="3" Opacity="0.7"/>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="thumbBg" Property="Background" Value="{DynamicResource ScrollThumbHover}"/>
+                            <Setter TargetName="thumbBg" Property="Opacity" Value="1.0"/>
+                          </Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="IconBtn" TargetType="Button">
+      <Setter Property="Width" Value="30"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="15">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource IconBtnHover}"/>
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource IconBtnPress}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="PrimaryPillBtn" TargetType="Button">
+      <Setter Property="Height" Value="38"/>
+      <Setter Property="Padding" Value="22,0"/>
+      <Setter Property="Background" Value="{DynamicResource PrimaryBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource PrimaryFg}"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="19" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource PrimaryHover}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource PrimaryPress}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource PrimaryDisabledBg}"/>
+                <Setter Property="Foreground" Value="{DynamicResource PrimaryDisabledFg}"/>
+                <Setter Property="Cursor" Value="Arrow"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="TonalPillBtn" TargetType="Button">
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="16,0"/>
+      <Setter Property="Background" Value="{DynamicResource TonalBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource TonalFg}"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="18" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource TonalHover}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="DangerPillBtn" TargetType="Button">
+      <Setter Property="Height" Value="38"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Background" Value="{DynamicResource DangerBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource DangerFg}"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="19" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource DangerHover}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="TextLinkBtn" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource LinkFg}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="Medium"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="6,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource LinkHoverBg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="MiniActionBtn" TargetType="Button">
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="Background" Value="{DynamicResource TonalBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource TonalFg}"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource TonalHover}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="MiniDangerBtn" TargetType="Button">
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="Background" Value="{DynamicResource DangerBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource DangerFg}"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{DynamicResource DangerHover}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="ModeTile" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,7,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="card" Background="{DynamicResource TileBg}" BorderBrush="{DynamicResource TileBorder}" BorderThickness="1.2" CornerRadius="12" Padding="8,9">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="card" Property="Background" Value="{DynamicResource TileHoverBg}"/>
+                <Setter TargetName="card" Property="BorderBrush" Value="{DynamicResource TileHoverBorder}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="card" Property="Background" Value="{DynamicResource TileActiveBg}"/>
+                <Setter TargetName="card" Property="BorderBrush" Value="{DynamicResource TileActiveBorder}"/>
+                <Setter TargetName="card" Property="BorderThickness" Value="1.5"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="card" Property="Opacity" Value="0.55"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="itemBg" Background="{TemplateBinding Background}" CornerRadius="6" Margin="3,1" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="itemBg" Property="Background" Value="{DynamicResource ItemHoverBg}"/>
+                <Setter Property="Foreground" Value="{DynamicResource ItemHoverFg}"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="itemBg" Property="Background" Value="{DynamicResource ItemSelectBg}"/>
+                <Setter Property="Foreground" Value="{DynamicResource ItemSelectFg}"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ComboBox">
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+      <Setter Property="Background" Value="{DynamicResource InputBg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource InputBorder}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton x:Name="ToggleButton" Focusable="False" ClickMode="Press"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="cbBorder" Background="{DynamicResource InputBg}" BorderBrush="{DynamicResource InputBorder}" BorderThickness="1" CornerRadius="9">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="*"/>
+                          <ColumnDefinition Width="26"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="1" Text="▾" FontSize="11" Foreground="{DynamicResource TextSecondary}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="cbBorder" Property="BorderBrush" Value="{DynamicResource InputHoverBorder}"/>
+                      </Trigger>
+                      <Trigger Property="IsChecked" Value="True">
+                        <Setter TargetName="cbBorder" Property="BorderBrush" Value="{DynamicResource InputFocusBorder}"/>
+                        <Setter TargetName="cbBorder" Property="BorderThickness" Value="1.4"/>
+                      </Trigger>
+                      <Trigger Property="IsEnabled" Value="False">
+                        <Setter TargetName="cbBorder" Property="Background" Value="{DynamicResource InputDisabledBg}"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False"
+                                Content="{TemplateBinding SelectionBoxItem}"
+                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                Margin="10,0,26,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+              <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                     AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
+                <Border Margin="0,4,0,6" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="230"
+                        Background="{DynamicResource PopupBg}" BorderBrush="{DynamicResource InputBorder}" BorderThickness="1" CornerRadius="10" Padding="2,4">
+                  <Border.Effect>
+                    <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.22" Color="#000000"/>
+                  </Border.Effect>
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel IsItemsHost="True"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+      <Setter Property="Background" Value="{DynamicResource InputBg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource InputBorder}"/>
+      <Setter Property="CaretBrush" Value="{DynamicResource TextPrimary}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Padding" Value="10,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="tbBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="9">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsFocused" Value="True">
+                <Setter TargetName="tbBorder" Property="BorderBrush" Value="{DynamicResource InputFocusBorder}"/>
+                <Setter TargetName="tbBorder" Property="BorderThickness" Value="1.4"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="tbBorder" Property="Background" Value="{DynamicResource InputDisabledBg}"/>
+                <Setter Property="Foreground" Value="{DynamicResource InputDisabledFg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="CheckBox">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Border x:Name="chkBox" Width="17" Height="17" CornerRadius="4.5"
+                      Background="{DynamicResource CheckBoxBg}" BorderBrush="{DynamicResource CheckBoxBorder}" BorderThickness="1.5" Margin="0,0,7,0">
+                <TextBlock x:Name="chkMark" Text="✓" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource PrimaryFg}"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+              </Border>
+              <ContentPresenter VerticalAlignment="Center"/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="chkBox" Property="Background" Value="{DynamicResource PrimaryBg}"/>
+                <Setter TargetName="chkBox" Property="BorderBrush" Value="{DynamicResource PrimaryBg}"/>
+                <Setter TargetName="chkMark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="chkBox" Property="BorderBrush" Value="{DynamicResource PrimaryBg}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="chkBox" Property="Opacity" Value="0.4"/>
+                <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+
+  <!-- Outer Elevated Material 3 Card -->
+  <Border x:Name="OuterCard" Margin="16" Background="{DynamicResource CardBg}" CornerRadius="20" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1">
+    <Border.Effect>
+      <DropShadowEffect x:Name="CardShadow" BlurRadius="24" ShadowDepth="5" Direction="270" Opacity="0.18" Color="#000000"/>
+    </Border.Effect>
+
+    <StackPanel>
+      <!-- 1. Draggable Top App Bar -->
+      <Grid x:Name="TopBar" Background="Transparent" Margin="18,14,12,8">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+          <Image x:Name="AppIconImg" Width="20" Height="20" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+          <TextBlock Text="视频下载器" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+          <Border Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Center">
+            <TextBlock x:Name="VerBadge" Text="v1.6.0" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+          </Border>
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0">
+          <Border x:Name="SiteChip" Background="{DynamicResource ChipNeutralBg}" CornerRadius="10" Padding="8,3" Margin="0,0,6,0">
+            <TextBlock x:Name="SiteChipText" Text="Bilibili" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipNeutralFg}"/>
+          </Border>
+          <Border x:Name="CookieChip" Background="{DynamicResource ChipOkBg}" CornerRadius="10" Padding="8,3" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal">
+              <Ellipse x:Name="CookieDot" Width="6" Height="6" Fill="{DynamicResource ChipOkFg}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+              <TextBlock x:Name="CookieChipText" Text="已同步登录态" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipOkFg}"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" Content="☾" FontSize="13.5" ToolTip="切换深色 / 浅色外观"/>
+          <Button x:Name="MinBtn"   Style="{StaticResource IconBtn}" Content="─" ToolTip="最小化"/>
+          <Button x:Name="CloseBtn" Style="{StaticResource IconBtn}" Content="✕" ToolTip="关闭"/>
+        </StackPanel>
+      </Grid>
+
+      <!-- 2. Draft Video Config Panel (shown for single video or while adding another video into running queue) -->
+      <StackPanel x:Name="DraftPanel">
+        <Border Background="{DynamicResource SurfaceBg}" BorderBrush="{DynamicResource SurfaceBorder}" BorderThickness="1" CornerRadius="14" Margin="18,2,18,11" Padding="14,12">
+          <StackPanel>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="VideoTitleText" Grid.Column="0"
+                         Text="正在读取视频信息..."
+                         FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"
+                         TextWrapping="Wrap" MaxHeight="44" TextTrimming="CharacterEllipsis"/>
+              <Border x:Name="NewJobTag" Grid.Column="1" Visibility="Collapsed" Background="{DynamicResource ChipBlueBg}"
+                      CornerRadius="8" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Top">
+                <TextBlock Text="待加入队列" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+              </Border>
+            </Grid>
+            <TextBlock x:Name="VideoMetaText"
+                       Text="正在后台解析可用清晰度与字幕轨，您也可以直接点「开始下载」"
+                       FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+            <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
+              <TextBlock Text="保存到：" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+              <TextBlock x:Name="DestDirText" Text="" FontSize="11" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" MaxWidth="430"/>
+            </StackPanel>
+            <ProgressBar x:Name="ProbeBar" IsIndeterminate="True" Height="3" Margin="0,9,0,0"
+                         Foreground="{DynamicResource ProgFillBg}" Background="{DynamicResource ProgTrackBg}" BorderThickness="0"/>
+          </StackPanel>
+        </Border>
+
+        <!-- Mode Segmented Tiles -->
+        <UniformGrid x:Name="ModeGrid" Columns="4" Margin="18,0,11,9">
+          <RadioButton x:Name="ModeBestMp4" GroupName="DlMode" Style="{StaticResource ModeTile}" IsChecked="True">
+            <StackPanel HorizontalAlignment="Center">
+              <TextBlock Text="最佳 MP4" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="自动音画合一" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+            </StackPanel>
+          </RadioButton>
+          <RadioButton x:Name="Mode1080" GroupName="DlMode" Style="{StaticResource ModeTile}">
+            <StackPanel HorizontalAlignment="Center">
+              <TextBlock Text="最高 1080P" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="均衡省空间" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+            </StackPanel>
+          </RadioButton>
+          <RadioButton x:Name="ModeVideoOnly" GroupName="DlMode" Style="{StaticResource ModeTile}">
+            <StackPanel HorizontalAlignment="Center">
+              <TextBlock Text="纯视频" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="无声剪辑素材" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+            </StackPanel>
+          </RadioButton>
+          <RadioButton x:Name="ModeAudioMp3" GroupName="DlMode" Style="{StaticResource ModeTile}">
+            <StackPanel HorizontalAlignment="Center">
+              <TextBlock Text="纯音频 MP3" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="最高音质提取" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+            </StackPanel>
+          </RadioButton>
+        </UniformGrid>
+
+        <!-- Expandable Advanced Drawer Toggle -->
+        <Grid x:Name="AdvToggleRow" Margin="14,0,18,8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Button x:Name="AdvToggleBtn" Grid.Column="0" Style="{StaticResource TextLinkBtn}"
+                  Content="高级选项 · 挑画质 / 多P选集 / 零重叠双语字幕 ▾" HorizontalAlignment="Left"/>
+          <Border x:Name="MultiPChip" Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="10" Padding="8,3"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" Cursor="Hand" ToolTip="点击展开多P选集">
+            <TextBlock x:Name="MultiPChipText" Text="检测到多P" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+          </Border>
+        </Grid>
+
+        <!-- Collapsible Advanced Drawer -->
+        <Border x:Name="AdvDrawer" Visibility="Collapsed" Background="{DynamicResource SurfaceBg}" BorderBrush="{DynamicResource SurfaceBorder}" BorderThickness="1"
+                CornerRadius="14" Margin="18,0,18,11" Padding="14,12">
+          <StackPanel>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <StackPanel Grid.Column="0">
+                <TextBlock Text="指定视频画质源" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <ComboBox x:Name="VideoCombo"/>
+              </StackPanel>
+              <StackPanel Grid.Column="2">
+                <TextBlock Text="指定音轨" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <ComboBox x:Name="AudioCombo"/>
+              </StackPanel>
+            </Grid>
+
+            <Border x:Name="TrackWarnBanner" Visibility="Collapsed" Background="{DynamicResource WarnBannerBg}"
+                    BorderBrush="{DynamicResource WarnBannerBorder}" BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,9,0,0">
+              <TextBlock x:Name="TrackWarnText" Text="⚠ 不能同时选择「不要视频」和「不要音频」，请至少保留视频或音轨中的一项。"
+                         FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource WarnBannerFg}" TextWrapping="Wrap"/>
+            </Border>
+
+            <StackPanel x:Name="MultiPPanel" Visibility="Collapsed" Margin="0,10,0,0">
+              <Border Height="1" Background="{DynamicResource DividerBg}" Margin="0,0,0,10"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="175"/>
+                  <ColumnDefinition Width="10"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                  <TextBlock x:Name="MultiPLabel" Text="多P / 合集范围" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <ComboBox x:Name="MultiPModeCombo">
+                    <ComboBoxItem Content="仅下载当前这一集" IsSelected="True"/>
+                    <ComboBoxItem Content="下载全部剧集"/>
+                    <ComboBoxItem Content="自定义选P范围"/>
+                  </ComboBox>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Text="选P范围（如 1-5,8）" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBox x:Name="MultiPRangeBox" IsEnabled="False" Text="1"/>
+                </StackPanel>
+              </Grid>
+            </StackPanel>
+
+            <Border Height="1" Background="{DynamicResource DividerBg}" Margin="0,11,0,10"/>
+            <StackPanel>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <CheckBox x:Name="SubEnableCheck" Content="启用零重叠字幕压制"/>
+                <TextBlock x:Name="SubStatusHint" Text="（正在探测字幕轨...）" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+              </StackPanel>
+
+              <StackPanel x:Name="SubOptionsPanel" Visibility="Collapsed" Margin="0,9,0,0">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Text="主字幕（白色大字）" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="SubPriCombo"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="副字幕（浅青小字·双语）" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="SubSecCombo"/>
+                  </StackPanel>
+                </Grid>
+
+                <Grid Margin="0,9,0,0">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <ComboBox x:Name="SubMethodCombo" Grid.Column="0" Margin="0,0,10,0">
+                    <ComboBoxItem Content="硬压进 MP4（GPU 硬件加速·零重叠）" IsSelected="True"/>
+                    <ComboBoxItem Content="软封进 MKV（极速无损·可开关）"/>
+                  </ComboBox>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <CheckBox x:Name="SubDelRawCheck" Content="删原片" IsChecked="True" Margin="0,0,10,0"/>
+                    <CheckBox x:Name="SubKeepAssCheck" Content="留.ass"/>
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <!-- 3. Single-Task Live Progress Card (shown when exactly 1 task is active & no pending draft) -->
+      <Border x:Name="ProgressCard" Visibility="Collapsed" Background="{DynamicResource ProgCardBg}" CornerRadius="14" Margin="18,0,18,12" Padding="14,12">
+        <StackPanel>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="正在准备下载..." FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="ProgPctText" Grid.Column="1" Text="0.0%" FontSize="12.5" FontWeight="Bold" Foreground="{DynamicResource LinkFg}" Margin="8,0,0,0"/>
+          </Grid>
+
+          <Grid x:Name="ProgTrack" Height="7" Margin="0,9,0,8">
+            <Border Background="{DynamicResource ProgTrackBg}" CornerRadius="3.5"/>
+            <Border x:Name="ProgFill" Background="{DynamicResource ProgFillBg}" CornerRadius="3.5" HorizontalAlignment="Left" Width="0"/>
+          </Grid>
+
+          <TextBlock x:Name="ProgDetailText" Text="连接视频源中..." FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+      </Border>
+
+      <!-- 4. Independent Download & Processing Queue Card (auto-shown when multi-tasking or adding while active!) -->
+      <Border x:Name="QueueCard" Visibility="Collapsed" Background="{DynamicResource ProgCardBg}" BorderBrush="{DynamicResource SurfaceBorder}" BorderThickness="1"
+              CornerRadius="14" Margin="18,0,18,12" Padding="13,11">
+        <StackPanel>
+          <Grid Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="下载与处理队列" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+            <Border Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="8,2" Margin="8,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
+              <TextBlock x:Name="QueueSummaryText" Text="进行中 1" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+            </Border>
+            <Button x:Name="ClearDoneQueueBtn" Grid.Column="2" Style="{StaticResource TextLinkBtn}" Content="清空已完成" FontSize="11" Padding="6,2" Visibility="Collapsed"/>
+          </Grid>
+
+          <ScrollViewer MaxHeight="185" VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="QueueItemsHost"/>
+          </ScrollViewer>
+        </StackPanel>
+      </Border>
+
+      <!-- 5. Completion / Result Banner -->
+      <Border x:Name="ResultCard" Visibility="Collapsed" Background="{DynamicResource ChipOkBg}" CornerRadius="14" Margin="18,0,18,12" Padding="14,12">
+        <StackPanel>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Border x:Name="ResultIconBg" Width="22" Height="22" CornerRadius="11" Background="{DynamicResource ChipOkFg}" Margin="0,0,9,0">
+              <TextBlock x:Name="ResultIconText" Text="✓" Foreground="{DynamicResource PrimaryFg}" FontSize="12.5" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <TextBlock x:Name="ResultTitleText" Text="下载完成" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
+          </StackPanel>
+          <TextBlock x:Name="ResultDetailText" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="31,5,0,0" TextWrapping="Wrap"/>
+          <StackPanel x:Name="AutoCloseRow" Orientation="Horizontal" Margin="31,7,0,0" Visibility="Collapsed">
+            <TextBlock x:Name="CountdownText" Text="3 秒后自动关闭" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
+            <Button x:Name="StayOpenBtn" Style="{StaticResource TextLinkBtn}" Content="保持打开" Margin="8,0,0,0" Padding="6,2"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- 6. Footer Action Bar -->
+      <Grid Margin="18,2,18,16">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <CheckBox x:Name="AutoCloseCheck" Grid.Column="0" Content="全部完成后自动关闭" IsChecked="True" VerticalAlignment="Center"/>
+
+        <StackPanel x:Name="IdleActions" Grid.Column="1" Orientation="Horizontal">
+          <Button x:Name="CancelIdleBtn" Style="{StaticResource TonalPillBtn}" Content="取消" Margin="0,0,8,0"/>
+          <Button x:Name="StartBtn" Style="{StaticResource PrimaryPillBtn}" Content="开始下载"/>
+        </StackPanel>
+
+        <StackPanel x:Name="RunActions" Grid.Column="1" Orientation="Horizontal" Visibility="Collapsed">
+          <Button x:Name="StopBtn" Style="{StaticResource DangerPillBtn}" Content="急停当前任务"/>
+        </StackPanel>
+
+        <StackPanel x:Name="DoneActions" Grid.Column="1" Orientation="Horizontal" Visibility="Collapsed">
+          <Button x:Name="RetryBtn" Style="{StaticResource TonalPillBtn}" Content="重试" Margin="0,0,8,0" Visibility="Collapsed"/>
+          <Button x:Name="OpenFolderBtn" Style="{StaticResource TonalPillBtn}" Content="打开文件夹" Margin="0,0,8,0"/>
+          <Button x:Name="FinishCloseBtn" Style="{StaticResource PrimaryPillBtn}" Content="完成并关闭"/>
+        </StackPanel>
+      </Grid>
+    </StackPanel>
+  </Border>
+</Window>
+'@
+
+$reader = [System.Xml.XmlNodeReader]::new([xml]$xamlText)
+$window = [System.Windows.Markup.XamlReader]::Load($reader)
+
+$script:App = @{
+    Win             = $window
+    Hwnd            = 0L
+    Cfg             = $cfg
+    RootWorkDir     = $rootWorkDir
+    JobFile         = $JobFile
+    IsDark          = $initIsDark
+    UserLockedTheme = (-not [string]::IsNullOrWhiteSpace($ThemeOverride))
+    ThemeSource     = if ($initJob.theme -in @('dark','light')) { $initJob.theme } else { 'system' }
+    LastOsThemeTick = [DateTime]::UtcNow
+    SyncingUi       = $false
+    AdvExpanded     = $false
+
+    # Draft (currently displayed in top config form)
+    DraftJob        = $null
+    DraftWorkDir    = ''
+    HasPendingDraft = $true
+    Parsed          = $null
+    SubTracks       = @()
+    SubHintBase     = '（正在探测字幕轨...）'
+    MultiPCount     = 1
+    ProbeProc       = $null
+    ProbeOut        = ''
+    ProbeErr        = ''
+    FlatProc        = $null
+    FlatOut         = ''
+    FlatErr         = ''
+
+    # Independent Task Queue & Active Runner
+    Tasks           = [System.Collections.Generic.List[object]]::new()
+    ActiveTask      = $null
+    ActiveProc      = $null
+    TaskSeq         = 0
+    LastSavedFile   = ''
+    LastSavedDir    = ''
+    LastResultOk    = $true
+    CountdownSec    = 3
+    PollTimer       = $null
+    CloseTimer      = $null
+    QueueUiDirty    = $false
+    LastQueueRedraw = [DateTime]::MinValue
+    CachedEncoder   = $null
+}
+
+$ctrlNames = @(
+    'OuterCard','CardShadow','TopBar','AppIconImg','VerBadge','SiteChip','SiteChipText','CookieChip','CookieDot','CookieChipText','ThemeBtn','MinBtn','CloseBtn',
+    'DraftPanel','VideoTitleText','NewJobTag','VideoMetaText','DestDirText','ProbeBar',
+    'ModeGrid','ModeBestMp4','Mode1080','ModeVideoOnly','ModeAudioMp3',
+    'AdvToggleRow','AdvToggleBtn','MultiPChip','MultiPChipText','AdvDrawer',
+    'VideoCombo','AudioCombo','TrackWarnBanner','TrackWarnText','MultiPPanel','MultiPLabel','MultiPModeCombo','MultiPRangeBox',
+    'SubEnableCheck','SubStatusHint','SubOptionsPanel','SubPriCombo','SubSecCombo','SubMethodCombo','SubDelRawCheck','SubKeepAssCheck',
+    'ProgressCard','ProgStageText','ProgPctText','ProgTrack','ProgFill','ProgDetailText',
+    'QueueCard','QueueSummaryText','ClearDoneQueueBtn','QueueItemsHost',
+    'ResultCard','ResultIconBg','ResultIconText','ResultTitleText','ResultDetailText','AutoCloseRow','CountdownText','StayOpenBtn',
+    'AutoCloseCheck','IdleActions','CancelIdleBtn','StartBtn','RunActions','StopBtn','DoneActions','RetryBtn','OpenFolderBtn','FinishCloseBtn'
+)
+foreach ($cn in $ctrlNames) { $script:App[$cn] = $window.FindName($cn) }
+
+# ============================================================================
+# 4. Single-Instance State Sync & Theme Engine
+# ============================================================================
+function Update-InstanceRegistryFile {
+    if (-not [string]::IsNullOrWhiteSpace($ScreenshotOut)) { return }
+    try {
+        $known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey) {
+            [void]$known.Add($script:App.DraftJob.canonicalKey)
+        }
+        $isBusy = $false
+        foreach ($t in $script:App.Tasks) {
+            if ($t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
+                $isBusy = $true
+                if ($t.CanonicalKey) { [void]$known.Add($t.CanonicalKey) }
+            }
+        }
+        $primaryKey = if ($script:App.DraftJob) { $script:App.DraftJob.canonicalKey } elseif ($script:App.ActiveTask) { $script:App.ActiveTask.CanonicalKey } else { '' }
+        $instObj = @{
+            pid          = $PID
+            hwnd         = $script:App.Hwnd
+            url          = if ($script:App.DraftJob) { $script:App.DraftJob.url } else { '' }
+            canonicalKey = $primaryKey
+            knownKeys    = @($known)
+            isBusy       = $isBusy
+            updatedAt    = (Get-Date).ToString('o')
+        }
+        $tmpI = "$InstanceFile.$PID.tmp"
+        [System.IO.File]::WriteAllText($tmpI, ($instObj | ConvertTo-Json -Compress), $utf8NoBom)
+        [System.IO.File]::Copy($tmpI, $InstanceFile, $true)
+        Remove-Item -LiteralPath $tmpI -Force -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+function Apply-AppTheme([bool]$dark) {
+    $script:App.IsDark = $dark
+    $bc = [System.Windows.Media.BrushConverter]::new()
+    $palette = if ($dark) {
+        @{
+            CardBg            = '#1E1F20'; CardBorder        = '#3C4043'
+            SurfaceBg         = '#28292A'; SurfaceBorder     = '#35373A'
+            DividerBg         = '#3C4043'
+            TextPrimary       = '#E3E3E3'; TextSecondary     = '#C4C7C5'; TextMuted = '#9AA0A6'
+            IconBtnHover      = '#303134'; IconBtnPress      = '#3C4043'
+            PrimaryBg         = '#8AB4F8'; PrimaryHover      = '#AECBFA'; PrimaryPress = '#669DF6'
+            PrimaryFg         = '#062E6F'; PrimaryDisabledBg = '#3C4043'; PrimaryDisabledFg = '#80868B'
+            TonalBg           = '#303134'; TonalHover        = '#3C4043'; TonalFg = '#E3E3E3'
+            LinkFg            = '#8AB4F8'; LinkHoverBg       = '#23354D'
+            ChipBlueBg        = '#1F3A5F'; ChipBlueFg        = '#A8C7FA'
+            ChipNeutralBg     = '#303134'; ChipNeutralFg     = '#C4C7C5'
+            ChipOkBg          = '#1A3525'; ChipOkFg          = '#81C995'
+            TileBg            = '#28292A'; TileBorder        = '#3C4043'
+            TileHoverBg       = '#2A3444'; TileHoverBorder   = '#669DF6'
+            TileActiveBg      = '#1E3557'; TileActiveBorder  = '#8AB4F8'
+            InputBg           = '#1E1F20'; InputBorder       = '#494C50'
+            InputHoverBorder  = '#8AB4F8'; InputFocusBorder  = '#8AB4F8'
+            InputDisabledBg   = '#242527'; InputDisabledFg   = '#75797E'
+            PopupBg           = '#28292A'
+            ItemHoverBg       = '#2A3950'; ItemHoverFg       = '#D2E3FC'
+            ItemSelectBg      = '#1F3A5F'; ItemSelectFg      = '#A8C7FA'
+            CheckBoxBg        = '#1E1F20'; CheckBoxBorder    = '#8E918F'
+            DangerBg          = '#3E1F1E'; DangerHover       = '#542928'; DangerFg = '#F28B82'
+            WarnBannerBg      = '#3A2E14'; WarnBannerBorder  = '#8A6719'; WarnBannerFg = '#FDD663'
+            ProgCardBg        = '#252A33'; ProgTrackBg       = '#344156'; ProgFillBg = '#8AB4F8'
+            ScrollThumbBg     = '#5F6368'; ScrollThumbHover  = '#80868B'
+        }
+    } else {
+        @{
+            CardBg            = '#FFFFFF'; CardBorder        = '#E0E3E7'
+            SurfaceBg         = '#F8F9FA'; SurfaceBorder     = '#ECEFF1'
+            DividerBg         = '#E8EAED'
+            TextPrimary       = '#1F1F1F'; TextSecondary     = '#5F6368'; TextMuted = '#70757A'
+            IconBtnHover      = '#F1F3F4'; IconBtnPress      = '#E2E5E9'
+            PrimaryBg         = '#1A73E8'; PrimaryHover      = '#1557B0'; PrimaryPress = '#174EA6'
+            PrimaryFg         = '#FFFFFF'; PrimaryDisabledBg = '#D2E3FC'; PrimaryDisabledFg = '#FFFFFF'
+            TonalBg           = '#F1F3F4'; TonalHover        = '#E4E7EB'; TonalFg = '#3C4043'
+            LinkFg            = '#1A73E8'; LinkHoverBg       = '#EEF3FD'
+            ChipBlueBg        = '#E8F0FE'; ChipBlueFg        = '#1A73E8'
+            ChipNeutralBg     = '#F1F3F4'; ChipNeutralFg     = '#444746'
+            ChipOkBg          = '#E6F4EA'; ChipOkFg          = '#137333'
+            TileBg            = '#F8F9FA'; TileBorder        = '#E0E3E7'
+            TileHoverBg       = '#F1F5FE'; TileHoverBorder   = '#A8C7FA'
+            TileActiveBg      = '#E8F0FE'; TileActiveBorder  = '#1A73E8'
+            InputBg           = '#FFFFFF'; InputBorder       = '#DADCE0'
+            InputHoverBorder  = '#A8C7FA'; InputFocusBorder  = '#1A73E8'
+            InputDisabledBg   = '#F1F3F4'; InputDisabledFg   = '#80868B'
+            PopupBg           = '#FFFFFF'
+            ItemHoverBg       = '#EEF3FD'; ItemHoverFg       = '#0B57D0'
+            ItemSelectBg      = '#E8F0FE'; ItemSelectFg      = '#1A73E8'
+            CheckBoxBg        = '#FFFFFF'; CheckBoxBorder    = '#9AA0A6'
+            DangerBg          = '#FCE8E6'; DangerHover       = '#FAD2CF'; DangerFg = '#C5221F'
+            WarnBannerBg      = '#FEF7E0'; WarnBannerBorder  = '#F9AB00'; WarnBannerFg = '#B06000'
+            ProgCardBg        = '#F0F4F9'; ProgTrackBg       = '#D3E3FD'; ProgFillBg = '#1A73E8'
+            ScrollThumbBg     = '#BDC1C6'; ScrollThumbHover  = '#9AA0A6'
+        }
+    }
+    foreach ($k in $palette.Keys) { $script:App.Win.Resources[$k] = $bc.ConvertFromString($palette[$k]) }
+    $script:App.ThemeBtn.Content = if ($dark) { '☀' } else { '☾' }
+    $script:App.ThemeBtn.ToolTip = if ($dark) { '切换到浅色外观' } else { '切换到深色外观' }
+    $script:App.CardShadow.Opacity = if ($dark) { 0.48 } else { 0.16 }
+    Update-CookieChipVisual
+    if ($script:App.ResultCard.Visibility -eq 'Visible') {
+        $ok = $script:App.LastResultOk
+        $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'ChipOkBg' } else { 'DangerBg' })]
+        $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
+        $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
+        $script:App.CountdownText.Foreground   = $script:App.Win.Resources['ChipOkFg']
+    }
+    $script:App.QueueUiDirty = $true
+}
+
+function Update-CookieChipVisual {
+    $j = $script:App.DraftJob
+    if (-not $j) { $script:App.CookieChip.Visibility = 'Collapsed'; return }
+    $hasLocal = [bool](Resolve-CookieFile $j.site)
+    if ($j.cookieSynced) {
+        $script:App.CookieChip.Visibility     = 'Visible'
+        $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipOkBg']
+        $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipOkFg']
+        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipOkFg']
+        $script:App.CookieChipText.Text       = if ($j.syncedFile -in @('bilibili_cookies.txt','youtube_cookies.txt')) { '已同步登录态 Cookie' } else { '已携带当前页 Cookie' }
+    } elseif ($hasLocal) {
+        $script:App.CookieChip.Visibility     = 'Visible'
+        $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipBlueBg']
+        $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipBlueFg']
+        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipBlueFg']
+        $script:App.CookieChipText.Text       = '已加载本地 Cookie'
+    } else {
+        $script:App.CookieChip.Visibility     = 'Collapsed'
+    }
+}
+
+# Load app icon
+if (Test-Path -LiteralPath $IconFile) {
+    try {
+        $bmp = [System.Windows.Media.Imaging.BitmapImage]::new()
+        $bmp.BeginInit(); $bmp.UriSource = [System.Uri]::new($IconFile)
+        $bmp.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad; $bmp.EndInit()
+        $script:App.AppIconImg.Source = $bmp; $window.Icon = $bmp
+    } catch {}
+}
+$script:App.VerBadge.Text = $AppVersion
+Apply-AppTheme $initIsDark
+
+# ============================================================================
+# 5. Track / Mode Reconciler & UI Layout Switcher
+# ============================================================================
+function Has-RunningOrWaitingTasks {
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) { return $true }
+    }
+    return $false
+}
+
+function Sync-SelectionState([string]$trigger = 'combo') {
+    if ($script:App.SyncingUi) { return }
+    $script:App.SyncingUi = $true
+    try {
+        if ($trigger -eq 'mode') {
+            if ($script:App.ModeVideoOnly.IsChecked) {
+                if ($script:App.VideoCombo.SelectedIndex -eq 1) { $script:App.VideoCombo.SelectedIndex = 0 }
+                $script:App.AudioCombo.SelectedIndex = 1
+            } elseif ($script:App.ModeAudioMp3.IsChecked) {
+                $script:App.VideoCombo.SelectedIndex = 1
+                if ($script:App.AudioCombo.SelectedIndex -eq 1) { $script:App.AudioCombo.SelectedIndex = 0 }
+            } else {
+                if ($script:App.VideoCombo.SelectedIndex -eq 1) { $script:App.VideoCombo.SelectedIndex = 0 }
+                if ($script:App.AudioCombo.SelectedIndex -eq 1) { $script:App.AudioCombo.SelectedIndex = 0 }
+            }
+        }
+
+        $noVid = ($script:App.VideoCombo.SelectedIndex -eq 1)
+        $noAud = ($script:App.AudioCombo.SelectedIndex -eq 1)
+        $busyQ = Has-RunningOrWaitingTasks
+
+        if ($noVid -and $noAud) {
+            $script:App.TrackWarnBanner.Visibility = 'Visible'
+            $script:App.StartBtn.IsEnabled = $false
+            $script:App.StartBtn.Content = '请先选择流'
+            $script:App.SubEnableCheck.IsChecked = $false
+            $script:App.SubEnableCheck.IsEnabled = $false
+            $script:App.SubStatusHint.Text = '（请至少保留视频或音轨中的一项）'
+            return
+        }
+
+        $script:App.TrackWarnBanner.Visibility = 'Collapsed'
+        $script:App.StartBtn.IsEnabled = $true
+
+        if ($noVid) {
+            if ($trigger -eq 'combo') { $script:App.ModeAudioMp3.IsChecked = $true }
+            $script:App.StartBtn.Content = if ($busyQ) { '加入队列 · 纯音频' } else { '提取纯音频' }
+            $script:App.SubEnableCheck.IsChecked = $false
+            $script:App.SubEnableCheck.IsEnabled = $false
+            $script:App.SubStatusHint.Text = '（纯音频模式无需压制字幕）'
+        } elseif ($noAud) {
+            if ($trigger -eq 'combo') { $script:App.ModeVideoOnly.IsChecked = $true }
+            $script:App.StartBtn.Content = if ($busyQ) { '加入队列 · 纯视频' } else { '下载纯视频' }
+            $script:App.SubEnableCheck.IsEnabled = ($script:App.SubTracks.Count -gt 0 -or $PreviewMode)
+            $script:App.SubStatusHint.Text = $script:App.SubHintBase
+        } else {
+            if ($trigger -eq 'combo' -and ($script:App.ModeVideoOnly.IsChecked -or $script:App.ModeAudioMp3.IsChecked)) {
+                $script:App.ModeBestMp4.IsChecked = $true
+            }
+            $script:App.StartBtn.Content = if ($busyQ) { '加入队列' } else { '开始下载' }
+            $script:App.SubEnableCheck.IsEnabled = ($script:App.SubTracks.Count -gt 0 -or $PreviewMode)
+            $script:App.SubStatusHint.Text = $script:App.SubHintBase
+        }
+    } finally {
+        $script:App.SyncingUi = $false
+    }
+}
+
+function Set-SingleProgressBarPercent([double]$pct) {
+    if ($pct -lt 0) { $pct = 0 }
+    if ($pct -gt 100) { $pct = 100 }
+    $trackW = $script:App.ProgTrack.ActualWidth
+    if ($trackW -le 10) { $trackW = 475.0 }
+    $script:App.ProgFill.Width = [Math]::Round($trackW * ($pct / 100.0), 1)
+    $script:App.ProgPctText.Text = ('{0:N1}%' -f $pct)
+}
+
+function Sync-ActiveProgressUi($task, [bool]$flushQueueNow = $false) {
+    if ($null -eq $task) { return }
+    if ($script:App.ProgressCard.Visibility -eq 'Visible') {
+        $script:App.ProgStageText.Text  = [string]$task.Stage
+        $script:App.ProgDetailText.Text = [string]$task.Detail
+        Set-SingleProgressBarPercent ([double]$task.Pct)
+    }
+    $script:App.QueueUiDirty = $true
+    if ($flushQueueNow) {
+        Render-QueuePanel
+        try {
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+                [Action]{},
+                [System.Windows.Threading.DispatcherPriority]::Background
+            )
+        } catch {}
+    }
+}
+
+function Parse-FfmpegProgressTail([string]$tail) {
+    $res = @{ HasTime = $false; OutSec = 0.0; Frame = 0L; Fps = ''; Speed = ''; SpeedNum = 0.0; State = '' }
+    if ([string]::IsNullOrWhiteSpace($tail)) { return $res }
+    foreach ($rawLn in ($tail -split "`r`n|`r|`n")) {
+        $ln = $rawLn.Trim()
+        if ($ln -eq '') { continue }
+        if ($ln -match '^out_time_us=(-?\d+)$') {
+            $us = 0L
+            if ([long]::TryParse($Matches[1], [ref]$us) -and $us -ge 0) {
+                $res.HasTime = $true; $res.OutSec = $us / 1000000.0
+            }
+        } elseif ($ln -match '^out_time_ms=(-?\d+)$') {
+            $ms = 0L
+            if ([long]::TryParse($Matches[1], [ref]$ms) -and $ms -ge 0) {
+                $res.HasTime = $true; $res.OutSec = $ms / 1000000.0
+            }
+        } elseif ($ln -match '^out_time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$') {
+            $secVal = 0.0
+            if ([double]::TryParse($Matches[3], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$secVal)) {
+                $res.HasTime = $true
+                $res.OutSec = ([int]$Matches[1] * 3600.0) + ([int]$Matches[2] * 60.0) + $secVal
+            }
+        } elseif ($ln -match '^frame=\s*(\d+)$') {
+            $fr = 0L; if ([long]::TryParse($Matches[1], [ref]$fr)) { $res.Frame = $fr }
+        } elseif ($ln -match '^fps=\s*([0-9.]+)$') {
+            $res.Fps = $Matches[1]
+        } elseif ($ln -match '^speed=\s*(\S+)$') {
+            $sp = $Matches[1]
+            if ($sp -ne 'N/A') {
+                $res.Speed = $sp
+                if ($sp -match '^([0-9.]+)x$') {
+                    $sv = 0.0
+                    if ([double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sv)) {
+                        $res.SpeedNum = $sv
+                    }
+                }
+            }
+        } elseif ($ln -match '^progress=(\S+)$') {
+            $res.State = $Matches[1]
+        }
+    }
+    return $res
+}
+
+function Render-QueuePanel {
+    $tasks = $script:App.Tasks
+    $busyQ = Has-RunningOrWaitingTasks
+    $showQueue = ($tasks.Count -ge 2) -or ($script:App.HasPendingDraft -and $tasks.Count -ge 1)
+
+    if (-not $showQueue) {
+        $script:App.QueueCard.Visibility = 'Collapsed'
+        return
+    }
+    $script:App.QueueCard.Visibility = 'Visible'
+
+    $runCnt = 0; $waitCnt = 0; $doneCnt = 0; $errCnt = 0
+    foreach ($t in $tasks) {
+        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) { $runCnt++ }
+        elseif ($t.Status -eq 'waiting') { $waitCnt++ }
+        elseif ($t.Status -eq 'done')    { $doneCnt++ }
+        else                             { $errCnt++ }
+    }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    if ($runCnt -gt 0)  { $parts.Add("处理中 $runCnt") }
+    if ($waitCnt -gt 0) { $parts.Add("排队 $waitCnt") }
+    if ($doneCnt -gt 0) { $parts.Add("完成 $doneCnt") }
+    if ($errCnt -gt 0)  { $parts.Add("异常 $errCnt") }
+    $script:App.QueueSummaryText.Text = if ($parts.Count -gt 0) { $parts -join ' · ' } else { '队列空闲' }
+    $script:App.ClearDoneQueueBtn.Visibility = if ($doneCnt -gt 0 -or $errCnt -gt 0) { 'Visible' } else { 'Collapsed' }
+
+    $hostPanel = $script:App.QueueItemsHost
+    $hostPanel.Children.Clear()
+    $res = $script:App.Win.Resources
+
+    foreach ($t in $tasks) {
+        $rowBorder = [System.Windows.Controls.Border]::new()
+        $rowBorder.Background = $res['CardBg']
+        $rowBorder.BorderBrush = $res['SurfaceBorder']
+        $rowBorder.BorderThickness = [System.Windows.Thickness]::new(1)
+        $rowBorder.CornerRadius = [System.Windows.CornerRadius]::new(10)
+        $rowBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+        $rowBorder.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
+
+        $sp = [System.Windows.Controls.StackPanel]::new()
+        $topGrid = [System.Windows.Controls.Grid]::new()
+        [void]$topGrid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+        $cAuto = [System.Windows.Controls.ColumnDefinition]::new(); $cAuto.Width = [System.Windows.GridLength]::Auto
+        [void]$topGrid.ColumnDefinitions.Add($cAuto)
+
+        $titleTb = [System.Windows.Controls.TextBlock]::new()
+        $titleTb.Text = "[$($t.Site)] $($t.Title)"
+        $titleTb.FontSize = 12
+        $titleTb.FontWeight = 'SemiBold'
+        $titleTb.Foreground = $res['TextPrimary']
+        $titleTb.TextTrimming = 'CharacterEllipsis'
+        $titleTb.VerticalAlignment = 'Center'
+        [System.Windows.Controls.Grid]::SetColumn($titleTb, 0)
+        [void]$topGrid.Children.Add($titleTb)
+
+        $btn = [System.Windows.Controls.Button]::new()
+        $btn.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
+        $btn.Tag = $t.Id
+        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
+            $btn.Style = $res['MiniDangerBtn']; $btn.Content = '急停'
+            $btn.Add_Click({ param($s,$e); Stop-TaskById ([int]$s.Tag) })
+        } elseif ($t.Status -eq 'waiting') {
+            $btn.Style = $res['MiniActionBtn']; $btn.Content = '移除'
+            $btn.Add_Click({ param($s,$e); Remove-WaitingTaskById ([int]$s.Tag) })
+        } elseif ($t.Status -eq 'done') {
+            $btn.Style = $res['MiniActionBtn']; $btn.Content = '打开目录'
+            $btn.Add_Click({ param($s,$e); Open-TaskFolderById ([int]$s.Tag) })
+        } else {
+            $btn.Style = $res['MiniActionBtn']; $btn.Content = '重试'
+            $btn.Add_Click({ param($s,$e); Retry-TaskById ([int]$s.Tag) })
+        }
+        [System.Windows.Controls.Grid]::SetColumn($btn, 1)
+        [void]$topGrid.Children.Add($btn)
+        [void]$sp.Children.Add($topGrid)
+
+        $subText = switch ($t.Status) {
+            'waiting'     { "排队等待中 · $($t.ModeSummary)" }
+            'downloading' { "$($t.Stage) · $($t.Pct.ToString('N1'))% · $($t.Detail)" }
+            'sub_pri'     { "$($t.Stage) · $($t.Detail)" }
+            'sub_sec'     { "$($t.Stage) · $($t.Detail)" }
+            'sub_src'     { "$($t.Stage) · $($t.Detail)" }
+            'sub_trans'   { "$($t.Stage) · $($t.Pct.ToString('N1'))% · $($t.Detail)" }
+            'burning'     { "$($t.Stage) · $($t.Pct.ToString('N1'))% · $($t.Detail)" }
+            'done'        { if ($t.SubWarning) { "已完成（$($t.SubWarning)）" } else { "已完成 ✓ · $($t.ModeSummary)" } }
+            'cancelled'   { '已急停取消' }
+            default       { "失败：$($t.ErrorMsg)" }
+        }
+        $subTb = [System.Windows.Controls.TextBlock]::new()
+        $subTb.Text = $subText
+        $subTb.FontSize = 11
+        $subTb.Margin = [System.Windows.Thickness]::new(0, 3, 0, 0)
+        $subTb.TextTrimming = 'CharacterEllipsis'
+        $subTb.Foreground = if ($t.Status -eq 'done') { $res['ChipOkFg'] } elseif ($t.Status -in @('error','cancelled')) { $res['DangerFg'] } else { $res['TextSecondary'] }
+        [void]$sp.Children.Add($subTb)
+
+        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
+            $barGrid = [System.Windows.Controls.Grid]::new()
+            $barGrid.Height = 4
+            $barGrid.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+            $bgBar = [System.Windows.Controls.Border]::new()
+            $bgBar.Background = $res['ProgTrackBg']; $bgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
+            $fgBar = [System.Windows.Controls.Border]::new()
+            $fgBar.Background = $res['ProgFillBg']; $fgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
+            $fgBar.HorizontalAlignment = 'Left'
+            $pctClamped = [Math]::Max(2.0, [Math]::Min(100.0, [double]$t.Pct))
+            $fgBar.Width = [Math]::Round(465.0 * ($pctClamped / 100.0), 1)
+            [void]$barGrid.Children.Add($bgBar)
+            [void]$barGrid.Children.Add($fgBar)
+            [void]$sp.Children.Add($barGrid)
+        }
+
+        $rowBorder.Child = $sp
+        [void]$hostPanel.Children.Add($rowBorder)
+    }
+    $script:App.QueueUiDirty = $false
+    $script:App.LastQueueRedraw = [DateTime]::UtcNow
+}
+
+function Refresh-LayoutVisibility {
+    $busyQ = Has-RunningOrWaitingTasks
+    $singleActive = (-not $script:App.HasPendingDraft -and $script:App.Tasks.Count -eq 1 -and $script:App.ActiveTask)
+    $allDone = (-not $script:App.HasPendingDraft -and -not $busyQ -and $script:App.Tasks.Count -gt 0)
+
+    if ($script:App.HasPendingDraft) {
+        $script:App.DraftPanel.Visibility = 'Visible'
+        $script:App.ModeGrid.IsEnabled = $true
+        $script:App.AdvDrawer.IsEnabled = $true
+        $script:App.NewJobTag.Visibility = if ($busyQ) { 'Visible' } else { 'Collapsed' }
+        $script:App.CancelIdleBtn.Content = if ($busyQ) { '暂不加入' } else { '取消' }
+        $script:App.ProgressCard.Visibility = 'Collapsed'
+        $script:App.ResultCard.Visibility = 'Collapsed'
+        $script:App.IdleActions.Visibility = 'Visible'
+        $script:App.RunActions.Visibility = 'Collapsed'
+        $script:App.DoneActions.Visibility = 'Collapsed'
+        Sync-SelectionState 'refresh'
+    } elseif ($singleActive) {
+        $script:App.DraftPanel.Visibility = 'Visible'
+        $script:App.ModeGrid.IsEnabled = $false
+        $script:App.AdvDrawer.IsEnabled = $false
+        $script:App.NewJobTag.Visibility = 'Collapsed'
+        $script:App.ProgressCard.Visibility = 'Visible'
+        $script:App.ResultCard.Visibility = 'Collapsed'
+        $script:App.IdleActions.Visibility = 'Collapsed'
+        $script:App.RunActions.Visibility = 'Visible'
+        $script:App.DoneActions.Visibility = 'Collapsed'
+    } elseif ($busyQ) {
+        # Multiple tasks running, no pending draft
+        $script:App.DraftPanel.Visibility = 'Collapsed'
+        $script:App.ProgressCard.Visibility = 'Collapsed'
+        $script:App.ResultCard.Visibility = 'Collapsed'
+        $script:App.IdleActions.Visibility = 'Collapsed'
+        $script:App.RunActions.Visibility = 'Visible'
+        $script:App.DoneActions.Visibility = 'Collapsed'
+    } elseif ($allDone) {
+        $script:App.DraftPanel.Visibility = if ($script:App.Tasks.Count -eq 1) { 'Visible' } else { 'Collapsed' }
+        $script:App.ModeGrid.IsEnabled = $false
+        $script:App.AdvDrawer.IsEnabled = $false
+        $script:App.ProgressCard.Visibility = 'Collapsed'
+        $script:App.ResultCard.Visibility = 'Visible'
+        $script:App.IdleActions.Visibility = 'Collapsed'
+        $script:App.RunActions.Visibility = 'Collapsed'
+        $script:App.DoneActions.Visibility = 'Visible'
+    }
+    Render-QueuePanel
+    Update-InstanceRegistryFile
+}
+
+function Show-CompletionSummary {
+    $doneList = @($script:App.Tasks | Where-Object { $_.Status -eq 'done' })
+    $errList  = @($script:App.Tasks | Where-Object { $_.Status -in @('error','cancelled') })
+    $ok = ($errList.Count -eq 0 -and $doneList.Count -gt 0)
+    $script:App.LastResultOk = $ok
+
+    $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'ChipOkBg' } else { 'DangerBg' })]
+    $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
+    $script:App.ResultIconText.Text        = if ($ok) { '✓' } else { '!' }
+    $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
+    $script:App.RetryBtn.Visibility        = if ($errList.Count -gt 0) { 'Visible' } else { 'Collapsed' }
+    $script:App.OpenFolderBtn.Visibility   = if ($doneList.Count -gt 0) { 'Visible' } else { 'Collapsed' }
+
+    if ($ok) {
+        $warnTasks = @($doneList | Where-Object { -not [string]::IsNullOrWhiteSpace($_.SubWarning) })
+        if ($doneList.Count -eq 1) {
+            $t = $doneList[0]
+            $leaf = if ($t.LastSavedFile) { Split-Path -Leaf $t.LastSavedFile } else { $t.EffDir }
+            $burnedSub = ($t.LastSavedFile -match '\[.*字幕\]')
+            $script:App.ResultTitleText.Text = if ($t.SubWarning -and $burnedSub) { '下载与字幕压制完成（单语提示）' } elseif ($t.SubWarning) { '视频已下载（字幕未压制）' } elseif ($t.Plan.WantSub) { '下载与字幕压制完成' } else { '下载完成' }
+            $script:App.ResultDetailText.Text = if ($t.SubWarning) {
+                "已保存：$leaf`n提示：$($t.SubWarning)"
+            } elseif ($t.PriAutoTranslated) {
+                "已保存：$leaf`n说明：已自动突破 YouTube 429 频控并同步译制主字幕"
+            } else {
+                "已保存：$leaf"
+            }
+        } else {
+            $script:App.ResultTitleText.Text = "队列全部完成（共 $($doneList.Count) 项）"
+            $script:App.ResultDetailText.Text = if ($warnTasks.Count -gt 0) { "已完成 $($doneList.Count) 个任务（其中 $($warnTasks.Count) 项字幕未拉取到）" } else { "所有视频均已保存至对应平台子目录。" }
+        }
+    } else {
+        $lastErr = $errList[$errList.Count - 1]
+        $script:App.ResultTitleText.Text = if ($lastErr.Status -eq 'cancelled') { '已急停取消' } else { '下载未完成' }
+        $script:App.ResultDetailText.Text = if ($lastErr.ErrorMsg) { $lastErr.ErrorMsg } else { '任务未完成，可点击重试。' }
+    }
+
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
+    $hasSubWarn = (@($doneList | Where-Object { -not [string]::IsNullOrWhiteSpace($_.SubWarning) }).Count -gt 0)
+    if ($ok -and -not $hasSubWarn -and $script:App.AutoCloseCheck.IsChecked -and -not $script:App.HasPendingDraft -and -not $PreviewMode) {
+        $script:App.CountdownSec = 3
+        $script:App.CountdownText.Text = '3 秒后自动关闭'
+        $script:App.AutoCloseRow.Visibility = 'Visible'
+        $script:App.CloseTimer = [System.Windows.Threading.DispatcherTimer]::new()
+        $script:App.CloseTimer.Interval = [TimeSpan]::FromSeconds(1)
+        $script:App.CloseTimer.Add_Tick({
+            $script:App.CountdownSec--
+            if ($script:App.CountdownSec -le 0) {
+                $script:App.CloseTimer.Stop()
+                $script:App.Win.Close()
+            } else {
+                $script:App.CountdownText.Text = "$($script:App.CountdownSec) 秒后自动关闭"
+            }
+        })
+        $script:App.CloseTimer.Start()
+    } else {
+        $script:App.AutoCloseRow.Visibility = 'Collapsed'
+    }
+    Refresh-LayoutVisibility
+}
+
+# ============================================================================
+# 6. Draft Loader & Background Metadata Probe (With --write-subs --write-auto-subs!)
+# ============================================================================
+function Stop-DraftProbe {
+    if ($script:App.ProbeProc) { Stop-ProcessTree $script:App.ProbeProc; $script:App.ProbeProc = $null }
+    if ($script:App.FlatProc)  { Stop-ProcessTree $script:App.FlatProc;  $script:App.FlatProc  = $null }
+}
+
+function Load-DraftJob($j) {
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
+    Stop-DraftProbe
+
+    $script:App.DraftJob        = $j
+    $script:App.HasPendingDraft = $true
+    $script:App.Parsed          = $null
+    $script:App.SubTracks       = @()
+    $script:App.MultiPCount     = 1
+    $script:App.SubHintBase     = '（正在探测字幕轨...）'
+
+    $dDir = Join-Path $script:App.RootWorkDir ("draft_{0}" -f [Guid]::NewGuid().ToString('N').Substring(0, 6))
+    [void](New-Item -ItemType Directory -Path $dDir -Force)
+    $script:App.DraftWorkDir = $dDir
+    $script:App.ProbeOut = Join-Path $dDir 'probe.json'
+    $script:App.ProbeErr = Join-Path $dDir 'probe.err'
+    $script:App.FlatOut  = Join-Path $dDir 'flat.json'
+    $script:App.FlatErr  = Join-Path $dDir 'flat.err'
+
+    $effDir = Get-EffectiveDownloadDir -site $j.site -cfg $script:App.Cfg -u $j.url
+    $script:App.SiteChipText.Text   = $j.site
+    $script:App.VideoTitleText.Text = $j.title
+    $script:App.VideoMetaText.Text  = '正在后台解析可用清晰度与字幕轨，您也可以直接点下方按钮'
+    $script:App.DestDirText.Text    = $effDir
+    $script:App.ProbeBar.Visibility = 'Visible'
+    $script:App.MultiPChip.Visibility  = 'Collapsed'
+    $script:App.MultiPPanel.Visibility = 'Collapsed'
+    $script:App.MultiPModeCombo.SelectedIndex = 0
+    $script:App.MultiPRangeBox.Text = '1'
+    $script:App.MultiPRangeBox.IsEnabled = $false
+    Update-CookieChipVisual
+
+    $script:App.SyncingUi = $true
+    try {
+        $script:App.VideoCombo.Items.Clear()
+        [void]$script:App.VideoCombo.Items.Add('自动匹配最佳视频')
+        [void]$script:App.VideoCombo.Items.Add('不要视频（仅下载音频）')
+        $script:App.VideoCombo.SelectedIndex = 0
+
+        $script:App.AudioCombo.Items.Clear()
+        [void]$script:App.AudioCombo.Items.Add('自动匹配最佳音轨')
+        [void]$script:App.AudioCombo.Items.Add('不要音频（仅下载纯视频）')
+        $script:App.AudioCombo.SelectedIndex = 0
+
+        $script:App.SubPriCombo.Items.Clear()
+        [void]$script:App.SubPriCombo.Items.Add('（暂无可用字幕）')
+        $script:App.SubPriCombo.SelectedIndex = 0
+        $script:App.SubSecCombo.Items.Clear()
+        [void]$script:App.SubSecCombo.Items.Add('不叠加副字幕（仅单语）')
+        $script:App.SubSecCombo.SelectedIndex = 0
+        $script:App.SubEnableCheck.IsChecked = $false
+        $script:App.SubOptionsPanel.Visibility = 'Collapsed'
+
+        switch ($j.mode) {
+            'best_1080'  { $script:App.Mode1080.IsChecked      = $true }
+            'video_only' { $script:App.ModeVideoOnly.IsChecked = $true }
+            'audio_mp3'  { $script:App.ModeAudioMp3.IsChecked  = $true }
+            default      { $script:App.ModeBestMp4.IsChecked   = $true }
+        }
+    } finally {
+        $script:App.SyncingUi = $false
+    }
+    Sync-SelectionState 'mode'
+    Refresh-LayoutVisibility
+    Start-DraftProbe
+}
+
+function Start-DraftProbe {
+    $j = $script:App.DraftJob
+    if (-not $j) { return }
+    if ($PreviewMode) {
+        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.VideoMetaText.Text = 'UP主: 示例频道 · 时长 12:34 · 最高 4K 60fps · 3 条字幕'
+        $script:App.SyncingUi = $true
+        $script:App.VideoCombo.Items.Clear()
+        [void]$script:App.VideoCombo.Items.Add('自动匹配最佳视频')
+        [void]$script:App.VideoCombo.Items.Add('不要视频（仅下载音频）')
+        [void]$script:App.VideoCombo.Items.Add('4K 60fps · H.265 · 184.2 MB')
+        [void]$script:App.VideoCombo.Items.Add('1080P 60fps · H.264 · 72.5 MB')
+        $script:App.VideoCombo.SelectedIndex = 0
+        $script:App.AudioCombo.Items.Clear()
+        [void]$script:App.AudioCombo.Items.Add('自动匹配最佳音轨')
+        [void]$script:App.AudioCombo.Items.Add('不要音频（仅下载纯视频）')
+        [void]$script:App.AudioCombo.Items.Add('FLAC 无损 920kbps (42.1 MB)')
+        $script:App.AudioCombo.SelectedIndex = 0
+        $script:App.SyncingUi = $false
+
+        $script:App.MultiPCount = 5
+        $script:App.MultiPChip.Visibility = 'Visible'
+        $script:App.MultiPChipText.Text = '检测到多P（共 5 集）'
+        $script:App.MultiPPanel.Visibility = 'Visible'
+        $script:App.MultiPLabel.Text = '多P / 合集范围（共 5 集）'
+        $script:App.SubHintBase = '（已发现 3 条字幕轨）'
+        $script:App.SubStatusHint.Text = $script:App.SubHintBase
+        $script:App.SubPriCombo.Items.Clear()
+        [void]$script:App.SubPriCombo.Items.Add('简体中文 [官方] (zh-Hans)')
+        [void]$script:App.SubPriCombo.Items.Add('英语 [官方] (en)')
+        $script:App.SubPriCombo.SelectedIndex = 0
+        $script:App.SubSecCombo.Items.Clear()
+        [void]$script:App.SubSecCombo.Items.Add('不叠加副字幕（仅单语）')
+        [void]$script:App.SubSecCombo.Items.Add('英语 [官方] (en)')
+        $script:App.SubSecCombo.SelectedIndex = 1
+        Sync-SelectionState 'combo'
+        return
+    }
+    if (-not (Test-Path -LiteralPath $YtDlpExe)) {
+        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.VideoMetaText.Text = '未检测到 yt-dlp.exe，请先打开主启动器完成首次部署'
+        return
+    }
+
+    $ctx = Build-YtDlpBaseArgs -cfg $script:App.Cfg -site $j.site -u $j.url `
+        -tempCookieFile $j.tempCookieFile -cookieSynced $j.cookieSynced -taskWorkDir $script:App.DraftWorkDir
+
+    $probeArgs = [System.Collections.Generic.List[string]]::new()
+    $probeArgs.Add('--encoding'); $probeArgs.Add('utf-8')
+    $probeArgs.Add('--no-warnings'); $probeArgs.Add('--no-playlist')
+    $probeArgs.Add('--write-subs'); $probeArgs.Add('--write-auto-subs')
+    $probeArgs.Add('--dump-single-json')
+    if (-not [string]::IsNullOrWhiteSpace($script:App.Cfg.Proxy)) {
+        $probeArgs.Add('--proxy'); $probeArgs.Add($script:App.Cfg.Proxy.Trim())
+    }
+    if ($ctx.RuntimeCk -and (Test-Path -LiteralPath $ctx.RuntimeCk)) {
+        $probeArgs.Add('--cookies'); $probeArgs.Add($ctx.RuntimeCk)
+    } elseif ($script:App.Cfg.CookieMode -eq 'browser') {
+        $probeArgs.Add('--cookies-from-browser'); $probeArgs.Add($script:App.Cfg.CookieBrowser)
+    }
+    $probeArgs.Add($j.url)
+
+    try {
+        $script:App.ProbeProc = Start-HiddenProcess -exePath $YtDlpExe -argList $probeArgs.ToArray() `
+            -workDir $BaseDir -stdoutFile $script:App.ProbeOut -stderrFile $script:App.ProbeErr
+    } catch {}
+
+    if ($j.url -match '(?i)(bilibili\.com/video/|bilibili\.com/bangumi/|list=)') {
+        $flatArgs = [System.Collections.Generic.List[string]]::new()
+        $flatArgs.Add('--encoding'); $flatArgs.Add('utf-8')
+        $flatArgs.Add('--no-warnings'); $flatArgs.Add('--flat-playlist'); $flatArgs.Add('--dump-single-json')
+        if (-not [string]::IsNullOrWhiteSpace($script:App.Cfg.Proxy)) { $flatArgs.Add('--proxy'); $flatArgs.Add($script:App.Cfg.Proxy.Trim()) }
+        if ($ctx.RuntimeCk -and (Test-Path -LiteralPath $ctx.RuntimeCk)) { $flatArgs.Add('--cookies'); $flatArgs.Add($ctx.RuntimeCk) }
+        $flatArgs.Add($j.url)
+        try {
+            $script:App.FlatProc = Start-HiddenProcess -exePath $YtDlpExe -argList $flatArgs.ToArray() `
+                -workDir $BaseDir -stdoutFile $script:App.FlatOut -stderrFile $script:App.FlatErr
+        } catch {}
+    }
+}
+
+function Apply-DraftProbeResults {
+    $script:App.ProbeBar.Visibility = 'Collapsed'
+    if (-not (Test-Path -LiteralPath $script:App.ProbeOut)) {
+        $script:App.VideoMetaText.Text = '已完成基本识别，可直接点击下载'
+        $script:App.SubHintBase = '（未解析到字幕列表）'
+        $script:App.SubStatusHint.Text = $script:App.SubHintBase
+        return
+    }
+    try {
+        $raw = [System.IO.File]::ReadAllText($script:App.ProbeOut, $utf8NoBom)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return }
+        $json = $raw | ConvertFrom-Json
+        $parsed = Parse-MediaFormats $json
+        $tracks = @(Get-AvailableSubtitleTracks $json)
+        $script:App.Parsed    = $parsed
+        $script:App.SubTracks = $tracks
+
+        if (-not [string]::IsNullOrWhiteSpace($parsed.Title)) {
+            $script:App.VideoTitleText.Text = $parsed.Title
+            if ($script:App.DraftJob) { $script:App.DraftJob.title = $parsed.Title }
+        }
+        $metaParts = [System.Collections.Generic.List[string]]::new()
+        if ($parsed.Uploader) { $metaParts.Add($parsed.Uploader) }
+        if ($parsed.Duration) { $metaParts.Add("时长 $($parsed.Duration)") }
+        if ($parsed.Videos.Count -gt 0) { $metaParts.Add("最高 $($parsed.Videos[0].Label.Split('·')[0].Trim())") }
+        if ($tracks.Count -gt 0) { $metaParts.Add("$($tracks.Count) 条字幕") }
+        if ($metaParts.Count -gt 0) { $script:App.VideoMetaText.Text = ($metaParts -join ' · ') }
+
+        $prevVidIdx = $script:App.VideoCombo.SelectedIndex
+        $prevAudIdx = $script:App.AudioCombo.SelectedIndex
+        $script:App.SyncingUi = $true
+        try {
+            $script:App.VideoCombo.Items.Clear()
+            [void]$script:App.VideoCombo.Items.Add('自动匹配最佳视频')
+            [void]$script:App.VideoCombo.Items.Add('不要视频（仅下载音频）')
+            foreach ($v in $parsed.Videos) { [void]$script:App.VideoCombo.Items.Add($v.Label) }
+            $script:App.VideoCombo.SelectedIndex = if ($prevVidIdx -eq 1) { 1 } else { 0 }
+
+            $script:App.AudioCombo.Items.Clear()
+            [void]$script:App.AudioCombo.Items.Add('自动匹配最佳音轨')
+            [void]$script:App.AudioCombo.Items.Add('不要音频（仅下载纯视频）')
+            foreach ($a in $parsed.Audios) { [void]$script:App.AudioCombo.Items.Add($a.Label) }
+            $script:App.AudioCombo.SelectedIndex = if ($prevAudIdx -eq 1) { 1 } else { 0 }
+        } finally {
+            $script:App.SyncingUi = $false
+        }
+
+        if ($tracks.Count -gt 0) {
+            $script:App.SubHintBase = "（已发现 $($tracks.Count) 条字幕轨）"
+            $subSel = Select-DefaultBilingualIndices $tracks
+            $script:App.SubPriCombo.Items.Clear()
+            foreach ($t in $tracks) { [void]$script:App.SubPriCombo.Items.Add($t.DisplayText) }
+            $script:App.SubPriCombo.SelectedIndex = $subSel.PriIdx
+
+            $script:App.SubSecCombo.Items.Clear()
+            [void]$script:App.SubSecCombo.Items.Add('不叠加副字幕（仅单语）')
+            foreach ($t in $tracks) { [void]$script:App.SubSecCombo.Items.Add($t.DisplayText) }
+            $script:App.SubSecCombo.SelectedIndex = $subSel.SecComboIdx
+        } else {
+            $script:App.SubHintBase = '（当前视频未检测到字幕轨）'
+            $script:App.SubEnableCheck.IsChecked = $false
+        }
+        Sync-SelectionState 'combo'
+    } catch {
+        $script:App.VideoMetaText.Text = '已完成基本识别，可直接点击下载'
+    }
+}
+
+function Apply-DraftFlatResult {
+    if (-not (Test-Path -LiteralPath $script:App.FlatOut)) { return }
+    try {
+        $raw = [System.IO.File]::ReadAllText($script:App.FlatOut, $utf8NoBom)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return }
+        $j = $raw | ConvertFrom-Json
+        $entries = @($j.entries)
+        if ($entries.Count -gt 1) {
+            $script:App.MultiPCount = $entries.Count
+            $script:App.MultiPChip.Visibility = 'Visible'
+            $script:App.MultiPChipText.Text = "检测到多P（共 $($entries.Count) 集）"
+            $script:App.MultiPPanel.Visibility = 'Visible'
+            $script:App.MultiPLabel.Text = "多P / 合集范围（共 $($entries.Count) 集）"
+            $script:App.MultiPRangeBox.Text = "1-$($entries.Count)"
+        }
+    } catch {}
+}
+
+# ============================================================================
+# 7. Task Factory, Queue Runner & 100% Non-Blocking Subtitle + Burn Pipeline
+# ============================================================================
+function Get-SelectedMode {
+    if ($script:App.Mode1080.IsChecked)      { return 'best_1080' }
+    if ($script:App.ModeVideoOnly.IsChecked) { return 'video_only' }
+    if ($script:App.ModeAudioMp3.IsChecked)  { return 'audio_mp3' }
+    return 'best_mp4'
+}
+
+function New-DownloadTask($jobObj, $planObj) {
+    $script:App.TaskSeq++
+    $tid = $script:App.TaskSeq
+    $tDir = Join-Path $script:App.RootWorkDir ("task_$tid")
+    [void](New-Item -ItemType Directory -Path $tDir -Force)
+    $subDir = Join-Path $tDir 'subs'
+    [void](New-Item -ItemType Directory -Path $subDir -Force)
+
+    # Preserve tempCookieFile in task directory so draft switches never delete it
+    $taskCk = ''
+    if ($jobObj.tempCookieFile -and (Test-Path -LiteralPath $jobObj.tempCookieFile)) {
+        $taskCk = Join-Path $tDir 'session_cookie.txt'
+        Copy-Item -LiteralPath $jobObj.tempCookieFile -Destination $taskCk -Force
+    }
+
+    $modeLabel = if ($planObj.IsAudioOnly) { '纯音频 MP3' }
+                 elseif ($planObj.IsVideoOnly) { '纯视频(无声)' }
+                 elseif ($planObj.SelMode -eq 'best_1080') { '最高 1080P' }
+                 else { '最佳 MP4' }
+    if ($planObj.WantSub) {
+        $modeLabel += if ($planObj.SecTrack) { ' + 双语字幕' } else { ' + 字幕' }
+    }
+
+    return [PSCustomObject]@{
+        Id             = $tid
+        Url            = $jobObj.url
+        CanonicalKey   = $jobObj.canonicalKey
+        Title          = $jobObj.title
+        Site           = $jobObj.site
+        CookieSynced   = [bool]$jobObj.cookieSynced
+        TempCookieFile = $taskCk
+        WorkDir        = $tDir
+        SubDir         = $subDir
+        EffDir         = Get-EffectiveDownloadDir -site $jobObj.site -cfg $script:App.Cfg -u $jobObj.url
+        Plan           = $planObj
+        ModeSummary    = $modeLabel
+        Status           = 'waiting'   # waiting | downloading | sub_pri | sub_sec | sub_src | sub_trans | burning | done | error | cancelled
+        Pct              = 0.0
+        Stage            = '排队等待中'
+        Detail           = ''
+        ErrorMsg         = ''
+        SubWarning       = ''
+        PriHit429        = $false
+        PriAutoTranslated = $false
+        SubSrcTrack      = $null
+        SubTransProgFile = ''
+        SubTransOutSrt   = ''
+        SubTransCleanSrc = ''
+        SubTransErrFile  = ''
+        DlLogOut       = (Join-Path $tDir 'dl.out')
+        DlLogErr       = (Join-Path $tDir 'dl.err')
+        DlRecFile      = (Join-Path $tDir 'downloaded_paths.txt')
+        DlStartTime    = [DateTime]::Now
+        UsedAria2      = $false
+        RetriedNative  = $false
+        StreamLabel    = ''
+        RuntimeCk      = ''
+        BurnQueue      = [System.Collections.Generic.Queue[object]]::new()
+        BurnCurrent    = $null
+        PriSrtPath     = ''
+        SecSrtPath     = ''
+        SubOutLog      = ''
+        SubErrLog      = ''
+        SubPrefix      = ''
+        SubUsedCurl    = $false
+        SubRetriedYt   = $false
+        BurnTotalSec     = 0.0
+        ProbeDurationSec = if ($planObj.PSObject.Properties['ProbeDurationSec']) { [double]$planObj.ProbeDurationSec } else { 0.0 }
+        BurnStartTime    = [DateTime]::UtcNow
+        BurnProgFile     = ''
+        BurnErrFile    = ''
+        BurnAssPath    = ''
+        BurnOutPath    = ''
+        BurnEncLabel   = ''
+        LastSavedFile  = ''
+        SavedFiles     = [System.Collections.Generic.List[string]]::new()
+    }
+}
+
+function Enqueue-CurrentDraft {
+    if ($script:App.VideoCombo.SelectedIndex -eq 1 -and $script:App.AudioCombo.SelectedIndex -eq 1) {
+        Sync-SelectionState 'combo'; return
+    }
+    if ($PreviewMode) {
+        $script:App.HasPendingDraft = $false
+        $script:App.LastResultOk = $true
+        $script:App.ResultCard.Visibility = 'Visible'
+        $script:App.ResultTitleText.Text = '预览模式：界面与队列均已就绪'
+        $script:App.ResultDetailText.Text = '实际从 Chrome / Edge 插件点击时，新任务会自动排队执行，绝不打断正在下载中的视频。'
+        $script:App.AutoCloseRow.Visibility = 'Collapsed'
+        $script:App.IdleActions.Visibility = 'Collapsed'
+        $script:App.DoneActions.Visibility = 'Visible'
+        $script:App.OpenFolderBtn.Visibility = 'Collapsed'
+        return
+    }
+    if (-not $script:App.DraftJob) { return }
+
+    Stop-DraftProbe
+    $script:App.ProbeBar.Visibility = 'Collapsed'
+
+    $selMode     = Get-SelectedMode
+    $noVideo     = ($script:App.VideoCombo.SelectedIndex -eq 1)
+    $noAudio     = ($script:App.AudioCombo.SelectedIndex -eq 1)
+    $isAudioOnly = ($noVideo -or $selMode -eq 'audio_mp3')
+    $isVideoOnly = (-not $isAudioOnly -and ($noAudio -or $selMode -eq 'video_only'))
+
+    $customVid = $null; $customAud = $null
+    if (-not $noVideo -and $script:App.Parsed -and $script:App.VideoCombo.SelectedIndex -ge 2) {
+        $vIdx = $script:App.VideoCombo.SelectedIndex - 2
+        if ($vIdx -lt $script:App.Parsed.Videos.Count) { $customVid = $script:App.Parsed.Videos[$vIdx] }
+    }
+    if (-not $noAudio -and $script:App.Parsed -and $script:App.AudioCombo.SelectedIndex -ge 2) {
+        $aIdx = $script:App.AudioCombo.SelectedIndex - 2
+        if ($aIdx -lt $script:App.Parsed.Audios.Count) { $customAud = $script:App.Parsed.Audios[$aIdx] }
+    }
+
+    $wantSub = ($script:App.SubEnableCheck.IsChecked -eq $true -and $script:App.SubTracks.Count -gt 0 -and -not $isAudioOnly)
+    $priTrack = $null; $secTrack = $null
+    if ($wantSub) {
+        $pIdx = $script:App.SubPriCombo.SelectedIndex
+        if ($pIdx -ge 0 -and $pIdx -lt $script:App.SubTracks.Count) { $priTrack = $script:App.SubTracks[$pIdx] }
+        $sIdx = $script:App.SubSecCombo.SelectedIndex
+        if ($sIdx -gt 0 -and ($sIdx - 1) -lt $script:App.SubTracks.Count) {
+            $cand = $script:App.SubTracks[$sIdx - 1]
+            if ($priTrack -and $cand.Code -ne $priTrack.Code) { $secTrack = $cand }
+        }
+        if ($null -eq $priTrack) { $wantSub = $false }
+    }
+
+    $multiPIdx = $script:App.MultiPModeCombo.SelectedIndex
+    $playlistSpec = ''
+    $useNoPlaylist = $true
+    if ($script:App.MultiPCount -gt 1) {
+        if ($multiPIdx -eq 1) { $useNoPlaylist = $false }
+        elseif ($multiPIdx -eq 2) { $useNoPlaylist = $false; $playlistSpec = $script:App.MultiPRangeBox.Text.Trim() }
+    }
+
+    $hardBurn  = ($script:App.SubMethodCombo.SelectedIndex -eq 0)
+    $deleteRaw = ($script:App.SubDelRawCheck.IsChecked -eq $true)
+    # Direct-Burn Pipeline: download raw video + raw audio + subs -> ONE single FFmpeg GPU pass (skip intermediate MP4 merge!)
+    $directBurn = ($wantSub -and $hardBurn -and $deleteRaw -and $useNoPlaylist -and -not $isAudioOnly)
+
+    $plan = [PSCustomObject]@{
+        SelMode       = $selMode
+        IsAudioOnly   = $isAudioOnly
+        IsVideoOnly   = $isVideoOnly
+        CustomVid     = $customVid
+        CustomAud     = $customAud
+        WantSub          = $wantSub
+        PriTrack         = $priTrack
+        SecTrack         = $secTrack
+        AllSubTracks     = @($script:App.SubTracks)
+        HardBurn      = $hardBurn
+        DeleteRaw     = $deleteRaw
+        DirectBurn    = $directBurn
+        KeepAss       = ($script:App.SubKeepAssCheck.IsChecked -eq $true)
+        UseNoPlaylist    = $useNoPlaylist
+        PlaylistSpec     = $playlistSpec
+        ProbeDurationSec = if ($script:App.Parsed -and $script:App.Parsed.DurationSec) { [double]$script:App.Parsed.DurationSec } else { 0.0 }
+    }
+
+    $task = New-DownloadTask -jobObj $script:App.DraftJob -planObj $plan
+    $script:App.Tasks.Add($task)
+    $script:App.HasPendingDraft = $false
+    # Collapse expanded drawer so live ProgressCard is immediately visible front-and-center
+    if ($script:App.AdvExpanded) {
+        $script:App.AdvExpanded = $false
+        $script:App.AdvDrawer.Visibility = 'Collapsed'
+        $script:App.AdvToggleBtn.Content = '高级选项 · 挑画质 / 多P选集 / 零重叠双语字幕 ▾'
+    }
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+    Refresh-LayoutVisibility
+    if ($script:App.ActiveTask) { Sync-ActiveProgressUi -task $script:App.ActiveTask -flushQueueNow $true }
+}
+
+function Enqueue-QuickJob($jobObj) {
+    $m = $jobObj.mode
+    $plan = [PSCustomObject]@{
+        SelMode       = $m
+        IsAudioOnly   = ($m -eq 'audio_mp3')
+        IsVideoOnly   = ($m -eq 'video_only')
+        CustomVid     = $null
+        CustomAud     = $null
+        WantSub       = $false
+        PriTrack      = $null
+        SecTrack      = $null
+        HardBurn      = $true
+        DeleteRaw     = $true
+        DirectBurn    = $false
+        KeepAss       = $false
+        UseNoPlaylist = $true
+        PlaylistSpec  = ''
+    }
+    $task = New-DownloadTask -jobObj $jobObj -planObj $plan
+    $script:App.Tasks.Add($task)
+    if ($script:App.Tasks.Count -eq 1 -and -not $script:App.HasPendingDraft) {
+        $script:App.DraftJob = $jobObj
+        $script:App.SiteChipText.Text = $jobObj.site
+        $script:App.VideoTitleText.Text = $jobObj.title
+        $script:App.DestDirText.Text = $task.EffDir
+        $script:App.ProbeBar.Visibility = 'Collapsed'
+        Update-CookieChipVisual
+    }
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+    Refresh-LayoutVisibility
+}
+
+function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
+    if (-not (Test-Path -LiteralPath $YtDlpExe)) {
+        $task.Status = 'error'; $task.ErrorMsg = '缺少 yt-dlp.exe，请先打开主启动器完成首次部署'
+        $script:App.ActiveTask = $null; $script:App.QueueUiDirty = $true; Pump-TaskQueue; return
+    }
+
+    $ctx = Build-YtDlpBaseArgs -cfg $script:App.Cfg -site $task.Site -u $task.Url `
+        -tempCookieFile $task.TempCookieFile -cookieSynced $task.CookieSynced -taskWorkDir $task.WorkDir -forceNative $forceNative
+    $task.EffDir      = $ctx.EffectiveDir
+    $task.UsedAria2   = $ctx.UsedAria2
+    $task.RuntimeCk   = $ctx.RuntimeCk
+    $task.DlStartTime = [DateTime]::Now
+    $task.StreamLabel = ''
+
+    $plan = $task.Plan
+    $ytArgs = [System.Collections.Generic.List[string]]::new($ctx.BaseArgs)
+    $ytArgs.Add('--newline')
+    $ytArgs.Add('--progress')
+
+    if ($plan.DirectBurn) {
+        # Direct-Burn Mode: download raw separate video & audio tracks into task temp dir — ZERO wasted intermediate MP4 merge!
+        $ytArgs.Add('--no-playlist')
+        $ytArgs.Add('--no-embed-thumbnail')
+        $ytArgs.Add('--no-write-thumbnail')
+        $ytArgs.Add('-P'); $ytArgs.Add("home:$($task.WorkDir)")
+        $ytArgs.Add('-o'); $ytArgs.Add('raw_%(id)s_%(format_id)s.%(ext)s')
+
+        $vSel = if ($plan.CustomVid) {
+                    $cH = [int]$plan.CustomVid.QualityRank
+                    if ($cH -gt 0) { "$($plan.CustomVid.FormatId)/bv*[height<=$cH]/bv*" } else { "$($plan.CustomVid.FormatId)/bv*" }
+                }
+                elseif ($plan.SelMode -eq 'best_1080') { 'bv*[height<=1080]/bv*' }
+                else { 'bv*' }
+        $aSel = if ($plan.CustomAud) { "$($plan.CustomAud.FormatId)/ba" } else { 'ba' }
+
+        if ($plan.IsVideoOnly) {
+            $ytArgs.Add('-f'); $ytArgs.Add($(if ($plan.CustomVid) { $plan.CustomVid.FormatId } else { 'bv*[acodec=none]/bv*' }))
+        } elseif ($plan.CustomVid -and $plan.CustomVid.HasAudio) {
+            $ytArgs.Add('-f'); $ytArgs.Add($plan.CustomVid.FormatId)
+        } else {
+            # Comma separates video and audio into independent raw files without running yt-dlp Merger!
+            $ytArgs.Add('-f'); $ytArgs.Add("$vSel,$aSel")
+        }
+
+        if (Test-Path -LiteralPath $task.DlRecFile) { Remove-Item -LiteralPath $task.DlRecFile -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $task.DlLogOut)  { Remove-Item -LiteralPath $task.DlLogOut  -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $task.DlLogErr)  { Remove-Item -LiteralPath $task.DlLogErr  -Force -ErrorAction SilentlyContinue }
+        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:%(filepath)s@@VC@@%(vcodec)s@@AC@@%(acodec)s@@URL@@%(webpage_url)s@@TITLE@@%(title)s@@ID@@%(id)s'); $ytArgs.Add($task.DlRecFile)
+        $ytArgs.Add($task.Url)
+    } else {
+        $ytArgs.Add('--embed-thumbnail')
+        if ($plan.UseNoPlaylist) {
+            $ytArgs.Add('--no-playlist')
+        } else {
+            $ytArgs.Add('--yes-playlist')
+            $ytArgs.Add('-o'); $ytArgs.Add('%(playlist_title|合集)s/P%(playlist_index)02d - %(title)s [%(id)s].%(ext)s')
+            if (-not [string]::IsNullOrWhiteSpace($plan.PlaylistSpec)) { $ytArgs.Add('--playlist-items'); $ytArgs.Add($plan.PlaylistSpec) }
+        }
+
+        if ($plan.IsAudioOnly) {
+            $aFmt = if ($plan.CustomAud) { "$($plan.CustomAud.FormatId)/ba/b" } else { 'ba/b' }
+            $ytArgs.Add('-f'); $ytArgs.Add($aFmt)
+            $ytArgs.Add('-x'); $ytArgs.Add('--audio-format'); $ytArgs.Add('mp3'); $ytArgs.Add('--audio-quality'); $ytArgs.Add('0')
+        } elseif ($plan.IsVideoOnly) {
+            $vFmt = if ($plan.CustomVid) {
+                $cap = [int]$plan.CustomVid.QualityRank
+                if ($cap -gt 0) { "$($plan.CustomVid.FormatId)/bv*[height<=$cap][acodec=none]/bv*[height<=$cap]/bv*[acodec=none]/bv*" }
+                else { "$($plan.CustomVid.FormatId)/bv*[acodec=none]/bv*" }
+            } else { 'bv*[acodec=none]/bv*' }
+            $ytArgs.Add('-f'); $ytArgs.Add($vFmt)
+            $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
+        } elseif ($plan.CustomVid -and $plan.CustomAud) {
+            # Graceful multi-P fallback: exact P1 IDs -> exact vid + best aud -> <= chosen resolution cap + best aud -> global best!
+            $vidId = $plan.CustomVid.FormatId; $audId = $plan.CustomAud.FormatId; $cap = [int]$plan.CustomVid.QualityRank
+            $fmtSpec = if ($cap -gt 0) {
+                "$vidId+$audId/$vidId+ba/bv*[height<=$cap]+$audId/bv*[height<=$cap]+ba/b[height<=$cap]/bv*+ba/b"
+            } else {
+                "$vidId+$audId/$vidId+ba/bv*+$audId/bv*+ba/b"
+            }
+            $ytArgs.Add('-f'); $ytArgs.Add($fmtSpec)
+            $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
+        } elseif ($plan.CustomVid) {
+            $vidId = $plan.CustomVid.FormatId; $cap = [int]$plan.CustomVid.QualityRank
+            $fmtSpec = if ($plan.CustomVid.HasAudio) {
+                if ($cap -gt 0) { "$vidId/b[height<=$cap]/bv*[height<=$cap]+ba/bv*+ba/b" } else { "$vidId/bv*+ba/b" }
+            } else {
+                if ($cap -gt 0) { "$vidId+ba/bv*[height<=$cap]+ba/b[height<=$cap]/bv*+ba/b" } else { "$vidId+ba/$vidId/bv*+ba/b" }
+            }
+            $ytArgs.Add('-f'); $ytArgs.Add($fmtSpec)
+            $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
+        } elseif ($plan.CustomAud) {
+            $vBase = if ($plan.SelMode -eq 'best_1080') { 'bv*[height<=1080]' } else { 'bv*' }
+            $ytArgs.Add('-f'); $ytArgs.Add("$vBase+$($plan.CustomAud.FormatId)/$vBase+ba/bv*+ba/b")
+            $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
+        } elseif ($plan.SelMode -eq 'best_1080') {
+            $ytArgs.Add('-f'); $ytArgs.Add('bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')
+            $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
+        } else {
+            $ytArgs.Add('-f'); $ytArgs.Add('bv*+ba/b')
+            $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
+        }
+
+        if (Test-Path -LiteralPath $task.DlRecFile) { Remove-Item -LiteralPath $task.DlRecFile -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $task.DlLogOut)  { Remove-Item -LiteralPath $task.DlLogOut  -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $task.DlLogErr)  { Remove-Item -LiteralPath $task.DlLogErr  -Force -ErrorAction SilentlyContinue }
+        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:%(filepath)s@@URL@@%(webpage_url)s'); $ytArgs.Add($task.DlRecFile)
+        $ytArgs.Add($task.Url)
+    }
+
+    $task.Status = 'downloading'
+    $task.Pct    = 0.0
+    $task.Stage  = if ($plan.DirectBurn) { "直压拉流 · $($ctx.EngineNote)（免中间封装）" } else { "正在下载 · $($ctx.EngineNote)" }
+    $task.Detail = '正在建立高速连接...'
+    $script:App.ActiveTask = $task
+
+    try {
+        $script:App.ActiveProc = Start-HiddenProcess -exePath $YtDlpExe -argList $ytArgs.ToArray() `
+            -workDir $BaseDir -stdoutFile $task.DlLogOut -stderrFile $task.DlLogErr
+    } catch {
+        $task.Status = 'error'; $task.ErrorMsg = "启动下载失败：$($_.Exception.Message)"
+        $script:App.ActiveTask = $null
+    }
+    $script:App.QueueUiDirty = $true
+    Refresh-LayoutVisibility
+    Sync-ActiveProgressUi -task $task -flushQueueNow $true
+}
+
+function Pump-TaskQueue {
+    if ($null -ne $script:App.ActiveTask) { return }
+    $next = $null
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Status -eq 'waiting') { $next = $t; break }
+    }
+    if ($null -ne $next) {
+        Start-TaskDownloadProcess -task $next -forceNative $false
+        return
+    }
+    # All queued tasks finished!
+    if ($script:App.Tasks.Count -gt 0 -and -not $script:App.HasPendingDraft) {
+        Show-CompletionSummary
+    } else {
+        Refresh-LayoutVisibility
+    }
+}
+
+# ---- Fixed \r-aware Progress Parser (Fixes aria2c 0.0% stuck bar!) ----
+function Parse-DownloadTailProgress([string]$tail, [string]$priorStreamLabel = '') {
+    $res = @{ HasPct = $false; Pct = 0.0; Stage = ''; Detail = ''; StreamLabel = $priorStreamLabel }
+    if ([string]::IsNullOrWhiteSpace($tail)) { return $res }
+
+    # CRITICAL: Split on BOTH \r\n, standalone \r (aria2c in-place updates!), and \n!
+    $frames = @($tail -split "`r`n|`r|`n")
+
+    # Detect latest stream destination tag (video vs audio)
+    for ($k = $frames.Count - 1; $k -ge 0; $k--) {
+        $f = $frames[$k].Trim()
+        if ($f -match '^\[download\]\s+Destination:\s+(.+)$') {
+            $dst = $Matches[1]
+            if ($dst -match '\.(m4a|opus|mp3|webm|aac|flac)$' -or $dst -match '\.f302\d\d\.') { $res.StreamLabel = '音轨' }
+            else { $res.StreamLabel = '视频轨' }
+            break
+        }
+    }
+
+    for ($i = $frames.Count - 1; $i -ge 0; $i--) {
+        $ln = $frames[$i].Trim()
+        if ($ln -eq '') { continue }
+        if ($ln -match '^\[Merger\]')         { $res.HasPct = $true; $res.Pct = 99.0; $res.Stage = '正在无损封装音视频...'; $res.Detail = '即将完成'; return $res }
+        if ($ln -match '^\[ExtractAudio\]')   { $res.HasPct = $true; $res.Pct = 97.0; $res.Stage = '正在提取高音质 MP3...'; $res.Detail = 'FFmpeg 音频转码中'; return $res }
+        if ($ln -match '^\[EmbedThumbnail\]') { $res.HasPct = $true; $res.Pct = 99.5; $res.Stage = '正在写入封面与元数据...'; $res.Detail = '即将完成'; return $res }
+        if ($ln -match '^\[download\]\s+100%\s+of\s+(\S+)\s+in\s+(\S+)(?:\s+at\s+(\S+))?') {
+            $res.HasPct = $true; $res.Pct = 100.0
+            $res.Detail = "已完成 · 总计 $($Matches[1]) · 耗时 $($Matches[2])"
+            return $res
+        }
+        if ($ln -match '^\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?(\S+)(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?') {
+            $res.HasPct = $true; $res.Pct = [double]$Matches[1]
+            $spd = if ($Matches[3]) { $Matches[3] } else { '计算中' }
+            $eta = if ($Matches[4]) { " · 剩余 $($Matches[4])" } else { '' }
+            $pfx = if ($res.StreamLabel) { "$($res.StreamLabel) · " } else { '' }
+            $res.Detail = "$pfx$spd · 总计 $($Matches[2])$eta"
+            return $res
+        }
+        # aria2c readout: [#abc 12MiB/1.5GiB(0%) CN:4 DL:16MiB ETA:1m35s] (percentage group optional!)
+        if ($ln -match '\[\#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)(?:\((\d+)%\))?\s+CN:(\d+)\s+DL:([0-9.]+[A-Za-z]+)(?:\s+ETA:([^\]]+))?\]') {
+            $doneStr = $Matches[1]; $totStr = $Matches[2]; $pctInt = $Matches[3]
+            $cn = $Matches[4]; $dl = $Matches[5]; $etaRaw = $Matches[6]
+            $doneB = Parse-HumanSizeToBytes $doneStr
+            $totB  = Parse-HumanSizeToBytes $totStr
+            $pct = if ($totB -gt 0 -and $doneB -ge 0) { [Math]::Min(100.0, ($doneB / $totB) * 100.0) }
+                   elseif ($pctInt) { [double]$pctInt } else { 0.0 }
+            $res.HasPct = $true; $res.Pct = [Math]::Round($pct, 1)
+            $eta = if ($etaRaw) { " · 剩余 $($etaRaw.Trim())" } else { '' }
+            $pfx = if ($res.StreamLabel) { "$($res.StreamLabel) · " } else { '' }
+            $res.Detail = "$pfx${dl}/s (${cn}线程) · $doneStr / $totStr$eta"
+            return $res
+        }
+    }
+    return $res
+}
+
+# ---- Non-Blocking 3-Tier Subtitle Acquisition (0ms Embedded -> Direct Signed URL -> yt-dlp Fallback) ----
+function Save-RawDirectEntryWithoutBurn($task, $entry) {
+    # Zero-data-loss fallback when subtitles couldn't be obtained in Direct-Burn mode:
+    # Losslessly remux raw video + raw audio straight into final MP4!
+    if ($entry.IsDirectRaw) {
+        $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase).mp4"
+        $ffArgs = [System.Collections.Generic.List[string]]::new()
+        $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
+        $ffArgs.Add('-i'); $ffArgs.Add($entry.FilePath)
+        if ($entry.RawAudioPath -and (Test-Path -LiteralPath $entry.RawAudioPath) -and -not $task.Plan.IsVideoOnly) {
+            $ffArgs.Add('-i'); $ffArgs.Add($entry.RawAudioPath)
+            $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-map'); $ffArgs.Add('1:a:0')
+            $aCodec = Get-AudioCodecName $entry.RawAudioPath
+            $ffArgs.Add('-c:v'); $ffArgs.Add('copy')
+            if ($aCodec -in @('aac','mp3','ac3','eac3')) { $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
+            else { $ffArgs.Add('-c:a'); $ffArgs.Add('aac'); $ffArgs.Add('-b:a'); $ffArgs.Add('192k') }
+        } else {
+            $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-c:v'); $ffArgs.Add('copy')
+            if ($task.Plan.IsVideoOnly) { $ffArgs.Add('-an') } else { $ffArgs.Add('-map'); $ffArgs.Add('0:a:0?'); $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
+        }
+        $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
+        $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$($entry.SourceUrl)")
+        $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
+        $ffArgs.Add($outMp4)
+        $r = Invoke-ExeFirstLine $FfmpegExe $ffArgs.ToArray() 180000
+        if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $outMp4)) {
+            Write-UrlShortcutForMedia -mediaPath $outMp4 -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+            $task.LastSavedFile = $outMp4
+            $task.SavedFiles.Add($outMp4)
+            return
+        }
+    }
+    Write-UrlShortcutForMedia -mediaPath $entry.FilePath -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+    $task.LastSavedFile = $entry.FilePath
+    $task.SavedFiles.Add($entry.FilePath)
+}
+
+function Ensure-NativeHostExe {
+    if (Test-Path -LiteralPath $NativeHostExe) { return $NativeHostExe }
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if ((Test-Path -LiteralPath $csc) -and (Test-Path -LiteralPath $NativeHostCs)) {
+        $r = Invoke-ExeFirstLine $csc @('/nologo','/optimize+','/target:exe','/r:System.Web.Extensions.dll',"/out:$NativeHostExe",$NativeHostCs) 20000
+        if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $NativeHostExe)) { return $NativeHostExe }
+    }
+    return ''
+}
+
+function Find-OriginalSpeechTrack([object[]]$tracks, [object]$excludeTrack) {
+    if ($null -eq $tracks -or $tracks.Count -eq 0) { return $null }
+    $exCode = if ($excludeTrack) { [string]$excludeTrack.Code } else { '' }
+    # Priority 1: Non-translated native track (YouTube original speech track has NO &tlang= in DirectUrl!)
+    foreach ($tr in $tracks) {
+        if ([string]$tr.Code -eq $exCode) { continue }
+        if (-not [string]::IsNullOrWhiteSpace([string]$tr.DirectUrl) -and ([string]$tr.DirectUrl -notmatch '(?i)[?&]tlang=')) {
+            return $tr
+        }
+    }
+    # Priority 2: Explicit -orig or official track
+    foreach ($tr in $tracks) {
+        if ([string]$tr.Code -eq $exCode) { continue }
+        if (([string]$tr.Code) -match '(?i)-orig$' -or [string]$tr.Source -eq 'official') { return $tr }
+    }
+    # Priority 3: Standard en / ja fallback
+    foreach ($pat in @('^(ai-)?en($|-)','^(ai-)?(ja|jpn)($|-)')) {
+        foreach ($tr in $tracks) {
+            if ([string]$tr.Code -eq $exCode) { continue }
+            if (([string]$tr.Code).ToLowerInvariant() -match $pat) { return $tr }
+        }
+    }
+    return $null
+}
+
+function Start-AsyncSubtitleTranslate($task, [string]$sourceSrt, [string]$targetCode) {
+    $exe = Ensure-NativeHostExe
+    if ([string]::IsNullOrWhiteSpace($exe) -or [string]::IsNullOrWhiteSpace($sourceSrt) -or -not (Test-Path -LiteralPath $sourceSrt)) {
+        return $false
+    }
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    $outSrt      = Join-Path $task.SubDir "trans_${tag}.$targetCode.srt"
+    $cleanSrcSrt = Join-Path $task.SubDir "trans_src_${tag}.srt"
+    $progFile    = Join-Path $task.SubDir "trans_prog_${tag}.txt"
+    $outLog      = Join-Path $task.SubDir "trans_out_${tag}.txt"
+    $errLog      = Join-Path $task.SubDir "trans_err_${tag}.txt"
+
+    $effProxy = if (-not [string]::IsNullOrWhiteSpace($script:App.Cfg.Proxy)) { $script:App.Cfg.Proxy.Trim() } else { Get-SystemProxyAddress }
+    $tArgs = [System.Collections.Generic.List[string]]::new()
+    $tArgs.Add('--translate-srt'); $tArgs.Add($sourceSrt); $tArgs.Add($outSrt); $tArgs.Add($targetCode); $tArgs.Add($progFile)
+    $tArgs.Add($(if (-not [string]::IsNullOrWhiteSpace($effProxy)) { $effProxy } else { '' }))
+    $tArgs.Add($cleanSrcSrt)
+
+    $task.SubTransProgFile = $progFile
+    $task.SubTransOutSrt   = $outSrt
+    $task.SubTransCleanSrc = $cleanSrcSrt
+    $task.SubTransErrFile  = $errLog
+    $task.Status           = 'sub_trans'
+    $task.Pct              = 18.0
+    $task.Stage            = "YouTube 429 自动破壁 · 正在上下文连句翻译 ($targetCode)"
+    $task.Detail           = '合并碎片断句并并发译制，锁定双语对齐时间轴...'
+    $script:App.ActiveProc = Start-HiddenProcess -exePath $exe -argList $tArgs.ToArray() `
+        -workDir $task.SubDir -stdoutFile $outLog -stderrFile $errLog
+    Sync-ActiveProgressUi -task $task -flushQueueNow $true
+    return $true
+}
+
+function Start-AsyncSubtitleFetch($task, [object]$track, [string]$prefix, [string]$nextStatus, [bool]$forceYtDlp = $false) {
+    $task.SubPrefix   = $prefix
+    $task.SubOutLog   = Join-Path $task.SubDir "${prefix}_out.txt"
+    $task.SubErrLog   = Join-Path $task.SubDir "${prefix}_err.txt"
+    $task.SubUsedCurl = $false
+    $task.Status      = $nextStatus
+    $task.Pct         = switch ($nextStatus) { 'sub_pri' { 8.0 } 'sub_sec' { 14.0 } default { 12.0 } }
+    $task.Detail      = if ($task.BurnCurrent.FinalBase) { $task.BurnCurrent.FinalBase } else { Split-Path -Leaf $task.BurnCurrent.FilePath }
+    $roleLbl          = switch ($nextStatus) { 'sub_pri' { '主字幕' } 'sub_sec' { '副字幕' } default { '原声底轨' } }
+
+    # Tier 1 (0ms Instant!): Use embedded subtitle text already returned by Bilibili probe JSON!
+    if (-not $forceYtDlp -and $task.Plan.UseNoPlaylist -and -not [string]::IsNullOrWhiteSpace($track.InlineData)) {
+        $dstInline = Join-Path $task.SubDir "$prefix.$($track.Code).srt"
+        [System.IO.File]::WriteAllText($dstInline, $track.InlineData, $utf8NoBom)
+        $task.Stage = "已从探测缓存直取$roleLbl · $($track.Code)"
+        Sync-ActiveProgressUi -task $task -flushQueueNow $true
+        $script:App.ActiveProc = $null
+        Complete-SubtitleFetchStep -task $task -track $track -stepStatus $nextStatus
+        return
+    }
+
+    # Tier 2 (Direct Signed URL via curl.exe — 0 extra yt-dlp/Deno webpage hits, minimizes YouTube 429!)
+    $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+    if (-not $forceYtDlp -and $task.Plan.UseNoPlaylist -and -not [string]::IsNullOrWhiteSpace($track.DirectUrl) -and (Test-Path -LiteralPath $curlExe)) {
+        $ext = if ($track.DirectExt) { $track.DirectExt } else { 'vtt' }
+        $dstRaw = Join-Path $task.SubDir "$prefix.$($track.Code).$ext"
+        $cArgs = [System.Collections.Generic.List[string]]::new()
+        $cArgs.Add('-fsSL'); $cArgs.Add('--retry'); $cArgs.Add('1'); $cArgs.Add('--retry-delay'); $cArgs.Add('1')
+        $cArgs.Add('--connect-timeout'); $cArgs.Add('12'); $cArgs.Add('--max-time'); $cArgs.Add('35')
+        $cArgs.Add('-A'); $cArgs.Add('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36')
+        $effProxy = if (-not [string]::IsNullOrWhiteSpace($script:App.Cfg.Proxy)) { $script:App.Cfg.Proxy.Trim() } else { Get-SystemProxyAddress }
+        if ($effProxy) { $cArgs.Add('-x'); $cArgs.Add($effProxy) }
+        if ($task.RuntimeCk -and (Test-Path -LiteralPath $task.RuntimeCk)) { $cArgs.Add('-b'); $cArgs.Add($task.RuntimeCk) }
+        $cArgs.Add('-o'); $cArgs.Add($dstRaw)
+        $cArgs.Add($track.DirectUrl)
+
+        $task.SubUsedCurl = $true
+        $task.Stage = "直连拉取$roleLbl · $($track.Code)"
+        $script:App.ActiveProc = Start-HiddenProcess -exePath $curlExe -argList $cArgs.ToArray() `
+            -workDir $task.SubDir -stdoutFile $task.SubOutLog -stderrFile $task.SubErrLog
+        Sync-ActiveProgressUi -task $task -flushQueueNow $true
+        return
+    }
+
+    # Tier 3 (Standard yt-dlp fallback for multi-P episodes or tracks without direct URL)
+    $subArgs = [System.Collections.Generic.List[string]]::new()
+    $subArgs.Add('--encoding'); $subArgs.Add('utf-8')
+    $subArgs.Add('--no-warnings'); $subArgs.Add('--no-playlist'); $subArgs.Add('--skip-download')
+    $subArgs.Add('--no-write-thumbnail'); $subArgs.Add('--ignore-no-formats-error')
+    $subArgs.Add('--sleep-subtitles'); $subArgs.Add('2')
+    $subArgs.Add('--ffmpeg-location'); $subArgs.Add($BaseDir)
+    if ($track.Source -eq 'auto') { $subArgs.Add('--write-auto-subs') } else { $subArgs.Add('--write-subs') }
+    $subArgs.Add('--sub-langs'); $subArgs.Add($track.Code)
+    $subArgs.Add('--convert-subs'); $subArgs.Add('srt')
+    if (-not [string]::IsNullOrWhiteSpace($script:App.Cfg.Proxy)) { $subArgs.Add('--proxy'); $subArgs.Add($script:App.Cfg.Proxy.Trim()) }
+    if ($task.RuntimeCk -and (Test-Path -LiteralPath $task.RuntimeCk)) { $subArgs.Add('--cookies'); $subArgs.Add($task.RuntimeCk) }
+    elseif ($script:App.Cfg.CookieMode -eq 'browser') { $subArgs.Add('--cookies-from-browser'); $subArgs.Add($script:App.Cfg.CookieBrowser) }
+    $subArgs.Add('-P'); $subArgs.Add($task.SubDir)
+    $subArgs.Add('-o'); $subArgs.Add("$prefix.%(ext)s")
+    $subArgs.Add($task.BurnCurrent.SourceUrl)
+
+    $task.Stage = "正在异步拉取$roleLbl · $($track.Code)"
+    $script:App.ActiveProc = Start-HiddenProcess -exePath $YtDlpExe -argList $subArgs.ToArray() `
+        -workDir $BaseDir -stdoutFile $task.SubOutLog -stderrFile $task.SubErrLog
+    Sync-ActiveProgressUi -task $task -flushQueueNow $true
+}
+
+function Complete-SubtitleFetchStep($task, [object]$track, [string]$stepStatus) {
+    $srt = Find-OrConvertFetchedSrt -subDir $task.SubDir -prefix $task.SubPrefix -langCode $track.Code
+    if ([string]::IsNullOrWhiteSpace($srt) -and $task.SubUsedCurl -and -not $task.SubRetriedYt) {
+        $curlErr = (Read-SharedTextTail $task.SubErrLog 1024).Trim()
+        # If direct URL expired (403/404) or curl failed for non-429 reason, refresh via yt-dlp once
+        if ($curlErr -notmatch '429') {
+            $task.SubRetriedYt = $true
+            Start-AsyncSubtitleFetch -task $task -track $track -prefix $task.SubPrefix -nextStatus $stepStatus -forceYtDlp $true
+            return
+        }
+    }
+    $task.SubRetriedYt = $false
+
+    if ($stepStatus -eq 'sub_pri') {
+        $task.PriSrtPath = $srt
+        if ([string]::IsNullOrWhiteSpace($srt)) {
+            $subErr = (Read-SharedTextTail $task.SubErrLog 1024).Trim()
+            if ($subErr -match '429') {
+                $task.PriHit429 = $true
+                $task.SubWarning = "主字幕 $($track.Code) 触发 YouTube HTTP 429 频控"
+            } elseif ($subErr -match 'ERROR:\s*(.+)') {
+                $task.SubWarning = "字幕拉取失败：$($Matches[1])"
+            } else {
+                $task.SubWarning = "未能拉取到 $($track.Code) 字幕"
+            }
+        }
+        # Bilingual: always fetch secondary track first (also doubles as clean translation source when Pri hit 429!)
+        if ($task.Plan.SecTrack) {
+            $tag2 = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+            Start-AsyncSubtitleFetch -task $task -track $task.Plan.SecTrack -prefix "sec_$tag2" -nextStatus 'sub_sec'
+            return
+        }
+        if (-not [string]::IsNullOrWhiteSpace($task.PriSrtPath)) {
+            Start-TaskFfmpegBurn $task
+        } elseif ($task.PriHit429) {
+            # Single-language 429 bypass: fetch native non-tlang speech track, then auto-translate into target language!
+            $origTrack = Find-OriginalSpeechTrack -tracks $task.Plan.AllSubTracks -excludeTrack $task.Plan.PriTrack
+            if ($origTrack) {
+                $task.SubSrcTrack = $origTrack
+                $tagS = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+                Start-AsyncSubtitleFetch -task $task -track $origTrack -prefix "src_$tagS" -nextStatus 'sub_src'
+                return
+            }
+            Save-RawDirectEntryWithoutBurn -task $task -entry $task.BurnCurrent
+            Begin-NextBurnEntryForTask $task
+        } else {
+            Save-RawDirectEntryWithoutBurn -task $task -entry $task.BurnCurrent
+            Begin-NextBurnEntryForTask $task
+        }
+    } elseif ($stepStatus -eq 'sub_src') {
+        if (-not [string]::IsNullOrWhiteSpace($srt)) {
+            if (Start-AsyncSubtitleTranslate -task $task -sourceSrt $srt -targetCode $task.Plan.PriTrack.Code) {
+                return
+            }
+        }
+        Save-RawDirectEntryWithoutBurn -task $task -entry $task.BurnCurrent
+        Begin-NextBurnEntryForTask $task
+    } else {
+        # stepStatus -eq 'sub_sec'
+        $task.SecSrtPath = $srt
+        if ([string]::IsNullOrWhiteSpace($task.PriSrtPath) -and -not [string]::IsNullOrWhiteSpace($task.SecSrtPath)) {
+            # Bilingual 429 bypass: translate the freshly fetched clean original secondary SRT into primary target language!
+            if ($task.PriHit429 -and (Start-AsyncSubtitleTranslate -task $task -sourceSrt $task.SecSrtPath -targetCode $task.Plan.PriTrack.Code)) {
+                return
+            }
+            # Fallback if translation unavailable: promote secondary subtitle to single-language burn
+            $task.PriSrtPath = $task.SecSrtPath
+            $task.SecSrtPath = ''
+            $task.SubWarning = "$($task.SubWarning)；已自动改用副字幕 $($task.Plan.SecTrack.Code) 压制"
+            Start-TaskFfmpegBurn $task
+        } elseif (-not [string]::IsNullOrWhiteSpace($task.PriSrtPath)) {
+            if ([string]::IsNullOrWhiteSpace($task.SecSrtPath)) {
+                $task.SubWarning = "副字幕 $($task.Plan.SecTrack.Code) 未拉取到，已使用主字幕单语压制"
+            }
+            Start-TaskFfmpegBurn $task
+        } else {
+            Save-RawDirectEntryWithoutBurn -task $task -entry $task.BurnCurrent
+            Begin-NextBurnEntryForTask $task
+        }
+    }
+}
+
+function Find-OrConvertFetchedSrt([string]$subDir, [string]$prefix, [string]$langCode = '') {
+    if (-not [string]::IsNullOrWhiteSpace($langCode)) {
+        $exact = Join-Path $subDir "$prefix.$langCode.srt"
+        if (Test-Path -LiteralPath $exact) { return $exact }
+    }
+    $srts = @(Get-ChildItem -LiteralPath $subDir -File -Filter "$prefix*.srt" -ErrorAction SilentlyContinue)
+    if ($srts.Count -gt 0) { return $srts[0].FullName }
+    # Fallback: if yt-dlp saved .vtt/.ass without converting, convert cleanly with ffmpeg
+    $others = @(Get-ChildItem -LiteralPath $subDir -File -Filter "$prefix*" -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.vtt','.ass','.ssa','.ttml','.srv3') })
+    if ($others.Count -gt 0 -and (Test-Path -LiteralPath $FfmpegExe)) {
+        $dstSrt = Join-Path $subDir "$prefix.conv.srt"
+        $r = Invoke-ExeFirstLine $FfmpegExe @('-hide_banner','-loglevel','error','-y','-i',$others[0].FullName,$dstSrt) 30000
+        if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $dstSrt) -and (Get-Item -LiteralPath $dstSrt).Length -gt 10) {
+            return $dstSrt
+        }
+    }
+    return ''
+}
+
+function Begin-NextBurnEntryForTask($task) {
+    if ($task.BurnQueue.Count -eq 0) {
+        $task.Status = 'done'
+        $task.Pct    = 100.0
+        if ($task.LastSavedFile) { $script:App.LastSavedFile = $task.LastSavedFile }
+        $script:App.LastSavedDir = $task.EffDir
+        $script:App.ActiveTask   = $null
+        $script:App.QueueUiDirty = $true
+        Pump-TaskQueue
+        return
+    }
+    $entry = $task.BurnQueue.Dequeue()
+    $task.BurnCurrent       = $entry
+    $task.PriSrtPath        = ''
+    $task.SecSrtPath        = ''
+    $task.PriHit429         = $false
+    $task.PriAutoTranslated = $false
+    $task.SubSrcTrack       = $null
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    Start-AsyncSubtitleFetch -task $task -track $task.Plan.PriTrack -prefix "pri_$tag" -nextStatus 'sub_pri'
+}
+
+function Start-TaskFfmpegBurn($task) {
+    $plan    = $task.Plan
+    $entry   = $task.BurnCurrent
+    $rawFile = $entry.FilePath
+    $rawAud  = if ($entry.PSObject.Properties['RawAudioPath']) { [string]$entry.RawAudioPath } else { '' }
+    $hasSeparateAud = (-not [string]::IsNullOrWhiteSpace($rawAud) -and (Test-Path -LiteralPath $rawAud) -and -not $plan.IsVideoOnly)
+    $srcUrl  = $entry.SourceUrl
+    $tag     = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+
+    # Immediately paint transition state BEFORE ffprobe / ASS merge / encoder probe!
+    $task.Status        = 'burning'
+    $task.Pct           = 1.0
+    $task.BurnStartTime = [DateTime]::UtcNow
+    $task.Stage         = if ($plan.HardBurn) { '正在准备字幕压制与硬件编码器...' } else { '正在准备无损封装 MKV 字幕...' }
+    $task.Detail        = '解析视频参数并合成零重叠字幕轨...'
+    Sync-ActiveProgressUi -task $task -flushQueueNow $true
+
+    $dimR = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','csv=p=0:s=x',$rawFile)
+    $vw = 1920; $vh = 1080
+    if ($dimR.FirstLine -match '^(\d+)x(\d+)$') { $vw = [int]$Matches[1]; $vh = [int]$Matches[2] }
+
+    # 4-tier duration resolution so % bar NEVER fails on raw DASH / WebM streams where format=duration is N/A!
+    $totSec = 0.0
+    $durR = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',$rawFile)
+    [void][double]::TryParse($durR.FirstLine, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$totSec)
+    if ($totSec -le 0.1) {
+        $durR2 = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=duration','-of','default=nw=1:nk=1',$rawFile)
+        [void][double]::TryParse($durR2.FirstLine, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$totSec)
+    }
+    if ($totSec -le 0.1 -and $hasSeparateAud) {
+        $durR3 = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',$rawAud)
+        [void][double]::TryParse($durR3.FirstLine, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$totSec)
+    }
+    if ($totSec -le 0.1 -and $task.ProbeDurationSec -gt 0.1) {
+        $totSec = [double]$task.ProbeDurationSec
+    }
+    $task.BurnTotalSec = $totSec
+
+    $assName = "merged_$tag.ass"
+    $assPath = Join-Path $task.SubDir $assName
+    Build-MergedAssFile -primarySrt $task.PriSrtPath -secondarySrt $task.SecSrtPath -outAssPath $assPath -videoW $vw -videoH $vh
+    $task.BurnAssPath = $assPath
+
+    $dir  = if ($entry.PSObject.Properties['IsDirectRaw'] -and $entry.IsDirectRaw) { $task.EffDir } else { Split-Path -Parent $rawFile }
+    $base = if ($entry.PSObject.Properties['FinalBase'] -and -not [string]::IsNullOrWhiteSpace($entry.FinalBase)) { $entry.FinalBase } else { [System.IO.Path]::GetFileNameWithoutExtension($rawFile) }
+    $subTag = if (-not [string]::IsNullOrWhiteSpace($task.SecSrtPath)) { '[双语字幕]' } else { '[字幕]' }
+    $outExt = if ($plan.HardBurn) { '.mp4' } else { '.mkv' }
+    $outPath = Join-Path $dir "$base $subTag$outExt"
+    $task.BurnOutPath  = $outPath
+    $progName          = "ffprog_$tag.txt"
+    $task.BurnProgFile = Join-Path $task.SubDir $progName
+    $task.BurnErrFile  = Join-Path $task.SubDir "fferr_$tag.txt"
+
+    $ffArgs = [System.Collections.Generic.List[string]]::new()
+    $ffArgs.Add('-nostdin'); $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
+    # Run ffmpeg with working dir = $task.SubDir so both -progress and ass= use clean relative filenames (zero Windows drive-colon issues!)
+    $ffArgs.Add('-progress'); $ffArgs.Add($progName); $ffArgs.Add('-nostats')
+
+    if ($plan.HardBurn) {
+        if ($null -eq $script:App.CachedEncoder) {
+            $script:App.CachedEncoder = Select-BestEncoderArgs $script:App.Cfg
+        }
+        $enc = $script:App.CachedEncoder
+        $task.BurnEncLabel = $enc.Label
+        $ffArgs.Add('-i'); $ffArgs.Add($rawFile)
+        if ($hasSeparateAud) {
+            # Direct-Burn: raw video (input 0) + raw audio (input 1) + ASS -> ONE pass!
+            $ffArgs.Add('-i'); $ffArgs.Add($rawAud)
+            $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-map'); $ffArgs.Add('1:a:0')
+            $audCodec = Get-AudioCodecName $rawAud
+        } else {
+            $ffArgs.Add('-map'); $ffArgs.Add('0:v:0')
+            if ($plan.IsVideoOnly) {
+                $audCodec = ''
+            } else {
+                $audCodec = Get-AudioCodecName $rawFile
+                if (-not [string]::IsNullOrEmpty($audCodec)) { $ffArgs.Add('-map'); $ffArgs.Add('0:a:0') }
+            }
+        }
+        $ffArgs.Add('-vf'); $ffArgs.Add("ass=$assName")
+        $ffArgs.AddRange([string[]]$enc.Args)
+        if ([string]::IsNullOrEmpty($audCodec)) { $ffArgs.Add('-an') }
+        elseif ($audCodec -eq 'aac')           { $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
+        else                                   { $ffArgs.Add('-c:a'); $ffArgs.Add('aac'); $ffArgs.Add('-b:a'); $ffArgs.Add('192k') }
+        $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
+        $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$srcUrl")
+        $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
+        $ffArgs.Add($outPath)
+        $task.Stage = if ($hasSeparateAud) { "一步直压（音画+字幕）· $($enc.Label)" } else { "正在压制零重叠字幕 · $($enc.Label)" }
+    } else {
+        $task.BurnEncLabel = 'MKV 无损软封'
+        $ffArgs.Add('-i'); $ffArgs.Add($rawFile)
+        $ffArgs.Add('-i'); $ffArgs.Add($assPath)
+        $ffArgs.Add('-map'); $ffArgs.Add('0'); $ffArgs.Add('-map'); $ffArgs.Add('1')
+        $ffArgs.Add('-c'); $ffArgs.Add('copy'); $ffArgs.Add('-c:s'); $ffArgs.Add('ass')
+        $ffArgs.Add('-disposition:s:0'); $ffArgs.Add('default')
+        $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
+        $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$srcUrl")
+        $ffArgs.Add($outPath)
+        $task.Stage = '正在无损封装 MKV 字幕...'
+    }
+
+    $task.Status        = 'burning'
+    $task.Pct           = 1.5
+    $task.BurnStartTime = [DateTime]::UtcNow
+    $task.Detail        = "$($task.BurnEncLabel) · 正在初始化字幕渲染与编码器..."
+    $script:App.ActiveProc = Start-HiddenProcess -exePath $FfmpegExe -argList $ffArgs.ToArray() `
+        -workDir $task.SubDir -stdoutFile (Join-Path $task.SubDir "ffout_$tag.txt") -stderrFile $task.BurnErrFile
+    Sync-ActiveProgressUi -task $task -flushQueueNow $true
+}
+
+# ---- Queue Action Helpers ----
+function Stop-TaskById([int]$tid) {
+    $t = $script:App.ActiveTask
+    if ($null -eq $t -or $t.Id -ne $tid) { return }
+    if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc; $script:App.ActiveProc = $null }
+    Clear-PartialDownloadFiles -dirs @($t.EffDir) -sinceTime $t.DlStartTime
+    if ($t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
+        Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
+    }
+    $t.Status   = 'cancelled'
+    $t.ErrorMsg = '已急停取消并自动清理未完成的临时分片文件。'
+    $script:App.ActiveTask   = $null
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+}
+
+function Remove-WaitingTaskById([int]$tid) {
+    for ($i = $script:App.Tasks.Count - 1; $i -ge 0; $i--) {
+        if ($script:App.Tasks[$i].Id -eq $tid -and $script:App.Tasks[$i].Status -eq 'waiting') {
+            $script:App.Tasks.RemoveAt($i)
+            break
+        }
+    }
+    $script:App.QueueUiDirty = $true
+    Refresh-LayoutVisibility
+}
+
+function Retry-TaskById([int]$tid) {
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Id -eq $tid -and $t.Status -in @('error','cancelled')) {
+            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+            break
+        }
+    }
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+    Refresh-LayoutVisibility
+}
+
+function Open-TaskFolderById([int]$tid) {
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Id -eq $tid) {
+            if ($t.LastSavedFile -and (Test-Path -LiteralPath $t.LastSavedFile)) {
+                Start-Process explorer.exe -ArgumentList "/select,`"$($t.LastSavedFile)`""
+            } elseif (Test-Path -LiteralPath $t.EffDir) {
+                Start-Process explorer.exe -ArgumentList "`"$($t.EffDir)`""
+            }
+            return
+        }
+    }
+}
+
+# ============================================================================
+# 8. Live IPC Inbox Receiver (Single-Instance Queue Injection)
+# ============================================================================
+function Receive-IncomingInboxJob($inJob) {
+    # Live webpage theme sync unless user manually toggled theme
+    if (-not $script:App.UserLockedTheme -and $inJob.theme -in @('dark','light')) {
+        $script:App.ThemeSource = $inJob.theme
+        $wantDark = ($inJob.theme -eq 'dark')
+        if ($wantDark -ne $script:App.IsDark) { Apply-AppTheme $wantDark }
+    }
+
+    # Check if already present in pending draft or active/waiting queue
+    if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey -eq $inJob.canonicalKey) {
+        if ($inJob.mode -eq 'window') { return }
+    }
+    foreach ($t in $script:App.Tasks) {
+        if ($t.CanonicalKey -eq $inJob.canonicalKey -and $t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
+            $script:App.QueueUiDirty = $true
+            Refresh-LayoutVisibility
+            return
+        }
+    }
+
+    # If all prior tasks were already finished and a new URL arrives, clear old finished history cleanly
+    if (-not (Has-RunningOrWaitingTasks) -and -not $script:App.HasPendingDraft) {
+        $script:App.Tasks.Clear()
+    }
+
+    if ($inJob.mode -ne 'window') {
+        # Direct 1-click mode -> straight into queue!
+        Enqueue-QuickJob $inJob
+    } else {
+        # Interactive window mode -> load into top draft card without touching any active download!
+        Load-DraftJob $inJob
+    }
+}
+
+function Poll-InboxFiles {
+    if (-not (Test-Path -LiteralPath $InboxDir)) { return }
+    $files = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
+    foreach ($f in $files) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($f.FullName, $utf8NoBom) | ConvertFrom-Json
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            if ($raw -and $raw.url) {
+                $nj = Normalize-IncomingJob $raw
+                Receive-IncomingInboxJob $nj
+            }
+        } catch {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# ============================================================================
+# 9. Master 80ms Non-Blocking DispatcherTimer Loop
+# ============================================================================
+$script:App.PollTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:App.PollTimer.Interval = [TimeSpan]::FromMilliseconds(40)
+$script:App.PollTimer.Add_Tick({
+    # 1) Poll IPC inbox for newly clicked videos from Chrome/Edge
+    Poll-InboxFiles
+
+    # 2) Live OS theme linkage (check every 2.5s when following system theme)
+    if (-not $script:App.UserLockedTheme -and $script:App.ThemeSource -eq 'system' -and (([DateTime]::UtcNow - $script:App.LastOsThemeTick).TotalSeconds -ge 2.5)) {
+        $script:App.LastOsThemeTick = [DateTime]::UtcNow
+        $sysDark = Test-WindowsDarkTheme
+        if ($sysDark -ne $script:App.IsDark) { Apply-AppTheme $sysDark }
+    }
+
+    # 3) Check draft background metadata probe
+    if ($script:App.ProbeProc -and $script:App.ProbeProc.HasExited) {
+        $script:App.ProbeProc = $null
+        Apply-DraftProbeResults
+    }
+    if ($script:App.FlatProc -and $script:App.FlatProc.HasExited) {
+        $script:App.FlatProc = $null
+        Apply-DraftFlatResult
+    }
+
+    # 4) Poll active queue task
+    $t = $script:App.ActiveTask
+    if ($null -ne $t -and $null -ne $script:App.ActiveProc) {
+        # ---- State: downloading ----
+        if ($t.Status -eq 'downloading') {
+            $tail = Read-SharedTextTail $t.DlLogOut
+            $prog = Parse-DownloadTailProgress -tail $tail -priorStreamLabel $t.StreamLabel
+            $t.StreamLabel = $prog.StreamLabel
+            if ($prog.HasPct) {
+                $t.Pct = $prog.Pct
+                if ($prog.Stage)  { $t.Stage  = $prog.Stage }
+                if ($prog.Detail) { $t.Detail = $prog.Detail }
+                if ($script:App.ProgressCard.Visibility -eq 'Visible') {
+                    $script:App.ProgStageText.Text  = $t.Stage
+                    $script:App.ProgDetailText.Text = $t.Detail
+                    Set-SingleProgressBarPercent $t.Pct
+                }
+                $script:App.QueueUiDirty = $true
+            }
+
+            if ($script:App.ActiveProc.HasExited) {
+                $rc = $script:App.ActiveProc.ExitCode
+                $script:App.ActiveProc = $null
+                if ($rc -ne 0) {
+                    $errTail = (Read-SharedTextTail $t.DlLogErr 4096).Trim()
+                    # Automatic fallback: if aria2c hit PCDN TLS/socket error, retry ONCE with native OpenSSL engine!
+                    if ($t.UsedAria2 -and -not $t.RetriedNative -and ($errTail -match 'aria2c exited with code')) {
+                        $t.RetriedNative = $true
+                        Start-TaskDownloadProcess -task $t -forceNative $true
+                        return
+                    }
+                    $errLines = @($errTail -split "`r?`n" | Where-Object { $_ -match 'ERROR:' })
+                    $msg = if ($errLines.Count -gt 0) { $errLines[$errLines.Count - 1] } elseif ($errTail) { ($errTail -split "`r?`n")[-1] } else { "退出码 $rc" }
+                    $t.Status   = 'error'
+                    $t.ErrorMsg = $msg
+                    $script:App.ActiveTask   = $null
+                    $script:App.QueueUiDirty = $true
+                    Pump-TaskQueue
+                    return
+                }
+
+                $t.Pct = 100.0
+                if ($script:App.ProgressCard.Visibility -eq 'Visible') { Set-SingleProgressBarPercent 100 }
+                $plan = $t.Plan
+
+                if ($plan.DirectBurn) {
+                    $dbEntry = Read-DirectBurnStreams -recordFile $t.DlRecFile -fallbackUrl $t.Url -fallbackTitle $t.Title
+                    if ($null -eq $dbEntry) {
+                        $t.Status = 'error'; $t.ErrorMsg = '未能定位下载的原始视频流，请重试。'
+                        $script:App.ActiveTask = $null; $script:App.QueueUiDirty = $true; Pump-TaskQueue; return
+                    }
+                    $t.BurnQueue.Clear()
+                    $t.BurnQueue.Enqueue($dbEntry)
+                    Begin-NextBurnEntryForTask $t
+                    return
+                }
+
+                $entries = @(Read-DownloadedEntries -recordFile $t.DlRecFile -fallbackUrl $t.Url)
+                if ($plan.IsVideoOnly -and $entries.Count -gt 0) {
+                    $t.Stage = '正在校验纯视频流（无损剥离音轨）...'
+                    foreach ($e in $entries) { Strip-AudioTrackIfPresent $e.FilePath }
+                }
+
+                if ($plan.WantSub -and $entries.Count -gt 0) {
+                    $t.BurnQueue.Clear()
+                    foreach ($e in $entries) { $t.BurnQueue.Enqueue($e) }
+                    Begin-NextBurnEntryForTask $t
+                    return
+                }
+
+                foreach ($e in $entries) {
+                    Write-UrlShortcutForMedia -mediaPath $e.FilePath -sourceUrl $e.SourceUrl -cfg $script:App.Cfg
+                    $t.LastSavedFile = $e.FilePath
+                    $t.SavedFiles.Add($e.FilePath)
+                }
+                if ($t.LastSavedFile) { $script:App.LastSavedFile = $t.LastSavedFile }
+                $script:App.LastSavedDir = $t.EffDir
+                $t.Status = 'done'
+                $script:App.ActiveTask   = $null
+                $script:App.QueueUiDirty = $true
+                Pump-TaskQueue
+                return
+            }
+        }
+        # ---- State: async primary subtitle fetch ----
+        elseif ($t.Status -eq 'sub_pri') {
+            if ($script:App.ProgressCard.Visibility -eq 'Visible') {
+                $script:App.ProgStageText.Text  = $t.Stage
+                $script:App.ProgDetailText.Text = $t.Detail
+                Set-SingleProgressBarPercent $t.Pct
+            }
+            if ($script:App.ActiveProc.HasExited) {
+                $script:App.ActiveProc = $null
+                Complete-SubtitleFetchStep -task $t -track $t.Plan.PriTrack -stepStatus 'sub_pri'
+                return
+            }
+        }
+        # ---- State: async secondary subtitle fetch ----
+        elseif ($t.Status -eq 'sub_sec') {
+            Sync-ActiveProgressUi -task $t -flushQueueNow $false
+            if ($script:App.ActiveProc.HasExited) {
+                $script:App.ActiveProc = $null
+                Complete-SubtitleFetchStep -task $t -track $t.Plan.SecTrack -stepStatus 'sub_sec'
+                return
+            }
+        }
+        # ---- State: async original speech subtitle fetch (for single-lang 429 translation bypass) ----
+        elseif ($t.Status -eq 'sub_src') {
+            Sync-ActiveProgressUi -task $t -flushQueueNow $false
+            if ($script:App.ActiveProc.HasExited) {
+                $script:App.ActiveProc = $null
+                Complete-SubtitleFetchStep -task $t -track $t.SubSrcTrack -stepStatus 'sub_src'
+                return
+            }
+        }
+        # ---- State: async parallel SRT auto-translation (YouTube HTTP 429 bypass!) ----
+        elseif ($t.Status -eq 'sub_trans') {
+            $tTail = Read-SharedTextTail $t.SubTransProgFile 512
+            if ($tTail) {
+                $dCnt = 0; $totCnt = 0
+                foreach ($ln in ($tTail -split "`r?`n")) {
+                    if ($ln -match '^done=(\d+)')  { $dCnt   = [int]$Matches[1] }
+                    elseif ($ln -match '^total=(\d+)') { $totCnt = [int]$Matches[1] }
+                }
+                if ($totCnt -gt 0) {
+                    $t.Pct = [Math]::Round([Math]::Min(96.0, 18.0 + ($dCnt / [double]$totCnt) * 78.0), 1)
+                    $t.Detail = "已翻译 $dCnt / $totCnt 句（精确对齐原时间轴）"
+                }
+            }
+            Sync-ActiveProgressUi -task $t -flushQueueNow $false
+            if ($script:App.ActiveProc.HasExited) {
+                $rc = $script:App.ActiveProc.ExitCode
+                $script:App.ActiveProc = $null
+                if ($rc -eq 0 -and (Test-Path -LiteralPath $t.SubTransOutSrt) -and (Get-Item -LiteralPath $t.SubTransOutSrt).Length -gt 20) {
+                    $t.PriSrtPath        = $t.SubTransOutSrt
+                    if (-not [string]::IsNullOrWhiteSpace($t.SecSrtPath) -and -not [string]::IsNullOrWhiteSpace($t.SubTransCleanSrc) -and (Test-Path -LiteralPath $t.SubTransCleanSrc)) {
+                        # Swap secondary SRT to the identically phrase-grouped source so bilingual lines lock 1:1!
+                        $t.SecSrtPath = $t.SubTransCleanSrc
+                    }
+                    $t.PriAutoTranslated = $true
+                    $t.SubWarning        = ''
+                    Start-TaskFfmpegBurn $t
+                } elseif (-not [string]::IsNullOrWhiteSpace($t.SecSrtPath)) {
+                    # Translation failed (network/proxy), still gracefully burn the available secondary subtitle!
+                    $t.PriSrtPath = $t.SecSrtPath
+                    $t.SecSrtPath = ''
+                    $t.SubWarning = "$($t.SubWarning)；自动译制未连通，已改用副字幕 $($t.Plan.SecTrack.Code) 压制"
+                    Start-TaskFfmpegBurn $t
+                } else {
+                    Save-RawDirectEntryWithoutBurn -task $t -entry $t.BurnCurrent
+                    Begin-NextBurnEntryForTask $t
+                }
+                return
+            }
+        }
+        # ---- State: async GPU FFmpeg subtitle burn ----
+        elseif ($t.Status -eq 'burning') {
+            $pTail   = Read-SharedTextTail $t.BurnProgFile 8192
+            $fp      = Parse-FfmpegProgressTail $pTail
+            $elapsed = [Math]::Max(0.1, ([DateTime]::UtcNow - $t.BurnStartTime).TotalSeconds)
+
+            if ($fp.HasTime -and $fp.OutSec -gt 0.0) {
+                $spdPart = if ($fp.Speed) { " · 倍速 $($fp.Speed)" } elseif ($fp.Fps) { " · $($fp.Fps)fps" } else { '' }
+                if ($t.BurnTotalSec -gt 0.1) {
+                    $t.Pct = [Math]::Round([Math]::Min(99.5, [Math]::Max(0.5, ($fp.OutSec / $t.BurnTotalSec) * 100.0)), 1)
+                    $remSec = [Math]::Max(0.0, $t.BurnTotalSec - $fp.OutSec)
+                    $rate = if ($fp.SpeedNum -gt 0.05) { $fp.SpeedNum } else { $fp.OutSec / $elapsed }
+                    $etaPart = if ($rate -gt 0.05) { " · 剩余 $(Format-Duration ($remSec / $rate))" } else { '' }
+                    $t.Detail = "$($t.BurnEncLabel) · $(Format-Duration $fp.OutSec) / $(Format-Duration $t.BurnTotalSec)$spdPart$etaPart"
+                } else {
+                    $t.Pct = [Math]::Round([Math]::Min(92.0, 12.0 + ($elapsed * 2.5)), 1)
+                    $frPart = if ($fp.Frame -gt 0) { "（第 $($fp.Frame) 帧）" } else { '' }
+                    $t.Detail = "$($t.BurnEncLabel) · 已压制 $(Format-Duration $fp.OutSec)$frPart$spdPart"
+                }
+            } else {
+                $t.Pct = [Math]::Round([Math]::Min(5.0, [Math]::Max(1.5, 1.5 + ($elapsed * 0.8))), 1)
+                $t.Detail = "$($t.BurnEncLabel) · 正在初始化字幕渲染与编码器（已用 $([int][Math]::Floor($elapsed))s）..."
+            }
+            Sync-ActiveProgressUi -task $t -flushQueueNow $false
+
+            if ($script:App.ActiveProc.HasExited) {
+                $rc = $script:App.ActiveProc.ExitCode
+                $script:App.ActiveProc = $null
+                $plan  = $t.Plan
+                $entry = $t.BurnCurrent
+
+                if ($rc -eq 0 -and (Test-Path -LiteralPath $t.BurnOutPath)) {
+                    Write-UrlShortcutForMedia -mediaPath $t.BurnOutPath -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+                    if ($plan.KeepAss -and (Test-Path -LiteralPath $t.BurnAssPath)) {
+                        $assDest = Join-Path (Split-Path -Parent $t.BurnOutPath) ("$([System.IO.Path]::GetFileNameWithoutExtension($t.BurnOutPath)).ass")
+                        Copy-Item -LiteralPath $t.BurnAssPath -Destination $assDest -Force -ErrorAction SilentlyContinue
+                    }
+                    if ($plan.DeleteRaw -and (Test-Path -LiteralPath $entry.FilePath)) {
+                        Remove-Item -LiteralPath $entry.FilePath -Force -ErrorAction SilentlyContinue
+                    }
+                    if ($entry.PSObject.Properties['RawAudioPath'] -and $entry.RawAudioPath -and (Test-Path -LiteralPath $entry.RawAudioPath)) {
+                        Remove-Item -LiteralPath $entry.RawAudioPath -Force -ErrorAction SilentlyContinue
+                    }
+                    $t.LastSavedFile = $t.BurnOutPath
+                    $t.SavedFiles.Add($t.BurnOutPath)
+                    Begin-NextBurnEntryForTask $t
+                } else {
+                    $errTail = (Read-SharedTextTail $t.BurnErrFile 2048).Trim()
+                    $t.Status   = 'error'
+                    $t.ErrorMsg = "字幕压制失败（原视频已保留）：$(if ($errTail) { $errTail } else { "FFmpeg 退出码 $rc" })"
+                    Save-RawDirectEntryWithoutBurn -task $t -entry $entry
+                    $script:App.ActiveTask   = $null
+                    $script:App.QueueUiDirty = $true
+                    Pump-TaskQueue
+                }
+                return
+            }
+        }
+    }
+
+    # 5) Throttled queue panel redraw (max ~4 fps so buttons stay easy to click!)
+    if ($script:App.QueueUiDirty -and (([DateTime]::UtcNow - $script:App.LastQueueRedraw).TotalMilliseconds -ge 250)) {
+        Render-QueuePanel
+    }
+})
+
+# ============================================================================
+# 10. Event Handlers & Lifecycle
+# ============================================================================
+$window.Add_SourceInitialized({
+    if ([string]::IsNullOrWhiteSpace($ScreenshotOut)) {
+        try {
+            $script:App.Hwnd = ([System.Windows.Interop.WindowInteropHelper]::new($script:App.Win)).Handle.ToInt64()
+            Update-InstanceRegistryFile
+        } catch {}
+    }
+})
+
+$script:App.TopBar.Add_MouseLeftButtonDown({
+    if ($_.ChangedButton -eq 'Left') { try { $script:App.Win.DragMove() } catch {} }
+})
+
+$script:App.ThemeBtn.Add_Click({
+    $script:App.UserLockedTheme = $true
+    Apply-AppTheme (-not $script:App.IsDark)
+})
+
+$script:App.MinBtn.Add_Click({ $script:App.Win.WindowState = 'Minimized' })
+$script:App.CloseBtn.Add_Click({ $script:App.Win.Close() })
+$script:App.FinishCloseBtn.Add_Click({ $script:App.Win.Close() })
+
+$script:App.CancelIdleBtn.Add_Click({
+    if (Has-RunningOrWaitingTasks) {
+        # Don't kill running downloads — simply dismiss the pending draft & return to live queue view!
+        Stop-DraftProbe
+        $script:App.HasPendingDraft = $false
+        Refresh-LayoutVisibility
+    } else {
+        $script:App.Win.Close()
+    }
+})
+
+$script:App.AdvToggleBtn.Add_Click({
+    $script:App.AdvExpanded = -not $script:App.AdvExpanded
+    if ($script:App.AdvExpanded) {
+        $script:App.AdvDrawer.Visibility = 'Visible'
+        $script:App.AdvToggleBtn.Content = '收起高级选项 ▴'
+    } else {
+        $script:App.AdvDrawer.Visibility = 'Collapsed'
+        $script:App.AdvToggleBtn.Content = '高级选项 · 挑画质 / 多P选集 / 零重叠双语字幕 ▾'
+    }
+})
+
+$script:App.MultiPChip.Add_MouseLeftButtonUp({
+    if (-not $script:App.AdvExpanded) {
+        $script:App.AdvExpanded = $true
+        $script:App.AdvDrawer.Visibility = 'Visible'
+        $script:App.AdvToggleBtn.Content = '收起高级选项 ▴'
+    }
+})
+
+$script:App.ModeBestMp4.Add_Checked({   Sync-SelectionState 'mode' })
+$script:App.Mode1080.Add_Checked({      Sync-SelectionState 'mode' })
+$script:App.ModeVideoOnly.Add_Checked({ Sync-SelectionState 'mode' })
+$script:App.ModeAudioMp3.Add_Checked({  Sync-SelectionState 'mode' })
+$script:App.VideoCombo.Add_SelectionChanged({ Sync-SelectionState 'combo' })
+$script:App.AudioCombo.Add_SelectionChanged({ Sync-SelectionState 'combo' })
+$script:App.MultiPModeCombo.Add_SelectionChanged({ $script:App.MultiPRangeBox.IsEnabled = ($script:App.MultiPModeCombo.SelectedIndex -eq 2) })
+$script:App.SubEnableCheck.Add_Checked({   $script:App.SubOptionsPanel.Visibility = 'Visible' })
+$script:App.SubEnableCheck.Add_Unchecked({ $script:App.SubOptionsPanel.Visibility = 'Collapsed' })
+
+$script:App.StartBtn.Add_Click({ Enqueue-CurrentDraft })
+
+$script:App.StopBtn.Add_Click({
+    if ($script:App.ActiveTask) { Stop-TaskById $script:App.ActiveTask.Id }
+})
+
+$script:App.RetryBtn.Add_Click({
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Status -in @('error','cancelled')) {
+            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+        }
+    }
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+    Refresh-LayoutVisibility
+})
+
+$script:App.ClearDoneQueueBtn.Add_Click({
+    for ($i = $script:App.Tasks.Count - 1; $i -ge 0; $i--) {
+        if ($script:App.Tasks[$i].Status -in @('done','error','cancelled')) {
+            $script:App.Tasks.RemoveAt($i)
+        }
+    }
+    $script:App.QueueUiDirty = $true
+    Refresh-LayoutVisibility
+})
+
+$script:App.StayOpenBtn.Add_Click({
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
+    $script:App.AutoCloseRow.Visibility = 'Collapsed'
+})
+
+$script:App.OpenFolderBtn.Add_Click({
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
+    $script:App.AutoCloseRow.Visibility = 'Collapsed'
+    if ($script:App.LastSavedFile -and (Test-Path -LiteralPath $script:App.LastSavedFile)) {
+        Start-Process explorer.exe -ArgumentList "/select,`"$($script:App.LastSavedFile)`""
+    } elseif ($script:App.LastSavedDir -and (Test-Path -LiteralPath $script:App.LastSavedDir)) {
+        Start-Process explorer.exe -ArgumentList "`"$($script:App.LastSavedDir)`""
+    }
+})
+
+$window.Add_ContentRendered({
+    $script:App.PollTimer.Start()
+
+    if ($initJob.mode -ne 'window' -and -not $PreviewMode) {
+        $script:App.HasPendingDraft = $false
+        Enqueue-QuickJob $initJob
+    } else {
+        Load-DraftJob $initJob
+    }
+
+    if ($PreviewMode -and $PreviewQueue) {
+        # Populate realistic running + waiting queue items for visual inspection
+        $fake1 = [PSCustomObject]@{ Id=101; Site='YouTube'; Title='Hell''s Kitchen Season 10 Ep.1 (Full Episode)'; ModeSummary='最佳 MP4 + 双语字幕'; Status='downloading'; Pct=46.8; Stage='正在下载 · 原生 10M 分块'; Detail='视频轨 · 14.2MiB/s · 总计 286MiB · 剩余 00:11'; ErrorMsg=''; SubWarning='' }
+        $fake2 = [PSCustomObject]@{ Id=102; Site='Bilibili'; Title='【官方 MV】Never Gonna Give You Up - Rick Astley'; ModeSummary='纯视频(无声) + 字幕'; Status='waiting'; Pct=0.0; Stage='排队等待中'; Detail=''; ErrorMsg=''; SubWarning='' }
+        $script:App.Tasks.Add($fake1)
+        $script:App.Tasks.Add($fake2)
+        Refresh-LayoutVisibility
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ScreenshotOut)) {
+        if ($ExpandForScreenshot) {
+            $script:App.AdvExpanded = $true
+            $script:App.AdvDrawer.Visibility = 'Visible'
+            $script:App.AdvToggleBtn.Content = '收起高级选项 ▴'
+            $script:App.SubEnableCheck.IsChecked = $true
+            $script:App.SubOptionsPanel.Visibility = 'Visible'
+            $script:App.Win.UpdateLayout()
+        }
+        $snapTimer = [System.Windows.Threading.DispatcherTimer]::new()
+        $snapTimer.Interval = [TimeSpan]::FromMilliseconds(260)
+        $snapTimer.Add_Tick({
+            $this.Stop()
+            try {
+                $script:App.Win.UpdateLayout()
+                $dpi = 1.5
+                $wPx = [int][Math]::Ceiling($script:App.Win.ActualWidth * $dpi)
+                $hPx = [int][Math]::Ceiling($script:App.Win.ActualHeight * $dpi)
+                $rtb = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($wPx, $hPx, 96.0 * $dpi, 96.0 * $dpi, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $dv  = [System.Windows.Media.DrawingVisual]::new()
+                $dc  = $dv.RenderOpen()
+                $bgHex = if ($script:App.IsDark) { '#121316' } else { '#EEF2F6' }
+                $dc.DrawRectangle(([System.Windows.Media.BrushConverter]::new()).ConvertFromString($bgHex), $null, [System.Windows.Rect]::new(0, 0, $script:App.Win.ActualWidth, $script:App.Win.ActualHeight))
+                $vb  = [System.Windows.Media.VisualBrush]::new($script:App.Win)
+                $dc.DrawRectangle($vb, $null, [System.Windows.Rect]::new(0, 0, $script:App.Win.ActualWidth, $script:App.Win.ActualHeight))
+                $dc.Close()
+                $rtb.Render($dv)
+                $enc = [System.Windows.Media.Imaging.PngBitmapEncoder]::new()
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [System.IO.File]::Open($ScreenshotOut, [System.IO.FileMode]::Create)
+                try { $enc.Save($fs) } finally { $fs.Dispose() }
+            } catch {}
+            $script:App.Win.Close()
+        })
+        $snapTimer.Start()
+    }
+})
+
+$window.Add_Closing({
+    if ($script:App.PollTimer)  { $script:App.PollTimer.Stop() }
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
+    Stop-DraftProbe
+    if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc }
+    if (Test-Path -LiteralPath $script:App.RootWorkDir) {
+        Remove-Item -LiteralPath $script:App.RootWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:App.JobFile) -and (Test-Path -LiteralPath $script:App.JobFile)) {
+        Remove-Item -LiteralPath $script:App.JobFile -Force -ErrorAction SilentlyContinue
+    }
+    if ([string]::IsNullOrWhiteSpace($ScreenshotOut) -and (Test-Path -LiteralPath $InstanceFile)) {
+        try {
+            $curI = [System.IO.File]::ReadAllText($InstanceFile, $utf8NoBom) | ConvertFrom-Json
+            if ($curI -and [int]$curI.pid -eq $PID) {
+                Remove-Item -LiteralPath $InstanceFile -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+})
+
+[void]$window.ShowDialog()

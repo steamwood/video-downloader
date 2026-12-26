@@ -24,8 +24,11 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 PKG_NAME = "video-downloader"
-PKG_VERSION = "1.5.0"
+PKG_VERSION = "1.6.0"
 PKG_ARCH = "all"
+NATIVE_HOST_NAME = "com.steamwood.videodownloader"
+CHROME_EXT_ID = "bpkddlfdkddbleehclcfmonjdpjlfokp"
+FIREFOX_EXT_ID = "video-downloader@steamwood.dev"
 
 
 def to_lf_bytes(text: str) -> bytes:
@@ -193,12 +196,46 @@ def verify_deb(deb_path: Path) -> Dict[str, object]:
 
 
 def build_deb(repo_root: Path, output_path: Path) -> Path:
+    import json as _json
     linux_dir = repo_root / "linux"
+    ext_dir = repo_root / "chrome-extension"
+    ff_ext_dir = repo_root / "firefox-extension"
     py_src = to_lf_bytes((linux_dir / "video_downloader.py").read_text(encoding="utf-8"))
+    native_src = to_lf_bytes((linux_dir / "native_host.py").read_text(encoding="utf-8"))
     conf_src = to_lf_bytes((linux_dir / "yt-dlp.conf").read_text(encoding="utf-8"))
     readme_src = to_lf_bytes((linux_dir / "README_LINUX.md").read_text(encoding="utf-8"))
     license_src = (repo_root / "LICENSE").read_text(encoding="utf-8")
     icon_png = extract_png_from_ico(repo_root / "app.ico")
+
+    native_manifest_bytes = to_lf_bytes(
+        _json.dumps(
+            {
+                "name": NATIVE_HOST_NAME,
+                "description": "Video Downloader Companion Native Messaging Host",
+                "path": "/usr/share/video-downloader/native_host.py",
+                "type": "stdio",
+                "allowed_origins": [f"chrome-extension://{CHROME_EXT_ID}/"],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+
+    firefox_manifest_bytes = to_lf_bytes(
+        _json.dumps(
+            {
+                "name": NATIVE_HOST_NAME,
+                "description": "Video Downloader Companion Native Messaging Host (Firefox)",
+                "path": "/usr/share/video-downloader/native_host.py",
+                "type": "stdio",
+                "allowed_extensions": [FIREFOX_EXT_ID],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
 
     bin_wrapper = to_lf_bytes(
         "#!/bin/sh\n"
@@ -236,12 +273,25 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
     data_entries: List[Tuple[str, bytes, int]] = [
         ("usr/bin/video-downloader", bin_wrapper, 0o755),
         ("usr/share/video-downloader/video_downloader.py", py_src, 0o755),
+        ("usr/share/video-downloader/native_host.py", native_src, 0o755),
         ("usr/share/video-downloader/yt-dlp.conf", conf_src, 0o644),
+        (f"etc/opt/chrome/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
+        (f"etc/chromium/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
+        (f"etc/opt/edge/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
+        (f"etc/opt/brave.com/brave/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
+        (f"usr/lib/mozilla/native-messaging-hosts/{NATIVE_HOST_NAME}.json", firefox_manifest_bytes, 0o644),
         ("usr/share/applications/video-downloader.desktop", desktop_entry, 0o644),
         ("usr/share/icons/hicolor/256x256/apps/video-downloader.png", icon_png, 0o644),
         ("usr/share/doc/video-downloader/README.md", readme_src, 0o644),
         ("usr/share/doc/video-downloader/copyright", copyright_deb, 0o644),
     ]
+    for folder_name, folder_path in (("chrome-extension", ext_dir), ("firefox-extension", ff_ext_dir)):
+        if folder_path.is_dir():
+            for fp in sorted(folder_path.rglob("*")):
+                if fp.is_file():
+                    rel_ext = fp.relative_to(folder_path).as_posix()
+                    raw_bytes = to_lf_bytes(fp.read_text(encoding="utf-8")) if fp.suffix.lower() in (".json", ".js", ".css", ".html") else fp.read_bytes()
+                    data_entries.append((f"usr/share/video-downloader/{folder_name}/{rel_ext}", raw_bytes, 0o644))
 
     installed_kb = max(1, math.ceil(sum(len(p) for _, p, _ in data_entries) / 1024.0))
     md5_lines = [f"{hashlib.md5(payload).hexdigest()}  {rel}" for rel, payload, _ in sorted(data_entries, key=lambda x: x[0])]
@@ -278,6 +328,8 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
         "fi\n"
         "echo ''\n"
         "echo '[video-downloader] 安装完成！在终端输入 video-downloader 或从应用菜单打开「视频下载器」即可使用。'\n"
+        "echo '[video-downloader] 已自动注册 Chrome / Chromium / Edge / Brave / Firefox Native Messaging 宿主！'\n"
+        "echo '[video-downloader] Chromium系请加载 /usr/share/video-downloader/chrome-extension，Firefox请载入 /usr/share/video-downloader/firefox-extension/manifest.json。'\n"
         "echo '[video-downloader] 首次运行将自动拉取最新版 yt-dlp 到 ~/.local/share/video-downloader/bin/yt-dlp。'\n"
         "exit 0\n"
     )

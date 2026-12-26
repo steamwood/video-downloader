@@ -8,6 +8,19 @@
 
 ---
 
+## [v1.6.0] - 2026-12-26
+- **新增全浏览器 Manifest V3 伴侣插件（`chrome-extension/` 适配 Chrome / Edge / Brave / Chromium，`firefox-extension/` 适配 Firefox）**：
+  - **零悬浮窗、纯原生图标融入**：移除突兀文字标签，为 **YouTube**（36×36 细线圆标）与 **B 站**（覆盖普通投稿页、列表页及带「一起看」的新版番剧/影视播放器 `.player-left-components .toolbar > .toolbar-left`，自动采样相邻图标色彩、基线与 28/36 px 尺寸）量身定制原生风格图标；同时提供亮/暗自适应弹窗与全站右键菜单，并具备完整的扩展热刷新容错防红标机制。
+  - **零延迟原生 C# Native Messaging 宿主（`native_host.cs` -> 本地自动编译 `native_host.exe`）**：彻底省去每次点击拉起 PowerShell + 现场编译的 1.2 秒开销，**窗口已开时追加任务/切页/置顶低至 ~77–80 ms（提速 16 倍）**；支持免管理员一键注册 Chrome / Edge / Brave / Chromium 与 Firefox（自动生成专属 `allowed_extensions` 清单）。
+  - **当前站点登录态 Cookie 自动同步回写**：触发下载时自动提取当前站点有效登录 Cookie 并原子更新到主目录（`bilibili_cookies.txt` / `youtube_cookies.txt`），未登录或游客页面绝不覆盖已有会员 Cookie。
+- **新增谷歌 Material Design 3 极简独立下载窗口（Windows `gui_downloader.ps1` / Linux `--gui-job`）**：
+  - **亮/暗主题自动联动 + 单实例独立队列**：自动同步当前网页与系统深浅色并支持顶栏一键切换；单实例架构——同链接自动置顶，下载/压制中点新视频绝不打断原任务，自动展示「下载与处理队列」支持排队、逐项急停、移除与重试；全部完成后 3 秒倒计时自动关闭（传统命令行启动器完全不变）。
+  - **对称音视频选择与多 P 分级降级**：显式支持「仅下载纯视频（无声）」「仅下载音频 MP3」及双空防呆校验；多 P 选集下若 P2 原生最高分辨率低于 P1 所选画质，自动按清晰度上限级联降级而不报 `Requested format is not available`。
+  - **GPU 一步直压 + 默认主中副英（或日）+ 实时压制进度条**：硬压删原片模式自动跳过中间 MP4 封装，直接拉取原始视频轨 + 原始音轨 + 字幕单次 GPU 硬件压制出成片；双语字幕默认精准选择**主中副英（或原声/官方日语）**；FFmpeg 压制全程显示实时百分比进度条、已压制/总时长、编码器、倍速与剩余时间。
+  - **YouTube 字幕 `HTTP 429` 自动破壁（上下文连句翻译）**：B 站零耗时直取探测内嵌字幕；YouTube 直连签名 URL 且跳过 `m3u8_native` 列表；若机翻主字幕触发 `HTTP 429`，自动拉取原声底轨（双语模式直接复用副字幕），对无标点 ASR 碎片按语境停顿合并成完整短句后 4 线程并发译制，并同步锁定中英/中日双语时间轴（实测 40 分钟全集仅 ~5 秒完成、零 429）。
+  - **B 站 PCDN 抗断流与 `aria2c` 进度修复**：修复 `aria2c` `\r` 刷新导致进度条停在 `0%` 的问题；增加 `--check-certificate=false`、低速重连阈值与 `aria2c` 失败自动回退原生 OpenSSL 续传机制。
+- **Linux `.deb` 同步升级至 `video-downloader_1.6.0_all.deb`**：内置 `chrome-extension/` 与 `firefox-extension/`，自动安装 Chrome / Chromium / Edge / Brave / Firefox 系统级 Native Messaging 清单，新增 Linux `[B] 浏览器插件` 管理菜单及 `--gui-job` 亮/暗极简窗口。
+
 ## [v1.5.0] - 2026-12-25
 - **重构双语字幕为「统一时间轴标准双语 ASS」零重叠工作流**：
   - 摒弃旧版双独立 Layer + 固定行距方案，改用 $O((N+M)\log(N+M))$ 时间轴扫描线算法，先对单轨去重消重叠，再将主/副两轨动态融合为单一 `Layer 0` 时间轴的标准 ASS v4+ 双语文件（同框内用 `{\rSubSecondary}` 切换副语言样式，并自动合并短间隙防闪烁）。

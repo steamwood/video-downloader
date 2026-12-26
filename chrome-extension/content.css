@@ -1,0 +1,237 @@
+/* Video Downloader Companion — Native Icon-Only Inline Button Styles
+ * Pure icon buttons matching the exact design language, geometry & sizing of
+ * YouTube (36px thin-line circle) & Bilibili (28px chunky solid rounded icon),
+ * plus a clean universal circle fallback — all adapted for Light & Dark modes.
+ */
+
+/* ========================================================================
+ * 1. YouTube Native 36x36 Circular Icon Button (matches Share / Ask / Save / More)
+ * ======================================================================== */
+.vd-yt-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 36px !important;
+  height: 36px !important;
+  padding: 0 !important;
+  margin-left: 8px !important;
+  border: none !important;
+  outline: none !important;
+  border-radius: 50% !important;
+  cursor: pointer !important;
+  flex-shrink: 0 !important;
+  vertical-align: middle !important;
+  box-sizing: border-box !important;
+  transition: background-color 0.14s ease, transform 0.08s ease !important;
+}
+
+.vd-yt-btn.vd-light {
+  background-color: rgba(0, 0, 0, 0.05) !important;
+  color: #0f0f0f !important;
+}
+
+.vd-yt-btn.vd-light:hover {
+  background-color: rgba(0, 0, 0, 0.1) !important;
+}
+
+.vd-yt-btn.vd-dark {
+  background-color: rgba(255, 255, 255, 0.1) !important;
+  color: #f1f1f1 !important;
+}
+
+.vd-yt-btn.vd-dark:hover {
+  background-color: rgba(255, 255, 255, 0.2) !important;
+}
+
+.vd-yt-btn:active {
+  transform: scale(0.94);
+}
+
+.vd-yt-btn svg {
+  width: 22px !important;
+  height: 22px !important;
+  color: inherit !important;
+  stroke: currentColor !important;
+  fill: none !important;
+  flex-shrink: 0 !important;
+  display: block !important;
+}
+
+/* ========================================================================
+ * 2. Bilibili Native Solid Rounded Icon (matches Like / Coin / Star / Share)
+ *    Automatically scales 28px -> 36px at >=1681px & matches Bangumi baseline
+ * ======================================================================== */
+.vd-bili-btn {
+  --vd-bili-icon-sz: 28px;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: auto !important;
+  height: auto !important;
+  min-width: 30px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  margin-left: 0 !important;
+  margin-right: 12px !important;
+  border: none !important;
+  outline: none !important;
+  background: transparent !important;
+  cursor: pointer !important;
+  flex-shrink: 0 !important;
+  vertical-align: middle !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  box-sizing: content-box !important;
+  transition: color 0.18s ease, transform 0.08s ease !important;
+}
+
+.vd-bili-btn.vd-bili-outer {
+  margin-left: 16px !important;
+  margin-right: 4px !important;
+}
+
+/* Bangumi / 影视 / 纪录片 (.toolbar > .toolbar-left > span uses padding-bottom: 12px) */
+.vd-bili-btn.vd-bili-bangumi {
+  padding-bottom: 12px !important;
+  margin-left: 0 !important;
+  margin-right: 16px !important;
+}
+
+@media (min-width: 1681px) {
+  .vd-bili-btn {
+    --vd-bili-icon-sz: 36px;
+  }
+}
+
+.vd-bili-btn.vd-light {
+  color: var(--vd-bili-fg, #61666d) !important;
+}
+
+.vd-bili-btn.vd-dark {
+  color: var(--vd-bili-fg, #a2a7ae) !important;
+}
+
+.vd-bili-btn:hover {
+  color: #00aeec !important;
+}
+
+.vd-bili-btn:active {
+  transform: scale(0.94);
+}
+
+.vd-bili-btn svg {
+  width: var(--vd-bili-icon-sz, 28px) !important;
+  height: var(--vd-bili-icon-sz, 28px) !important;
+  fill: currentColor !important;
+  color: inherit !important;
+  flex-shrink: 0 !important;
+  display: block !important;
+}
+
+/* ========================================================================
+ * 3. Generic Universal Material 3 Circular Icon Button (Light & Dark)
+ * ======================================================================== */
+.vd-generic-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 34px !important;
+  height: 34px !important;
+  padding: 0 !important;
+  margin-left: 8px !important;
+  border-radius: 50% !important;
+  cursor: pointer !important;
+  flex-shrink: 0 !important;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease !important;
+}
+
+.vd-generic-btn.vd-light {
+  background: #f1f3f4 !important;
+  border: 1px solid #dadce0 !important;
+  color: #1f1f1f !important;
+}
+
+.vd-generic-btn.vd-light:hover {
+  background: #e8f0fe !important;
+  border-color: #a8c7fa !important;
+  color: #1967d2 !important;
+}
+
+.vd-generic-btn.vd-dark {
+  background: #2d2e30 !important;
+  border: 1px solid #444746 !important;
+  color: #e3e3e3 !important;
+}
+
+.vd-generic-btn.vd-dark:hover {
+  background: #1f3a5f !important;
+  border-color: #8ab4f8 !important;
+  color: #d2e3fc !important;
+}
+
+.vd-generic-btn svg {
+  width: 19px !important;
+  height: 19px !important;
+  fill: currentColor !important;
+}
+
+/* ========================================================================
+ * 4. Google Material 3 Snackbar Toast (Light & Dark adapted)
+ * ======================================================================== */
+.vd-snackbar {
+  position: fixed;
+  left: 24px;
+  bottom: 24px;
+  z-index: 2147483647;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 440px;
+  padding: 12px 18px;
+  border-radius: 12px;
+  font-family: "Google Sans", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-size: 13.5px;
+  line-height: 1.4;
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  pointer-events: none;
+}
+
+.vd-snackbar.vd-light {
+  background: #202124;
+  color: #f8f9fa;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+}
+
+.vd-snackbar.vd-dark {
+  background: #2d2e31;
+  color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+}
+
+.vd-snackbar.vd-show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.vd-snackbar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #34a853;
+  flex-shrink: 0;
+}
+
+.vd-snackbar.vd-dark .vd-snackbar-dot {
+  background: #81c995;
+}
+
+.vd-snackbar.vd-err .vd-snackbar-dot {
+  background: #ea4335;
+}
+
+.vd-snackbar.vd-dark.vd-err .vd-snackbar-dot {
+  background: #f28b82;
+}

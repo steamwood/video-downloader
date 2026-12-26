@@ -61,11 +61,24 @@
 
 【主界面常用快捷键】
 - [H] 新手指南与本机硬件检测（随时重看教程、查本机显卡加速状态）
+- [B] 全浏览器插件一键关联（Chrome / Edge / Brave / Chromium / Firefox，支持网页纯图标按钮 + 队列 + 极简窗口）
 - [S] 归档、原链与加速设置（开关平台分目录 / .url 原链 / aria2c 多线程加速）
 - [O] 一键打开下载目录        - [D] 修改视频保存路径
 - [K] 账号与 Cookie 管理      - [P] 设置/清除代理（下 YouTube 常用）
 - [L] 创建桌面快捷方式        - [U] 更新管理（yt-dlp / Deno / FFmpeg / aria2c / 启动器自更新与回滚）
 - [A] 开关 yt-dlp 自动更新    - [Q] 退出程序
+
+【第六步：Chrome / Edge / Chromium / Firefox 浏览器插件（可选，强烈推荐！）】
+1. 在主界面输入 B 回车 -> 按 [1] 一键编译零延迟原生宿主并注册全浏览器关联（无需管理员权限）。
+2. Chrome / Edge / Chromium / Brave 用户：
+   打开 chrome://extensions（或 edge://extensions）-> 开启右上角「开发者模式」
+   -> 点「加载已解压的扩展程序」-> 选择本目录下的 chrome-extension 文件夹即可！
+3. Firefox 火狐用户：
+   地址栏输入 about:debugging#/runtime/this-firefox -> 点「临时载入附加组件」
+   -> 选择本目录下的 firefox-extension\manifest.json 即可！
+   * 绝无碍眼悬浮窗，纯图标自然融入 YouTube / B 站（含带「一起看」的番剧页）工具栏；
+   * 自动同步当前网页登录态 Cookie，唤起亮暗联动 Material 3 极简窗口与独立任务队列；
+   * 字幕默认主中副英（或日）、GPU 一步直压实时进度条，并支持 YouTube 429 自动破壁翻译！
 
 【不同电脑自动适配】
 无论你的电脑是 NVIDIA 独显（双核/单核）、AMD 显卡、Intel 核显，还是

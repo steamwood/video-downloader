@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>视频下载器</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="" class="logo" />
+        <div>
+          <div class="brand-title">视频下载器</div>
+          <div class="brand-sub">Native Messaging · 极简独立窗口</div>
+        </div>
+      </div>
+      <span id="connPill" class="pill pill-pending">检测中</span>
+    </header>
+
+    <section class="card">
+      <div class="meta-row">
+        <span id="siteChip" class="chip">网页</span>
+        <span id="cookieChip" class="chip chip-muted">检测登录态...</span>
+      </div>
+      <div id="pageTitle" class="page-title">正在读取当前标签页...</div>
+      <div id="pageUrl" class="page-url"></div>
+    </section>
+
+    <button id="btnWindow" class="btn-primary" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a1 1 0 0 1 1 1v9.59l2.7-2.7a1 1 0 1 1 1.41 1.42l-4.4 4.4a1 1 0 0 1-1.42 0l-4.4-4.4a1 1 0 1 1 1.41-1.42L11 13.59V4a1 1 0 0 1 1-1zm-7 15a1 1 0 0 1 1-1h12a1 1 0 1 1 0 2H6a1 1 0 0 1-1-1z"/></svg>
+      <span>打开极简下载窗口</span>
+    </button>
+
+    <div class="quick-label">或一键直达（下载完自动关闭窗口）</div>
+    <div class="quick-grid">
+      <button id="btnBest" class="btn-tonal" type="button">最佳 MP4</button>
+      <button id="btnVidOnly" class="btn-tonal" type="button">纯视频(无声)</button>
+      <button id="btnAudio" class="btn-tonal" type="button">纯音频 MP3</button>
+    </div>
+
+    <div id="statusMsg" class="status-msg hidden"></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
