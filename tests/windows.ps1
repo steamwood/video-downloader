@@ -15,7 +15,10 @@ try {
         $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file), [ref]$null, [ref]$errors)
         if ($errors.Count) { throw "$file parse failure $errors" }
         $selected = 'Detect-Site','Detect-SiteFromUrl','Test-WebUrl','Get-SiteFolderName','Normalize-IncomingJob','Test-HostFile',
-                    'Format-WinArgList','Invoke-ExeFirstLine','Get-AudioCodecName','Strip-AudioTrackIfPresent','Get-CanonicalVideoKey'
+                    'Format-WinArgList','Invoke-ExeFirstLine','Get-AudioCodecName','Strip-AudioTrackIfPresent','Get-CanonicalVideoKey',
+                    'Get-VideoCodecInfo','Get-VideoCodecShort','Get-AudioCodecInfo','Get-AudioCodecShort','Get-ResolutionLabel',
+                    'Parse-MediaFormats','Format-FileSize','Format-Duration','Read-DownloadedEntries','Select-BestEncoderArgs',
+                    'Read-DirectBurnStreams','Get-WindowsSafeFileName','Extract-Urls','Parse-RangeExpression'
         foreach ($f in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $selected }, $false)) {
             . ([scriptblock]::Create($f.Extent.Text))
         }
@@ -25,10 +28,45 @@ try {
         if ((Test-WebUrl "https://example.org/foo`nbar") -or (Test-WebUrl 'https://name@example.org')) { throw 'Invalid URL accepted' }
         if ($file -ne 'native_host.ps1') {
             if ((Get-SiteFolderName 'other' 'https://notvimeo.com') -eq 'Vimeo') { throw 'Wrong folder' }
+            $direct = Parse-MediaFormats @{formats=@(
+                @{format_id='mp4';ext='mp4';vcodec=$null;acodec=$null}
+                @{format_id='sb';ext='mhtml'}
+                @{format_id='none';ext='webm';vcodec='none';acodec='none'}
+            )}
+            if ($direct.Videos.Count -ne 1 -or -not $direct.Videos[0].HasAudio) { throw 'Direct stream lost' }
+            $split = Parse-MediaFormats @{formats=@(
+                @{format_id='v';ext='mp4';vcodec='avc1';acodec='none'}
+                @{format_id='a';ext='m4a';vcodec='none';acodec='aac'}
+            )}
+            if ($split.Videos.Count -ne 1 -or $split.Audios.Count -ne 1 -or $split.Videos[0].HasAudio) { throw 'Split stream regression' }
+            if ($file -eq 'downloader.ps1') {
+                if ($direct.Audios.Count -ne 1 -or $direct.Audios[0].FormatId -ne 'mp4') { throw 'Missing muxed option' }
+                if ((Parse-RangeExpression '3-1,3,5,99' 6) -join ',' -ne '1,2,3,5') { throw 'Range handling' }
+                $urls = Extract-Urls "https://example.org/1https://example.org/2`nhttps://example.org/1"
+                if ($urls.Urls.Count -ne 2 -or $urls.DuplicateCount -ne 1) { throw 'Paste deduplication' }
+            }
             $clip = Join-Path $tmp "$file test [1].mp4"
             & $FfmpegExe -v error -f lavfi -i 'color=blue:s=96x64:r=10' -f lavfi -i 'anullsrc=r=44100:cl=mono' -t 0.7 -c:v libx264 -c:a aac $clip
             if ($LASTEXITCODE -ne 0) { throw 'Fixture generation failed' }
-            Strip-AudioTrackIfPresent $clip
+            $path = Join-Path $tmp 'example@@URL@@[1].mp4'
+            Copy-Item -LiteralPath $clip -Destination $path -Force
+            $record = Join-Path $tmp 'downloaded.txt'
+            $url = 'https://example.org/?x=@@URL@@'
+            $json = ConvertTo-Json -InputObject @($path,$url) -Compress
+            [IO.File]::WriteAllLines($record,@($json,"$clip@@URL@@$url"),$utf8NoBom)
+            $items = @(Read-DownloadedEntries $record)
+            if ($items.Count -ne 2 -or $items[0].FilePath -ne $path -or $items[1].SourceUrl -ne $url) { throw 'Record decoding' }
+            if ($file -eq 'gui_downloader.ps1') {
+                $json = ConvertTo-Json -InputObject @($path,$null,$null,$url,'test@@ID@@title','1') -Compress
+                [IO.File]::WriteAllText($record,$json,$utf8NoBom)
+                $raw = Read-DirectBurnStreams $record $url 'clip'
+                if ($raw.FilePath -ne $path -or $raw.FinalBase -ne 'test@@ID@@title [1]') { throw 'Direct burn metadata' }
+                if ((Select-BestEncoderArgs @{PreferredEncoder='libx264'}).Id -ne 'libx264') { throw 'CPU preference' }
+            }
+            if (-not (Strip-AudioTrackIfPresent $clip)) { throw 'Video-only processing failed' }
+            if (-not (Strip-AudioTrackIfPresent $clip)) { throw 'Video-only processing not idempotent' }
+            [IO.File]::WriteAllText($path,'broken')
+            if ((Strip-AudioTrackIfPresent $path) -or [IO.File]::ReadAllText($path) -ne 'broken') { throw 'Invalid media reported as success or overwritten' }
             $streams = @(& $FfprobeExe -v error -show_entries stream=codec_type -of 'csv=p=0' $clip)
             if ($streams.Count -ne 1 -or $streams[0] -ne 'video') { throw 'Video-only output invalid' }
         }
