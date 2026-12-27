@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import io
 import math
+import os
 import struct
 import tarfile
 import time
@@ -202,6 +203,7 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
     ff_ext_dir = repo_root / "firefox-extension"
     py_src = to_lf_bytes((linux_dir / "video_downloader.py").read_text(encoding="utf-8"))
     native_src = to_lf_bytes((linux_dir / "native_host.py").read_text(encoding="utf-8"))
+    common_src = to_lf_bytes((linux_dir / "vd_common.py").read_text(encoding="utf-8"))
     conf_src = to_lf_bytes((linux_dir / "yt-dlp.conf").read_text(encoding="utf-8"))
     readme_src = to_lf_bytes((linux_dir / "README_LINUX.md").read_text(encoding="utf-8"))
     license_src = (repo_root / "LICENSE").read_text(encoding="utf-8")
@@ -274,6 +276,7 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
         ("usr/bin/video-downloader", bin_wrapper, 0o755),
         ("usr/share/video-downloader/video_downloader.py", py_src, 0o755),
         ("usr/share/video-downloader/native_host.py", native_src, 0o755),
+        ("usr/share/video-downloader/vd_common.py", common_src, 0o644),
         ("usr/share/video-downloader/yt-dlp.conf", conf_src, 0o644),
         (f"etc/opt/chrome/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
         (f"etc/chromium/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
@@ -285,13 +288,16 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
         ("usr/share/doc/video-downloader/README.md", readme_src, 0o644),
         ("usr/share/doc/video-downloader/copyright", copyright_deb, 0o644),
     ]
+    # Do not ship local files such as exported cookies or development profiles.
+    extension_files = ("manifest.json", "background.js", "content.js", "content.css", "popup.js",
+                       "popup.html", "popup.css", "icons/icon16.png", "icons/icon48.png", "icons/icon128.png")
     for folder_name, folder_path in (("chrome-extension", ext_dir), ("firefox-extension", ff_ext_dir)):
-        if folder_path.is_dir():
-            for fp in sorted(folder_path.rglob("*")):
-                if fp.is_file():
-                    rel_ext = fp.relative_to(folder_path).as_posix()
-                    raw_bytes = to_lf_bytes(fp.read_text(encoding="utf-8")) if fp.suffix.lower() in (".json", ".js", ".css", ".html") else fp.read_bytes()
-                    data_entries.append((f"usr/share/video-downloader/{folder_name}/{rel_ext}", raw_bytes, 0o644))
+        for rel_ext in extension_files:
+            fp = folder_path / rel_ext
+            if not fp.is_file() or fp.is_symlink() or folder_path.resolve() not in fp.resolve().parents:
+                raise ValueError(f"Missing or unsafe extension asset: {fp}")
+            raw_bytes = fp.read_bytes() if fp.suffix == ".png" else to_lf_bytes(fp.read_text(encoding="utf-8"))
+            data_entries.append((f"usr/share/video-downloader/{folder_name}/{rel_ext}", raw_bytes, 0o644))
 
     installed_kb = max(1, math.ceil(sum(len(p) for _, p, _ in data_entries) / 1024.0))
     md5_lines = [f"{hashlib.md5(payload).hexdigest()}  {rel}" for rel, payload, _ in sorted(data_entries, key=lambda x: x[0])]
@@ -352,7 +358,7 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
         "exit 0\n"
     )
 
-    mtime = int(time.time())
+    mtime = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
     control_tar_gz = make_tar_gz(
         [
             ("control", control_bytes, 0o644),
