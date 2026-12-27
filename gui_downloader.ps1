@@ -2802,6 +2802,7 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
     $ytArgs = [System.Collections.Generic.List[string]]::new($ctx.BaseArgs)
     $ytArgs.Add('--newline')
     $ytArgs.Add('--progress')
+    if ($plan.IsVideoOnly) { $ytArgs.AddRange([string[]]@('--replace-in-metadata','title','\Z',' [VideoOnly]')) }
 
     if ($plan.DirectBurn) {
         # Direct-Burn Mode: download raw separate video & audio tracks into task temp dir — ZERO wasted intermediate MP4 merge!

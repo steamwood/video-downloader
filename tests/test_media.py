@@ -272,3 +272,39 @@ assert vd.run_ytdlp_with_progress([]) == 0
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+    def test_video_only_keeps_previous_download(self):
+        # Keep the no-audio stream larger than the old 4096-byte threshold.
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=192x128:r=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono",
+                "-t",
+                "1.5",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                str(self.web / "motion.mp4"),
+            ],
+            check=True,
+        )
+        self.url = self.base + "motion.mp4"
+        self.cli(self.url, stdin="1\n")
+        (original,) = self.dest.rglob("*.mp4")
+        self.assertEqual(self.streams(original), ["video", "audio"])
+        before = original.read_bytes()
+        self.cli(self.url, stdin="6\n")
+        self.assertEqual(self.streams(original), ["video", "audio"])
+        self.assertTrue(original.read_bytes() == before)
+        (silent,) = [other for other in self.dest.rglob("*.mp4") if other != original]
+        self.assertEqual(self.streams(silent), ["video"])

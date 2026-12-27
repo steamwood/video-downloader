@@ -254,6 +254,9 @@ function Write-UrlShortcutsFromRecord([string]$recordFile, [string]$fallbackUrl,
     }
 }
 
+# Avoid stripping audio from an existing full download with the default title template.
+$VideoOnlyTitle = [string[]]@('--replace-in-metadata', 'title', '\Z', ' [VideoOnly]')
+
 function Strip-AudioTrackIfPresent([string]$mediaPath) {
     if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-Path -LiteralPath $mediaPath)) { return }
     if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return }
@@ -4020,6 +4023,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                 # Override BaseArgs's -N 8 down to 4 per worker (2 workers x 4 = 8 total) to prevent site rate-limiting
                 $argsList.AddRange([string[]]@('--concurrent-fragments', '4'))
                 if ($t.ExtraArgs) { $argsList.AddRange([string[]]$t.ExtraArgs) }
+                if ($t.IsVideoOnly) { $argsList.AddRange($VideoOnlyTitle) }
                 $argsList.Add($t.Url)
 
                 $proc = Start-ManagedProcess $YtDlpExe $argsList.ToArray() $dlRoot $wOut $wErr
@@ -4308,6 +4312,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 if (-not (Test-Path -LiteralPath $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
                 $pathRecord = Join-Path $workDir "downloaded_path_$j.txt"
                 if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
+                if ($job.IsVideoOnly) { $dl.AddRange($VideoOnlyTitle) }
                 $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $pathRecord))
 
                 $dl.Add($url)
@@ -4406,7 +4411,7 @@ function Invoke-Download([string]$url, $state) {
                     '3' { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
                     '4' { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
                     '5' { $dl.Add('--no-playlist') }
-                    '6' { $dl.AddRange([string[]]@('-f', 'bv*[acodec=none]/bv*')) }
+                    '6' { $dl.AddRange($VideoOnlyTitle); $dl.AddRange([string[]]@('-f', 'bv*[acodec=none]/bv*')) }
                     default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
                 }
                 $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
@@ -5445,6 +5450,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 if (-not (Test-Path -LiteralPath $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
                 $pathRecord = Join-Path $workDir "batch_path_$i.txt"
                 if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
+                if ($it.IsVideoOnly) { $dl.AddRange($VideoOnlyTitle) }
                 $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $pathRecord))
 
                 $dl.Add($u)

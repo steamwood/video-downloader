@@ -43,6 +43,8 @@ except ImportError:
     HAS_TERMIOS = False
 
 APP_VERSION = "v1.6.0"
+# Separate the default title-based filename before yt-dlp checks for an existing download.
+VIDEO_ONLY_TITLE = ["--replace-in-metadata", "title", r"\Z", " [VideoOnly]"]
 OUTPUT_RECORD = "after_move:[%(filepath)j,%(webpage_url)j]"
 APP_REPO = "steamwood/video-downloader"
 
@@ -2028,6 +2030,8 @@ def invoke_download(url: str, state: Dict[str, Any]) -> int:
                     dl = list(ctx["args"])
                     dl += (["--yes-playlist", "-I", ep_spec] if ep_spec else ["--no-playlist"])
                     dl += ["-f", fmt_spec]
+                    if is_vid_only:
+                        dl += VIDEO_ONLY_TITLE
                     if is_aud_only and a_obj.get("embedded") and not choice["audio_mp3"]:
                         dl += ["-x"]
                     if is_aud_only and choice["audio_mp3"]:
@@ -2065,7 +2069,7 @@ def invoke_download(url: str, state: Dict[str, Any]) -> int:
                 elif mode == "5":
                     dl += ["--no-playlist"]
                 elif mode == "6":
-                    dl += ["-f", "bv*[acodec=none]/bv*"]
+                    dl += VIDEO_ONLY_TITLE + ["-f", "bv*[acodec=none]/bv*"]
                 elif mode != "1":
                     cprint("无效选项。", C.RED)
                     return 2
@@ -2128,7 +2132,7 @@ def invoke_batch_download(urls: List[str], state: Dict[str, Any], dup_count: int
             elif mode == "5":
                 dl += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
             elif mode == "6":
-                dl += ["-f", "bv*[acodec=none]/bv*"]
+                dl += VIDEO_ONLY_TITLE + ["-f", "bv*[acodec=none]/bv*"]
             dl += ["--print-to-file", OUTPUT_RECORD, str(rec), u]
             rc = run_ytdlp_with_progress(dl, f"批量{i}/{len(urls)}")
             if rc == -99 or ENV.cancel_requested:
@@ -2578,7 +2582,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
                 if sel == "audio_mp3":
                     args += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
                 elif sel == "video_only":
-                    args += ["-f", "bv*[acodec=none]/bv*", "--merge-output-format", "mp4"]
+                    args += VIDEO_ONLY_TITLE + ["-f", "bv*[acodec=none]/bv*", "--merge-output-format", "mp4"]
                 elif sel == "best_1080":
                     args += ["-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "--merge-output-format", "mp4"]
                 else:
