@@ -2802,13 +2802,13 @@ function Enqueue-CurrentDraft {
             $useNoPlaylist = $false
             $playlistSpec = $script:App.MultiPRangeBox.Text.Trim()
             $rangeOk = $false
-            if ($playlistSpec -match '^\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*$') {
+            if ($playlistSpec -notmatch '\d{10}' -and $playlistSpec -match '^\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*$') {
                 $rangeOk = $true
                 foreach ($tok in ($playlistSpec -split ',')) {
                     $t = $tok.Trim()
                     if ($t -match '^(\d+)\s*-\s*(\d+)$') {
                         $sN = [int]$Matches[1]; $eN = [int]$Matches[2]
-                        if ($sN -lt 1 -or $eN -lt $sN -or $sN -gt $script:App.MultiPCount) { $rangeOk = $false; break }
+                        if ($sN -lt 1 -or $eN -lt $sN -or $eN -gt $script:App.MultiPCount) { $rangeOk = $false; break }
                     } else {
                         $sN = [int]$t
                         if ($sN -lt 1 -or $sN -gt $script:App.MultiPCount) { $rangeOk = $false; break }

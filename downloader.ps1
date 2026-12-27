@@ -1306,7 +1306,7 @@ function Show-CookieManager($state) {
                     continue
                 }
                 $clip = ''
-                try { $clip = Get-Clipboard -Format Text -Raw -ErrorAction SilentlyContinue } catch {}
+                try { $clip = Get-Clipboard -Raw -ErrorAction SilentlyContinue } catch {}
                 Import-CookieContent -rawText $clip -sourceLabel '剪贴板' -state $state | Out-Null
             }
             '4' {
@@ -6409,7 +6409,7 @@ try {
 
         $clipParsed = [PSCustomObject]@{ Urls = @(); RawCount = 0; DuplicateCount = 0 }
         if (-not [Console]::IsInputRedirected) {
-            try { $clipParsed = Extract-Urls (Get-Clipboard -Format Text -Raw -ErrorAction SilentlyContinue) } catch {}
+            try { $clipParsed = Extract-Urls (Get-Clipboard -Raw -ErrorAction SilentlyContinue) } catch {}
         }
 
         if ($clipParsed.Urls.Count -eq 1) {
