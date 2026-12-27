@@ -3535,6 +3535,7 @@ function Invoke-SplitBurnOnVideo(
     $State = $null
 ) {
     if ($totalSec -lt 8.0) { return $false }
+    $concatTmp = Join-Path $outDir ("_tmp_burn_{0}.mp4" -f [guid]::NewGuid().ToString('N'))
     $splitDir = Join-Path $workDir 'split_dual'
     if (Test-Path -LiteralPath $splitDir) { Remove-Item -LiteralPath $splitDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $splitDir -Force | Out-Null
@@ -3684,15 +3685,13 @@ function Invoke-SplitBurnOnVideo(
         $catMetaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 1
         Push-Location -LiteralPath $splitDir
         try {
-            $catArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', 'concat_list.txt', '-i', $videoPath, '-map', '0:v:0', '-map', '0:a?') + $catMetaArgs + @('-c', 'copy', '-movflags', '+faststart', $outFile)
+            $catArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', 'concat_list.txt', '-i', $videoPath, '-map', '0:v:0', '-map', '0:a?') + $catMetaArgs + @('-c', 'copy', '-movflags', '+faststart', $concatTmp)
             & $FfmpegExe @catArgs 2>$null | Out-Null
             $catExit = $LASTEXITCODE
         } finally { Pop-Location }
 
-        if ($catExit -ne 0 -or -not (Test-Path -LiteralPath $outFile) -or (Get-Item -LiteralPath $outFile).Length -lt 8192) {
-            Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
-            return $false
-        }
+        if ($catExit -ne 0 -or $script:CancelRequested -or -not (Test-ValidVideoOutput $concatTmp)) { return $false }
+        try { [IO.File]::Move($concatTmp, $outFile) } catch { return $false }
 
         if ($choice.KeepAss -and (Test-Path -LiteralPath (Join-Path $splitDir 'merged.ass'))) {
             Copy-Item -LiteralPath (Join-Path $splitDir 'merged.ass') -Destination (Join-Path $outDir "$outBase [$tag].ass") -Force
@@ -3707,6 +3706,7 @@ function Invoke-SplitBurnOnVideo(
         return $true
     } finally {
         Exit-CancelCapture
+        Remove-Item -LiteralPath $concatTmp -Force -ErrorAction SilentlyContinue
         foreach ($pr in $procs) { Stop-ProcessTree $pr }
         Set-TerminalProgressState 0 0 $origTitle
         if (Test-Path -LiteralPath $splitDir) { Remove-Item -LiteralPath $splitDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -3767,7 +3767,6 @@ function Invoke-BurnSubtitleOnVideo(
                 return $true
             }
             if ($script:CancelRequested) {
-                Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
                 Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
                 return $false
             }
@@ -3890,7 +3889,10 @@ function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
         $reaped = $true
         if ($BreakLineBeforeLog) { Clear-InlineProgressLine; $BreakLineBeforeLog = $false }
 
-        $ok = ($job.Proc.ExitCode -eq 0 -and (Test-ValidVideoOutput $job.OutFile))
+        $ok = ($job.Proc.ExitCode -eq 0 -and (Test-ValidVideoOutput $job.TempOutput))
+        if ($ok) {
+            try { [IO.File]::Move($job.TempOutput, $job.OutFile) } catch { $ok = $false }
+        }
         if ($ok) {
             if ($pipe.Choice.KeepAss -and (Test-Path -LiteralPath $job.AssPath)) {
                 Copy-Item -LiteralPath $job.AssPath -Destination (Join-Path $job.OutDir "$($job.OutBase) [$($job.Tag)].ass") -Force
@@ -3904,7 +3906,7 @@ function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
             $pipe.CompletedCount++
             Write-Host "[后台成片完成] $($job.Label) -> $($job.OutFile)" -ForegroundColor Green
         } else {
-            Remove-Item -LiteralPath $job.OutFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $job.TempOutput -Force -ErrorAction SilentlyContinue
             Write-Host "[后台回退] $($job.Label) 后台并行压制未通过，转为 CPU 稳健重压..." -ForegroundColor Yellow
             $fallbackChoice = $pipe.Choice.PSObject.Copy()
             $fallbackChoice.EncoderObj = [PSCustomObject]@{ Id = 'libx264'; IsGpu = $false; Label = 'CPU 软件压制 (libx264)'; Short = 'CPU' }
@@ -4051,6 +4053,7 @@ function Submit-BurnPipelineJob(
         Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction SilentlyContinue
         return
     }
+    $tempOutput = Join-Path $outDir ("_tmp_burn_{0}{1}" -f [guid]::NewGuid().ToString('N'), $outExt)
     $progPath = Join-Path $slotDir 'prog.txt'
     $metaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 0
 
@@ -4059,9 +4062,9 @@ function Submit-BurnPipelineJob(
         $singleW = ($pipe.MaxSlots -gt 1)
         $vArgs   = Get-EncoderFfmpegArgs $pipe.EncoderObj.Id $pipe.Choice.QualityTier -SingleEngineWorker:$singleW
         $preIn   = if ($pipe.EncoderObj.IsGpu) { @('-hwaccel', 'auto') } else { @() }
-        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $audInfo.Args + $metaArgs + @('-movflags', '+faststart', $outFile)
+        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $audInfo.Args + $metaArgs + @('-movflags', '+faststart', $tempOutput)
     } else {
-        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $outFile)
+        $ffArgs  = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'prog.txt', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $tempOutput)
     }
 
     $proc = Start-ManagedProcess $FfmpegExe $ffArgs $slotDir (Join-Path $slotDir 'ff_out.log') (Join-Path $slotDir 'ff_err.log')
@@ -4071,6 +4074,7 @@ function Submit-BurnPipelineJob(
         SourceUrl = $SourceUrl
         VideoPath = $videoPath
         OutFile   = $outFile
+        TempOutput = $tempOutput
         OutDir    = $outDir
         OutBase   = $outBase
         Tag       = $tag
@@ -4122,10 +4126,8 @@ function Stop-BurnPipeline($pipe, [switch]$PreserveRaw) {
     if ($null -eq $pipe) { return }
     foreach ($j in $pipe.ActiveJobs) {
         Stop-ProcessTree $j.Proc
+        if ($j.TempOutput) { Remove-Item -LiteralPath $j.TempOutput -Force -ErrorAction SilentlyContinue }
         if ($PreserveRaw) {
-            if ($j.OutFile -and ($j.OutFile -ne $j.VideoPath) -and (Test-Path -LiteralPath $j.OutFile)) {
-                Remove-Item -LiteralPath $j.OutFile -Force -ErrorAction SilentlyContinue
-            }
             Write-UrlShortcutForMedia -mediaPath $j.VideoPath -sourceUrl $j.SourceUrl -state $pipe.State
         }
         if ($j.SlotDir -and (Test-Path -LiteralPath $j.SlotDir)) { Remove-Item -LiteralPath $j.SlotDir -Recurse -Force -ErrorAction SilentlyContinue }
