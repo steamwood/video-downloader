@@ -8,7 +8,7 @@
 # IMPORTANT: NEVER write anything to PowerShell stdout (no Write-Output / Write-Host)!
 
 $ErrorActionPreference = 'Stop'
-$AppVersion   = 'v1.6.0'
+$AppVersion   = 'v1.6.1'
 $BaseDir      = Split-Path -Parent $MyInvocation.MyCommand.Path
 $GuiScript    = Join-Path $BaseDir 'gui_downloader.ps1'
 $InstanceFile = Join-Path $env:TEMP 'vd_gui_instance.json'

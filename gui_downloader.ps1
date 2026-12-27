@@ -30,7 +30,7 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 
-$AppVersion         = 'v1.6.0'
+$AppVersion         = 'v1.6.1'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
 $FfmpegExe          = Join-Path $BaseDir 'ffmpeg.exe'
@@ -1517,7 +1517,7 @@ $xamlText = @'
           <Image x:Name="AppIconImg" Width="20" Height="20" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
           <TextBlock Text="视频下载器" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
           <Border Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="VerBadge" Text="v1.6.0" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+            <TextBlock x:Name="VerBadge" Text="v1.6.1" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
           </Border>
         </StackPanel>
 

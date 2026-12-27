@@ -2,11 +2,32 @@
 
 本项目所有正式版本均在 [GitHub Releases](https://github.com/steamwood/video-downloader/releases) 保留完整便携压缩包与 Git Tag。
 
-> **如何快速回滚到旧版本？**
-> - **应用内一键回滚**：通过 `[U] -> [6]` 在线升级启动器时，旧版会自动备份为同目录的 `downloader.ps1.bak`，随时可在 `[U] -> [7]` 一键还原。
-> - **手动回滚到任意历史版本**：从 [Releases 页面](https://github.com/steamwood/video-downloader/releases) 下载对应版本的 `.zip`，将其中的 `downloader.ps1` 覆盖到你的程序目录即可（**不会影响已保存的 Cookie、下载目录与组件**）。
+> **如何升级与回滚到旧版本？**
+> - **仅主启动器快速回滚**：通过 `[U] -> [6]` 在线升级主启动器时，旧版会自动备份为同目录的 `downloader.ps1.bak`，可在 `[U] -> [7]` 还原（**注意**：`U -> 6 / 7` 仅覆盖或还原 `downloader.ps1`，不会同步更新/回滚宿主、WPF 窗口与浏览器扩展）。
+> - **完整升级或回滚（`v1.6.x` 推荐方式）**：
+>   - **Windows**：先退出当前任务与 WPF 窗口，从 [Releases 页面](https://github.com/steamwood/video-downloader/releases) 下载对应版本的 `yt-dlp-video-downloader-*.zip` 整包覆盖程序目录（保留你的 `launcher.json`、`yt-dlp.conf`、Cookie 与下载目录），按 **`B -> 1`** 重新编译并注册原生宿主，然后在浏览器中重载扩展。
+>   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；降级回旧版只需执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.0_all.deb`（个人配置 `~/.config/video-downloader/` 与已下载视频均保留不受影响）。
 
 ---
+
+## [v1.6.1] - 2026-12-27
+- **Windows 字幕压制安全与输出保护**：
+  - 全链路硬压/软封、后台边下边压流水线与超长视频双路拼接统一改为同目录临时文件输出 → `ffprobe` 视频流完整性校验 → 不覆盖原子落盘；同名成片冲突时停止覆盖并保留原片，多 P 场景下仅跳过冲突分 P 而不中断其余分 P。
+  - 修复直压回退机制：MP4 无损重封失败时自动升级为 MKV 无损重封（兼容 VP9/AV1/Opus），仍失败则将原始流逐一移出 `%TEMP%` 至目标目录；目标目录不可写时保留状态为失败并在关闭窗口时保全未落盘原始流。
+  - 硬件编码器失败回退改为单任务隔离，单条素材回退 CPU `libx264` 不再永久污染后续队列任务的 GPU 硬件加速缓存。
+- **浏览器伴侣单实例队列与宿主生命周期加固**：
+  - 统一使用 `Local\SteamwoodVideoDownloaderSingleInstance` Mutex 保护实例注册与窗口关闭流程，杜绝自动倒计时关闭临界点吞任务；新增进程启动时间严格校验防止 PID 复用误判，修复快捷启动与倒计时复点同链重载行为；B 站 BV 号判重改为大小写敏感（`-cin`）。
+  - 扩展 `background.js` / `popup.js` 透传标签页 `cookieStoreId`（`storeId`），实现 Firefox 多账户容器与默认区 Cookie 隔离；YouTube 自动同步严格限定于 `youtube.com` 域。
+- **兼容性、选轨语义与安全加固**：
+  - 恢复 `aria2c` 严格 TLS 证书校验（`--check-certificate=true`），并在 Windows CLI 新增 `aria2c` 异常退出自动剥离参数回退 yt-dlp 原生 10M 分块续传。
+  - 修复 PowerShell 5.1 与 PowerShell 7 剪贴板多行 Cookie 导入（`K -> 3`）及自定义选 P 范围边界/溢出校验；统一混流视频叠加显式独立音轨的合并语义，补齐混流纯音频提取（`-x`）与批量选轨弹窗 `BitrateText`。
+  - 全平台统一 `--print-to-file` 空值安全模板（`after_move:[%(filepath|null)j,%(webpage_url|null)j]`）、系统 `socks=` 代理识别与 `--all-proxy` 参数注入防护、`curl.exe` 协议白名单（`-q --proto`）、快捷键 `O`/`C` 含空格路径加引号、`Invoke-ExeFirstLine` 超时保护与注册表卸载归属安全保护。
+- **Linux `.deb` 同步更新至 `video-downloader_1.6.1_all.deb`**：
+  - 同步上述空值输出模板、代理参数安全检查、扩展 `storeId` 隔离与权限/进程组隔离加固；提供通过旧版 `.deb` 执行 `apt install --allow-downgrades` 的完整回滚渠道。
+- **说明与已知边界**：
+  - **全套同步升级提醒**：从 `v1.6.0` 升级至 `v1.6.1` 请替换完整程序包（不要仅覆盖 `downloader.ps1`），Windows 在主界面执行 `B -> 1` 重编并注册宿主后重载双端浏览器扩展。
+  - **字幕翻译口径说明**：终端工作台及未触发 HTTP 429 时的 YouTube 字幕默认拉取 YouTube 平台自带自动翻译（`&tlang=`），其口语/俚语逐词生硬属平台侧限制；仅 Windows 伴侣窗口遇 HTTP 429 时启用本地连句备用译制（来源标注与可选强制连句/自定义 LLM 意译已排入后续版本规划）。
+  - **实测范围**：本版已完成 Windows 11（PowerShell 5.1/7、RTX 5080 NVENC/CPU、Chrome/Firefox 隔离与本机亲测）全面回归验证；Linux `.deb` 已通过构建与校验（实机安装与真实登录账号/自然 429 限流如遇异常可按上述回滚渠道随时退回 `v1.6.0`）。
 
 ## [v1.6.0] - 2026-12-26
 - **新增全浏览器 Manifest V3 伴侣插件（`chrome-extension/` 适配 Chrome / Edge / Brave / Chromium，`firefox-extension/` 适配 Firefox）**：

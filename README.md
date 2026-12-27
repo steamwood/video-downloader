@@ -5,7 +5,7 @@
 
 ---
 
-> **源码审阅分支**　下述安全与错误处理调整尚未发布，旧版安装包不会自动获得这些变更。开发者可查看 [工程审计与复测指南](./AUDIT.md)。只处理自制或获授权的内容，并遵守站点访问限制。
+> **最新正式版 `v1.6.1`**　已同步更新 Windows 便携包与 Linux `.deb` 安装包，完整变更与升级/回滚指引见 [CHANGELOG.md](./CHANGELOG.md)（工程复验记录见 [AUDIT.md](./AUDIT.md)）。请仅处理自制或获授权的内容，并遵守站点访问限制。
 
 ## 目录导航
 
@@ -80,8 +80,8 @@
 从 **`v1.6.0`** 开始，压缩包内同时提供 **Chromium 系（Chrome / Edge / Brave / Chromium）** 扩展（`chrome-extension\`）与 **Firefox 火狐** 专用扩展（`firefox-extension\`）：
 
 - **告别碍眼悬浮窗，100% 原生设计语言融入**：在 **YouTube**（36×36 细线圆标）与 **B 站**（普通投稿页、播放列表及带「一起看」的新版番剧/影视页，自动对齐原生图标色彩、尺寸与基线）直接融入播放器下方工具栏；同时支持**浏览器右上角插件图标弹窗**与**网页/链接右键菜单**（全站 1000+ 站点可用），全面适配深色 / 浅色网页主题。
-- **原生宿主 + 谷歌 Material Design 3 极简独立窗口（含独立队列）**：通过浏览器官方 **Native Messaging**（Windows 自动从开源 `native_host.cs` 编译为 23 KB 原生 `native_host.exe`，响应时间取决于本机和窗口状态）直连本地，**零黑框闪现**；内置**独立下载与处理队列**，前一个视频下载/压制时点击新视频不会打断原任务，可无缝排队或置顶；默认极简收起态、高级抽屉支持挑画质/纯视频/纯音频、多 P 选集自动分级兜底、**默认主中副英（或日）零重叠双语字幕 GPU 一步直压**（实时压制进度条与剩余时间），**默认全部成功且无字幕警告后倒计时 3 秒关闭，追加任务可中止倒计时**（传统启动器体验完全不变）。
-- **字幕翻译**：机翻字幕不可用时，Windows 伴侣窗口可能尝试基于可用原声字幕进行外部翻译，结果取决于站点和翻译服务的可用性。
+- **原生宿主 + 谷歌 Material Design 3 极简独立窗口（含独立队列）**：通过浏览器官方 **Native Messaging**（Windows 自动从开源 `native_host.cs` 编译为原生 `native_host.exe`，响应时间取决于本机和窗口状态）直连本地，**零黑框闪现**；内置**独立下载与处理队列**，前一个视频下载/压制时点击新视频不会打断原任务，可无缝排队或置顶；默认极简收起态、高级抽屉支持挑画质/纯视频/纯音频、多 P 选集自动分级兜底、**默认主中副英（或日）零重叠双语字幕 GPU 一步直压**（实时压制进度条与剩余时间），**默认全部成功且无字幕警告后倒计时 3 秒关闭，追加任务可中止倒计时**（传统启动器体验完全不变）。
+- **字幕翻译说明**：终端工作台与未触发限流时默认拉取平台自带自动翻译字幕（如 YouTube `&tlang=`，口语/俚语可能较生硬）；仅当 Windows 伴侣窗口遇 YouTube 字幕 HTTP 429 频控时，才自动尝试基于可用原声字幕做本地连句并调用外部翻译服务，结果取决于站点和翻译服务可用性。
 - **实时同步当前站点登录态 Cookie**：点击下载时自动提取当前网页登录态 Cookie 并原子更新到主目录（`bilibili_cookies.txt` / `youtube_cookies.txt`）；未登录/游客页面绝不覆盖已保存的大会员 Cookie！
 
 ### 3 步安装启用（无需管理员权限）
@@ -98,7 +98,7 @@
 - 首次部署会下载四组组件。归档与加速菜单 S 中可切换 aria2c，默认通用直链最多 8 路，B 站最多 4 路，YouTube 用原生分块。实际连接数由文件大小、代理和服务器决定。A 只切换 yt-dlp 自动更新，其他组件仍会定期检测。
 - 直链可能缺少编码信息。工作台的「保留视频内嵌音轨（如有）」会保留混合流原声，取消音轨选择仍可下载无声画面。同名字幕成片会停止覆盖，请先改名或移走已有文件。
 - 关闭下载窗口后，在启动器选 B → 6 撤销指向本目录的浏览器关联，再从浏览器移除扩展，退出启动器。先移走要保留的下载、配置和账号文件，再移除快捷方式及便携目录。默认 Downloads 就在程序目录内。移动安装位置后用 B → 1 重新关联。
-- 开发分支请整体更新源码并重新关联。U → 6 和 U → 7 只处理 downloader.ps1，不会同步更新扩展、宿主和 WPF 脚本。
+- **升级与回滚提醒**：跨版本更新（如 `v1.6.0 → v1.6.1`）请整包替换程序文件（保留你的配置、Cookie 与下载目录），随后按 `B → 1` 重新编译注册宿主并重载浏览器扩展。`U → 6` 和 `U → 7` 仅处理主启动器 `downloader.ps1`，不会同步更新或回滚扩展、宿主与 WPF 窗口。
 
 ## 四、解锁 B 站 1080P60 / 4K / 大会员画质
 
@@ -166,14 +166,14 @@ B 站不登录账号通常会被限制在 480P / 720P。在主界面输入 **`K`
 
 ### Linux（Debian / Ubuntu）一键安装
 
-从 [Releases 页面](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.0_all.deb` 后执行：
+从 [Releases 页面](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.1_all.deb` 后执行：
 
 ```bash
-sudo apt update && sudo apt install ./video-downloader_1.6.0_all.deb
+sudo apt update && sudo apt install ./video-downloader_1.6.1_all.deb
 video-downloader
 ```
 
-详细说明见 [linux/README_LINUX.md](./linux/README_LINUX.md)。
+> 如需回滚到上一版本，保留或下载旧版 `.deb` 后执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.0_all.deb`（个人配置与已下载视频不受影响）。详细说明见 [linux/README_LINUX.md](./linux/README_LINUX.md)。
 
 ## 免责声明与开源协议
 
