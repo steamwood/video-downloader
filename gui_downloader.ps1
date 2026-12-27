@@ -320,7 +320,14 @@ function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') 
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $fp = $line.Trim(); $su = $fallbackUrl
         $sepIdx = $line.IndexOf('@@URL@@')
-        if ($sepIdx -ge 0) {
+        if ($line.StartsWith('[')) {
+            try {
+                $pair = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                if ($pair.Count -ne 2) { continue }
+                $fp = [string]$pair[0]
+                if (Test-WebUrl $pair[1]) { $su = [string]$pair[1] }
+            } catch { continue }
+        } elseif ($sepIdx -ge 0) {
             $fp = $line.Substring(0, $sepIdx).Trim()
             $uCand = $line.Substring($sepIdx + 7).Trim()
             if (-not [string]::IsNullOrWhiteSpace($uCand) -and $uCand -ne 'NA') { $su = $uCand }
@@ -338,10 +345,15 @@ function Get-AudioCodecName([string]$videoPath) {
 }
 
 function Strip-AudioTrackIfPresent([string]$mediaPath) {
-    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-Path -LiteralPath $mediaPath)) { return }
-    if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return }
-    $aud = Get-AudioCodecName $mediaPath
-    if ([string]::IsNullOrEmpty($aud)) { return }
+    if (-not $mediaPath -or -not (Test-Path -LiteralPath $mediaPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return $false }
+    $probeArgs = @('-v','error','-show_entries','stream=codec_type','-of','csv=p=0','-select_streams')
+    $audio = Invoke-ExeFirstLine $FfprobeExe ($probeArgs + @('a:0',$mediaPath))
+    if ($audio.ExitCode -ne 0) { return $false }
+    if (-not $audio.FirstLine) {
+        $video = Invoke-ExeFirstLine $FfprobeExe ($probeArgs + @('V:0',$mediaPath))
+        return ($video.ExitCode -eq 0 -and $video.FirstLine -eq 'video')
+    }
     $dir = Split-Path -Parent $mediaPath
     $ext = [System.IO.Path]::GetExtension($mediaPath)
     $tmpOut = Join-Path $dir ("_noaud_{0}_{1}{2}" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 6), $ext)
@@ -350,14 +362,21 @@ function Strip-AudioTrackIfPresent([string]$mediaPath) {
     $ffArgs += $tmpOut
     $r = Invoke-ExeFirstLine $FfmpegExe $ffArgs 120000
     if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 0) {
-        Move-Item -LiteralPath $tmpOut -Destination $mediaPath -Force
-    } elseif (Test-Path -LiteralPath $tmpOut) {
-        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+        try {
+            $video = Invoke-ExeFirstLine $FfprobeExe ($probeArgs + @('V:0',$tmpOut))
+            if ($video.ExitCode -ne 0 -or $video.FirstLine -ne 'video') { return $false }
+            [IO.File]::Replace($tmpOut, $mediaPath, [NullString]::Value)
+            return $true
+        } catch { return $false }
+        finally { Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue }
     }
+    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+    return $false
 }
 
 # ---- Format & Subtitle Parsers ----
 function Get-VideoCodecShort([string]$vcodec) {
+    if ($vcodec -eq 'unknown') { return '编码待确认' }
     $v = ([string]$vcodec).ToLowerInvariant()
     if ($v -like 'avc1*' -or $v -like 'h264*')                      { return 'H.264' }
     if ($v -like 'hev1*' -or $v -like 'hvc1*' -or $v -like 'hevc*') { return 'H.265' }
@@ -367,6 +386,7 @@ function Get-VideoCodecShort([string]$vcodec) {
 }
 
 function Get-AudioCodecShort([string]$acodec, [string]$ext) {
+    if ($acodec -eq 'unknown') { return '编码待确认' }
     $a = ([string]$acodec).ToLowerInvariant()
     if ($a -like 'flac*')                        { return 'FLAC 无损' }
     if ($a -like 'ec-3*' -or $a -like 'ac-3*')   { return '杜比全景声' }
@@ -393,9 +413,12 @@ function Parse-MediaFormats($infoJson) {
     $audioItems = [System.Collections.Generic.List[object]]::new()
     foreach ($f in $infoJson.formats) {
         $ext = [string]$f.ext
-        $vc = if ($f.vcodec) { [string]$f.vcodec } else { 'none' }
-        $ac = if ($f.acodec) { [string]$f.acodec } else { 'none' }
-        if ($ext -eq 'mhtml' -or ($vc -eq 'none' -and $ac -eq 'none')) { continue }
+        $vc = if ($f.vcodec) { [string]$f.vcodec } else { 'unknown' }
+        $ac = if ($f.acodec) { [string]$f.acodec } else { 'unknown' }
+        # yt-dlp direct links can omit both codecs. Only 'none' rules out a stream.
+        if ($ext -in @('mhtml','jpg','jpeg','png','webp','gif','vtt','srt')) { continue }
+        if ($vc -eq 'unknown' -and $ext -in @('mp3','m4a','aac','flac','opus','ogg','wav','weba')) { $vc = 'none' }
+        if ($vc -eq 'none' -and $ac -eq 'none') { continue }
         $sz = if ($f.filesize) { [double]$f.filesize } elseif ($f.filesize_approx) { [double]$f.filesize_approx } else { 0 }
         $tbr = if ($f.tbr) { [double]$f.tbr } elseif ($f.vbr) { [double]$f.vbr } elseif ($f.abr) { [double]$f.abr } else { 0 }
         $fps = if ($f.fps) { [int][Math]::Round([double]$f.fps) } else { 0 }
@@ -577,18 +600,29 @@ function Read-DirectBurnStreams([string]$recordFile, [string]$fallbackUrl, [stri
     $rawVid = ''; $rawAud = ''; $srcUrl = $fallbackUrl; $title = $fallbackTitle; $vidId = ''
     foreach ($line in (Get-Content -LiteralPath $recordFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        if ($line -match '^(.*?)@@VC@@(.*?)@@AC@@(.*?)@@URL@@(.*?)@@TITLE@@(.*?)@@ID@@(.*)$') {
+        if ($line.StartsWith('[')) {
+            try {
+                $row = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                if ($row.Count -ne 6) { continue }
+                $fp, $vc, $ac, $u, $ti, $id = $row
+            } catch { continue }
+        } elseif ($line -match '^(.*?)@@VC@@(.*?)@@AC@@(.*?)@@URL@@(.*?)@@TITLE@@(.*?)@@ID@@(.*)$') {
             $fp = $Matches[1].Trim(); $vc = $Matches[2].Trim(); $ac = $Matches[3].Trim()
             $u  = $Matches[4].Trim(); $ti = $Matches[5].Trim(); $id = $Matches[6].Trim()
-            if (-not (Test-Path -LiteralPath $fp)) { continue }
-            if (-not [string]::IsNullOrWhiteSpace($u) -and $u -ne 'NA')   { $srcUrl = $u }
-            if (-not [string]::IsNullOrWhiteSpace($ti) -and $ti -ne 'NA') { $title = $ti }
-            if (-not [string]::IsNullOrWhiteSpace($id) -and $id -ne 'NA') { $vidId = $id }
-            if ($vc -and $vc -ne 'none' -and $vc -ne 'NA') {
-                if ([string]::IsNullOrEmpty($rawVid)) { $rawVid = $fp }
-            } elseif ($ac -and $ac -ne 'none' -and $ac -ne 'NA') {
-                if ([string]::IsNullOrEmpty($rawAud)) { $rawAud = $fp }
-            }
+        } else { continue }
+        if (-not (Test-Path -LiteralPath $fp)) { continue }
+        if (-not [string]::IsNullOrWhiteSpace($u) -and $u -ne 'NA')   { $srcUrl = $u }
+        if (-not [string]::IsNullOrWhiteSpace($ti) -and $ti -ne 'NA') { $title = $ti }
+        if (-not [string]::IsNullOrWhiteSpace($id) -and $id -ne 'NA') { $vidId = $id }
+        if (-not $vc -or $vc -eq 'NA') {
+            $probe = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','V:0','-show_entries','stream=codec_type','-of','csv=p=0',$fp)
+            if ($probe.FirstLine -eq 'video') { $vc = 'unknown' }
+            elseif ($probe.ExitCode -eq 0) { $ac = 'unknown' }
+        }
+        if ($vc -and $vc -ne 'none' -and $vc -ne 'NA') {
+            if ([string]::IsNullOrEmpty($rawVid)) { $rawVid = $fp }
+        } elseif ($ac -and $ac -ne 'none' -and $ac -ne 'NA') {
+            if ([string]::IsNullOrEmpty($rawAud)) { $rawAud = $fp }
         }
     }
     if ([string]::IsNullOrEmpty($rawVid)) { return $null }
@@ -814,6 +848,8 @@ function Build-MergedAssFile([string]$primarySrt, [string]$secondarySrt, [string
 function Select-BestEncoderArgs($cfg) {
     $pref = if ($cfg -and $cfg.PreferredEncoder) { $cfg.PreferredEncoder } else { '' }
     $probeBase = @('-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.1', '-frames:v', '2')
+    $cpu = [PSCustomObject]@{ Id = 'libx264'; Label = 'CPU libx264'; Args = @('-c:v','libx264','-preset','fast','-crf','19','-pix_fmt','yuv420p') }
+    if ($pref -eq 'libx264') { return $cpu }
     $map = @{
         'hevc_nvenc_dual' = @{ Label = '双芯 NVENC H.265'; Args = @('-c:v','hevc_nvenc','-preset','p2','-split_encode_mode','forced','-rc','vbr','-cq','23','-b:v','0','-tag:v','hvc1','-pix_fmt','yuv420p') }
         'hevc_nvenc'      = @{ Label = 'NVENC H.265';     Args = @('-c:v','hevc_nvenc','-preset','p2','-rc','vbr','-cq','23','-b:v','0','-tag:v','hvc1','-pix_fmt','yuv420p') }
@@ -830,7 +866,7 @@ function Select-BestEncoderArgs($cfg) {
         $r = Invoke-ExeFirstLine $FfmpegExe @($probeBase + $entry.Args + @('-f','null','-'))
         if ($r.ExitCode -eq 0) { return [PSCustomObject]@{ Id = $id; Label = $entry.Label; Args = $entry.Args } }
     }
-    return [PSCustomObject]@{ Id = 'libx264'; Label = 'CPU libx264'; Args = @('-c:v','libx264','-preset','fast','-crf','19','-pix_fmt','yuv420p') }
+    return $cpu
 }
 
 function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCookieFile, [bool]$cookieSynced, [string]$taskWorkDir, [bool]$forceNative = $false) {
@@ -1840,9 +1876,14 @@ function Update-InstanceRegistryFile {
         }
         $tmpI = "$InstanceFile.$PID.tmp"
         [System.IO.File]::WriteAllText($tmpI, ($instObj | ConvertTo-Json -Compress), $utf8NoBom)
-        [System.IO.File]::Copy($tmpI, $InstanceFile, $true)
-        Remove-Item -LiteralPath $tmpI -Force -ErrorAction SilentlyContinue
-    } catch {}
+        if (Test-Path -LiteralPath $InstanceFile) {
+            [IO.File]::Replace($tmpI, $InstanceFile, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tmpI, $InstanceFile)
+        }
+    } catch {} finally {
+        if ($tmpI) { Remove-Item -LiteralPath $tmpI -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Apply-AppTheme([bool]$dark) {
@@ -2752,6 +2793,7 @@ function Enqueue-CurrentDraft {
 }
 
 function Enqueue-QuickJob($jobObj) {
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     $m = $jobObj.mode
     $plan = [PSCustomObject]@{
         SelMode       = $m
@@ -2832,7 +2874,7 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
         if (Test-Path -LiteralPath $task.DlRecFile) { Remove-Item -LiteralPath $task.DlRecFile -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $task.DlLogOut)  { Remove-Item -LiteralPath $task.DlLogOut  -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $task.DlLogErr)  { Remove-Item -LiteralPath $task.DlLogErr  -Force -ErrorAction SilentlyContinue }
-        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:%(filepath)s@@VC@@%(vcodec)s@@AC@@%(acodec)s@@URL@@%(webpage_url)s@@TITLE@@%(title)s@@ID@@%(id)s'); $ytArgs.Add($task.DlRecFile)
+        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:[%(filepath)j,%(vcodec|null)j,%(acodec|null)j,%(webpage_url|null)j,%(title|null)j,%(id|null)j]'); $ytArgs.Add($task.DlRecFile)
         $ytArgs.Add($task.Url)
     } else {
         $ytArgs.Add('--embed-thumbnail')
@@ -2890,7 +2932,7 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
         if (Test-Path -LiteralPath $task.DlRecFile) { Remove-Item -LiteralPath $task.DlRecFile -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $task.DlLogOut)  { Remove-Item -LiteralPath $task.DlLogOut  -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $task.DlLogErr)  { Remove-Item -LiteralPath $task.DlLogErr  -Force -ErrorAction SilentlyContinue }
-        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:%(filepath)s@@URL@@%(webpage_url)s'); $ytArgs.Add($task.DlRecFile)
+        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:[%(filepath)j,%(webpage_url)j]'); $ytArgs.Add($task.DlRecFile)
         $ytArgs.Add($task.Url)
     }
 
@@ -2992,6 +3034,9 @@ function Save-RawDirectEntryWithoutBurn($task, $entry) {
     # Losslessly remux raw video + raw audio straight into final MP4!
     if ($entry.IsDirectRaw) {
         $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase).mp4"
+        if (Test-Path -LiteralPath $outMp4) {
+            $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mp4"
+        }
         $ffArgs = [System.Collections.Generic.List[string]]::new()
         $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
         $ffArgs.Add('-i'); $ffArgs.Add($entry.FilePath)
@@ -3270,6 +3315,8 @@ function Begin-NextBurnEntryForTask($task) {
         return
     }
     $entry = $task.BurnQueue.Dequeue()
+    # Never let cancellation of a later episode delete a completed output.
+    $task.BurnOutPath = ''
     $task.BurnCurrent       = $entry
     $task.PriSrtPath        = ''
     $task.SecSrtPath        = ''
@@ -3328,6 +3375,15 @@ function Start-TaskFfmpegBurn($task) {
     $subTag = if (-not [string]::IsNullOrWhiteSpace($task.SecSrtPath)) { '[双语字幕]' } else { '[字幕]' }
     $outExt = if ($plan.HardBurn) { '.mp4' } else { '.mkv' }
     $outPath = Join-Path $dir "$base $subTag$outExt"
+    if ((Test-Path -LiteralPath $outPath) -and $task.BurnOutPath -ne $outPath) {
+        $task.Status = 'error'
+        $task.ErrorMsg = "已存在同名字幕成片，请先改名或移走：$outPath"
+        Save-RawDirectEntryWithoutBurn $task $entry
+        $script:App.ActiveTask = $null
+        $script:App.QueueUiDirty = $true
+        Pump-TaskQueue
+        return
+    }
     $task.BurnOutPath  = $outPath
     $progName          = "ffprog_$tag.txt"
     $task.BurnProgFile = Join-Path $task.SubDir $progName
@@ -3397,7 +3453,7 @@ function Stop-TaskById([int]$tid) {
     if ($null -eq $t -or $t.Id -ne $tid) { return }
     if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc; $script:App.ActiveProc = $null }
     # Other jobs can write to the same folder. Keep partial files for resume.
-    if ($t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
+    if ($t.Status -eq 'burning' -and $t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
         Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
     $t.Status   = 'cancelled'
@@ -3487,14 +3543,19 @@ function Poll-InboxFiles {
     foreach ($f in $files) {
         if ($f.Name -notmatch '^\d+_[a-f0-9]{8}\.json$') { continue }
         try {
-            $raw = [System.IO.File]::ReadAllText($f.FullName, $utf8NoBom) | ConvertFrom-Json
-            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            try { $json = [IO.File]::ReadAllText($f.FullName, $utf8NoBom) }
+            catch [IO.IOException] { continue } # locked by writer or antivirus, retry next tick
+            $raw = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
             if ($raw -and $raw.url) {
                 $nj = Normalize-IncomingJob $raw
                 if ($nj) { Receive-IncomingInboxJob $nj }
             }
+        } catch [IO.IOException] {
+            continue
         } catch {
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            Write-Warning "无法载入队列任务 $($f.Name)：$($_.Exception.Message)"
         }
     }
 }
@@ -3583,9 +3644,26 @@ $script:App.PollTimer.Add_Tick({
                 }
 
                 $entries = @(Read-DownloadedEntries -recordFile $t.DlRecFile -fallbackUrl $t.Url)
-                if ($plan.IsVideoOnly -and $entries.Count -gt 0) {
+                if (-not $entries.Count) {
+                    $t.Status = 'error'
+                    $t.ErrorMsg = '未能定位下载成片，请检查下载目录及配置。'
+                    $script:App.ActiveTask = $null
+                    $script:App.QueueUiDirty = $true
+                    Pump-TaskQueue
+                    return
+                }
+                if ($plan.IsVideoOnly) {
                     $t.Stage = '正在校验纯视频流（无损剥离音轨）...'
-                    foreach ($e in $entries) { Strip-AudioTrackIfPresent $e.FilePath }
+                    foreach ($e in $entries) {
+                        if (-not (Strip-AudioTrackIfPresent $e.FilePath)) {
+                            $t.Status = 'error'
+                            $t.ErrorMsg = '无法校验或去除音轨，请检查 FFmpeg 和输出目录。'
+                            $script:App.ActiveTask = $null
+                            $script:App.QueueUiDirty = $true
+                            Pump-TaskQueue
+                            return
+                        }
+                    }
                 }
 
                 if ($plan.WantSub -and $entries.Count -gt 0) {
@@ -3727,6 +3805,11 @@ $script:App.PollTimer.Add_Tick({
                     $t.SavedFiles.Add($t.BurnOutPath)
                     Begin-NextBurnEntryForTask $t
                 } else {
+                    if ($plan.HardBurn -and $script:App.CachedEncoder.Id -ne 'libx264') {
+                        $script:App.CachedEncoder = Select-BestEncoderArgs @{ PreferredEncoder = 'libx264' }
+                        Start-TaskFfmpegBurn $t
+                        return
+                    }
                     $errTail = (Read-SharedTextTail $t.BurnErrFile 2048).Trim()
                     $t.Status   = 'error'
                     $t.ErrorMsg = "字幕压制失败（原视频已保留）：$(if ($errTail) { $errTail } else { "FFmpeg 退出码 $rc" })"

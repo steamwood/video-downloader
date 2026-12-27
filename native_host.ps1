@@ -55,8 +55,15 @@ public static class VdNativeWin32 {
         si.wShowWindow = 0;      // SW_HIDE
         PROCESS_INFORMATION pi;
         string cmdLine = "\"" + exePath + "\" " + args;
-        // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200), bInheritHandles = false!
-        bool ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, 0x08000200, IntPtr.Zero, workDir, ref si, out pi);
+        // Firefox closes its Native Messaging job after a one-shot reply.
+        // Keep the user's independent WPF window alive after that reply.
+        const uint hiddenGroup = 0x08000200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        const uint independent = 0x01000000; // CREATE_BREAKAWAY_FROM_JOB
+        bool ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+            hiddenGroup | independent, IntPtr.Zero, workDir, ref si, out pi);
+        if (!ok && Marshal.GetLastWin32Error() == 5) // job disallows breakaway
+            ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+                hiddenGroup, IntPtr.Zero, workDir, ref si, out pi);
         if (!ok) return 0;
         int pid = pi.dwProcessId;
         CloseHandle(pi.hThread);
@@ -132,15 +139,16 @@ function Write-FileAtomicUtf8NoBom([string]$destPath, [string]$content) {
         [void](New-Item -ItemType Directory -Path $dir -Force)
     }
     $tmp = Join-Path $dir ("_tmp_nm_{0}_{1}.tmp" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 8))
-    [System.IO.File]::WriteAllText($tmp, $content, $utf8NoBom)
-    if (Test-Path -LiteralPath $destPath) {
-        try {
-            [System.IO.File]::Replace($tmp, $destPath, $null)
-            return
-        } catch {}
+    try {
+        [IO.File]::WriteAllText($tmp, $content, $utf8NoBom)
+        if (Test-Path -LiteralPath $destPath) {
+            [IO.File]::Replace($tmp, $destPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tmp, $destPath)
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     }
-    [System.IO.File]::Copy($tmp, $destPath, $true)
-    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 }
 
 function Read-ExistingInstance {

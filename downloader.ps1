@@ -236,7 +236,14 @@ function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') 
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $fp = $line.Trim(); $su = $fallbackUrl
         $sepIdx = $line.IndexOf('@@URL@@')
-        if ($sepIdx -ge 0) {
+        if ($line.StartsWith('[')) {
+            try {
+                $pair = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                if ($pair.Count -ne 2) { continue }
+                $fp = [string]$pair[0]
+                if (Test-WebUrl $pair[1]) { $su = [string]$pair[1] }
+            } catch { continue }
+        } elseif ($sepIdx -ge 0) {
             $fp = $line.Substring(0, $sepIdx).Trim()
             $uCand = $line.Substring($sepIdx + 7).Trim()
             if (-not [string]::IsNullOrWhiteSpace($uCand) -and $uCand -ne 'NA') { $su = $uCand }
@@ -258,30 +265,45 @@ function Write-UrlShortcutsFromRecord([string]$recordFile, [string]$fallbackUrl,
 $VideoOnlyTitle = [string[]]@('--replace-in-metadata', 'title', '\Z', ' [VideoOnly]')
 
 function Strip-AudioTrackIfPresent([string]$mediaPath) {
-    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-Path -LiteralPath $mediaPath)) { return }
-    if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return }
-    $aud = Get-AudioCodecName $mediaPath
-    if ([string]::IsNullOrEmpty($aud)) { return }
+    if (-not $mediaPath -or -not (Test-Path -LiteralPath $mediaPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $FfprobeExe) -or -not (Test-Path -LiteralPath $FfmpegExe)) { return $false }
+    $probeArgs = @('-v','error','-show_entries','stream=codec_type','-of','csv=p=0','-select_streams')
+    $audio = Invoke-ExeFirstLine $FfprobeExe ($probeArgs + @('a:0',$mediaPath))
+    if ($audio.ExitCode -ne 0) { return $false }
+    if (-not $audio.FirstLine) {
+        $video = Invoke-ExeFirstLine $FfprobeExe ($probeArgs + @('V:0',$mediaPath))
+        return ($video.ExitCode -eq 0 -and $video.FirstLine -eq 'video')
+    }
     $dir = Split-Path -Parent $mediaPath
     $ext = [System.IO.Path]::GetExtension($mediaPath)
     $tmpOut = Join-Path $dir ("_noaud_{0}_{1}{2}" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 6), $ext)
-    Write-Host "  [纯视频处理] 检测到原流含音轨 ($aud)，正在无损剥离音轨..." -ForegroundColor DarkCyan
+    Write-Host "  [纯视频处理] 检测到原流含音轨，正在无损剥离音轨..." -ForegroundColor DarkCyan
     $ffArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-i', $mediaPath, '-map', '0:v:0', '-c:v', 'copy', '-an', '-map_metadata', '0')
     if ($ext -ieq '.mp4') { $ffArgs += @('-movflags', '+faststart') }
     $ffArgs += $tmpOut
     & $FfmpegExe @ffArgs 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 0) {
-        Move-Item -LiteralPath $tmpOut -Destination $mediaPath -Force
-        Write-Host "  [纯视频完成] 已无损剥离音轨（仅保留视频画面）。" -ForegroundColor Green
-    } else {
-        if (Test-Path -LiteralPath $tmpOut) { Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue }
+        try {
+            $video = Invoke-ExeFirstLine $FfprobeExe ($probeArgs + @('V:0',$tmpOut))
+            if ($video.ExitCode -ne 0 -or $video.FirstLine -ne 'video') { return $false }
+            [IO.File]::Replace($tmpOut, $mediaPath, [NullString]::Value)
+            Write-Host "  [纯视频完成] 已无损剥离音轨（仅保留视频画面）。" -ForegroundColor Green
+            return $true
+        } catch { return $false }
+        finally { Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue }
     }
+    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+    return $false
 }
 
 function Strip-AudioTracksFromRecord([string]$recordFile, [string]$fallbackUrl = '') {
-    foreach ($entry in @(Read-DownloadedEntries $recordFile $fallbackUrl)) {
-        Strip-AudioTrackIfPresent $entry.FilePath
+    $entries = @(Read-DownloadedEntries $recordFile $fallbackUrl)
+    $ok = ($entries.Count -gt 0)
+    foreach ($entry in $entries) {
+        if (-not (Strip-AudioTrackIfPresent $entry.FilePath)) { $ok = $false }
     }
+    if (-not $ok) { Write-Host '[失败] 无法校验或去除音轨，请检查 FFmpeg 和输出目录。' -ForegroundColor Red }
+    return $ok
 }
 
 function Test-RemoteVersionNewer([string]$remoteVer, [string]$localVer) {
@@ -392,7 +414,8 @@ function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs) {
                     break
                 }
             }
-            if ($ec -eq 0 -and -not [string]::IsNullOrEmpty($first)) {
+            # csc and ffprobe can legitimately succeed without output.
+            if ($ec -eq 0) {
                 return [PSCustomObject]@{ ExitCode = 0; FirstLine = $first; ErrorText = '' }
             }
             if ($attempt -eq 0) { Start-Sleep -Milliseconds 350; continue }
@@ -1293,6 +1316,7 @@ function Show-CookieManager($state) {
 # ============================================================================
 function Get-VideoCodecInfo([string]$vcodec) {
     if ([string]::IsNullOrWhiteSpace($vcodec) -or $vcodec -eq 'none') { return @{ Family = 'none'; Short = '无视频'; Desc = '纯音频' } }
+    if ($vcodec -eq 'unknown') { return @{ Family = 'unknown'; Short = '未知'; Desc = '编码待确认' } }
     $v = $vcodec.ToLowerInvariant()
     if ($v -like 'avc1*' -or $v -like 'h264*')                              { return @{ Family = 'H264'; Short = 'H.264'; Desc = 'H.264 (兼容性最好，全设备/剪辑软件通吃)' } }
     if ($v -like 'hev1*' -or $v -like 'hvc1*' -or $v -like 'hevc*' -or $v -like 'h265*') { return @{ Family = 'H265'; Short = 'H.265'; Desc = 'H.265 (画质高、体积省一半，主流播放器支持)' } }
@@ -1304,6 +1328,7 @@ function Get-VideoCodecInfo([string]$vcodec) {
 
 function Get-AudioCodecInfo([string]$acodec, [string]$ext) {
     if ([string]::IsNullOrWhiteSpace($acodec) -or $acodec -eq 'none') { return @{ Short = '无音频'; Desc = '纯视频流' } }
+    if ($acodec -eq 'unknown') { return @{ Short = '未知'; Desc = '编码待确认' } }
     $a = $acodec.ToLowerInvariant()
     if ($a -like 'flac*')                              { return @{ Short = 'FLAC';   Desc = 'FLAC 无损音质 (收藏首选)' } }
     if ($a -like 'ec-3*' -or $a -like 'ac-3*' -or $a -like 'eac3*') { return @{ Short = 'Dolby';  Desc = '杜比全景声 / 多声道环绕音' } }
@@ -1339,9 +1364,12 @@ function Parse-MediaFormats($infoJson) {
 
     foreach ($f in $infoJson.formats) {
         $ext    = [string]$f.ext
-        $vcodec = if ($f.vcodec) { [string]$f.vcodec } else { 'none' }
-        $acodec = if ($f.acodec) { [string]$f.acodec } else { 'none' }
-        if ($ext -eq 'mhtml' -or ($vcodec -eq 'none' -and $acodec -eq 'none')) { continue }
+        $vcodec = if ($f.vcodec) { [string]$f.vcodec } else { 'unknown' }
+        $acodec = if ($f.acodec) { [string]$f.acodec } else { 'unknown' }
+        # yt-dlp direct links can omit both codecs. Only 'none' rules out a stream.
+        if ($ext -in @('mhtml','jpg','jpeg','png','webp','gif','vtt','srt')) { continue }
+        if ($vcodec -eq 'unknown' -and $ext -in @('mp3','m4a','aac','flac','opus','ogg','wav','weba')) { $vcodec = 'none' }
+        if ($vcodec -eq 'none' -and $acodec -eq 'none') { continue }
 
         $sizeBytes = if ($f.filesize) { [double]$f.filesize } elseif ($f.filesize_approx) { [double]$f.filesize_approx } else { 0 }
         $vbr = if ($f.vbr) { [double]$f.vbr } elseif ($f.tbr -and $acodec -eq 'none') { [double]$f.tbr } else { 0 }
@@ -1355,7 +1383,7 @@ function Parse-MediaFormats($infoJson) {
             $res = Get-ResolutionLabel $f.width $f.height
             $vc  = Get-VideoCodecInfo $vcodec
             $hasAudio = ($acodec -ne 'none')
-            $desc = if ($hasAudio) { "$($vc.Desc) [已含音频]" } else { $vc.Desc }
+            $desc = if ($acodec -eq 'unknown') { "$($vc.Desc) [音轨待确认]" } elseif ($hasAudio) { "$($vc.Desc) [已含音频]" } else { $vc.Desc }
             if ($isHls) { $desc = "$desc [HLS分片·较慢]" }
             $videoItems.Add([PSCustomObject]@{
                 FormatId     = [string]$f.format_id
@@ -1392,6 +1420,18 @@ function Parse-MediaFormats($infoJson) {
                 SizeBytes   = $sizeBytes
                 SizeText    = Format-FileSize $sizeBytes
                 Lang        = if ($f.language) { [string]$f.language } else { '' }
+            })
+        }
+    }
+
+    # With muxed-only formats an empty audio grid would silently select video-only.
+    if (-not $audioItems.Count) {
+        $mux = $videoItems | Where-Object HasAudio | Sort-Object QualityRank,BitrateKbps -Descending | Select-Object -First 1
+        if ($mux) {
+            $audioItems.Add([PSCustomObject]@{
+                FormatId = $mux.FormatId; Ext = $mux.Ext; IsHls = $mux.IsHls
+                CodecShort = '内嵌'; CodecDesc = '保留视频内嵌音轨（如有）'; CodecRaw = 'embedded'
+                BitrateKbps = 0; SizeBytes = 0; SizeText = '-'; Lang = ''
             })
         }
     }
@@ -2787,6 +2827,7 @@ function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$pref
         $dl.Add('--no-playlist')
     }
     $dl.AddRange([string[]]@('--skip-download', '--no-embed-thumbnail', '--no-write-thumbnail'))
+    $prefix += '_' + [guid]::NewGuid().ToString('N')
     if ($track.Source -eq 'official') { $dl.Add('--write-subs') } else { $dl.Add('--write-auto-subs') }
     $dl.AddRange([string[]]@('--sub-langs', $track.Code, '--convert-subs', 'srt', '-P', "home:$workDir", '-P', "subtitle:$workDir", '-o', "$prefix.%(ext)s", $url))
     & $YtDlpExe @dl 2>&1 | ForEach-Object {
@@ -2795,6 +2836,7 @@ function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$pref
         elseif ($l -match '^WARNING:')    { Write-Host $l -ForegroundColor Yellow }
         elseif ($l -match 'Downloading subtitles:|Writing video subtitles') { Write-Host $l -ForegroundColor DarkGray }
     }
+    if ($LASTEXITCODE -ne 0) { return $null }
     $found = Get-ChildItem -LiteralPath $workDir -Filter "$prefix*.srt" -File -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { return $found.FullName }
     return $null
@@ -3605,6 +3647,10 @@ function Invoke-BurnSubtitleOnVideo(
     $tag      = if ($secSrt) { '双语字幕' } else { '字幕' }
     $outExt   = if ($choice.HardBurn) { '.mp4' } else { '.mkv' }
     $outFile  = Join-Path $outDir "$outBase [$tag]$outExt"
+    if (Test-Path -LiteralPath $outFile) {
+        Write-Host "[失败] 已存在同名字幕成片，请先改名或移走：$outFile" -ForegroundColor Red
+        return $false
+    }
 
     $encObj   = if ($choice.EncoderObj) { $choice.EncoderObj } else { @(Get-AvailableEncoders)[0] }
     $audInfo  = Get-AudioArgsForVideo $videoPath
@@ -3884,6 +3930,13 @@ function Submit-BurnPipelineJob(
     $tag     = if ($slotSec) { '双语字幕' } else { '字幕' }
     $outExt  = if ($pipe.Choice.HardBurn) { '.mp4' } else { '.mkv' }
     $outFile = Join-Path $outDir "$outBase [$tag]$outExt"
+    if (Test-Path -LiteralPath $outFile) {
+        Write-Host "[失败] 已存在同名字幕成片，请先改名或移走：$outFile" -ForegroundColor Red
+        $pipe.FailedCount++
+        $pipe.FailedLabels.Add($failKey)
+        Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction SilentlyContinue
+        return
+    }
     $progPath = Join-Path $slotDir 'prog.txt'
     $metaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 0
 
@@ -4017,7 +4070,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     '--newline', '--color', 'never', '--progress-delta', '0.25',
                     '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress.status)s|%(progress._speed_str)s|%(info.vcodec)s|%(info.acodec)s',
                     '--progress-template', 'postprocess:@@POST@@|%(progress.postprocessor)s|%(progress.status)s',
-                    '--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $wRec
+                    '--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $wRec
                 ))
                 $argsList.AddRange($wCtx.BaseArgs)
                 # Override BaseArgs's -N 8 down to 4 per worker (2 workers x 4 = 8 total) to prevent site rate-limiting
@@ -4039,10 +4092,10 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     if ($barShown) { Clear-InlineProgressLine; $barShown = $false }
                     $ok = ($w.Proc.ExitCode -eq 0)
                     Dispose-YtDlpContext $w.Ctx
+                    if ($ok -and $w.Task.IsVideoOnly) {
+                        $ok = Strip-AudioTracksFromRecord -recordFile $w.RecFile -fallbackUrl $w.Task.Url
+                    }
                     if ($ok) {
-                        if ($null -ne $w.Task.PSObject.Properties['IsVideoOnly'] -and [bool]$w.Task.IsVideoOnly) {
-                            Strip-AudioTracksFromRecord -recordFile $w.RecFile -fallbackUrl $w.Task.Url
-                        }
                         Write-UrlShortcutsFromRecord -recordFile $w.RecFile -fallbackUrl $w.Task.Url -state $state
                         $okCount++
                         Write-Host "[下载完成] $($w.Task.Label)" -ForegroundColor Green
@@ -4134,7 +4187,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
         try {
             $dl = [System.Collections.Generic.List[string]]::new()
             $dl.AddRange($ctx.BaseArgs)
-            $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
+            $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $recFile, $url))
             $ok = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
             if ($ok) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
             return $ok
@@ -4152,7 +4205,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
     if ($choice.Videos.Count -gt 0) {
         $pa = if ($choice.Audios.Count -gt 0) { $choice.Audios[0] } else { $null }
         foreach ($v in $choice.Videos) {
-            $isVidOnly = ($null -eq $pa)
+            $isVidOnly = ($null -eq $pa -or ($pa.CodecRaw -eq 'embedded' -and -not $v.HasAudio))
             $baseSpec = if ($v.HasAudio -or $isVidOnly) { $v.FormatId } else { "$($v.FormatId)+$($pa.FormatId)" }
             # On multi-P videos, append resolution-capped fallback matching video-only vs video+audio intent
             $capH = [int]$v.QualityRank
@@ -4313,7 +4366,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 $pathRecord = Join-Path $workDir "downloaded_path_$j.txt"
                 if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
                 if ($job.IsVideoOnly) { $dl.AddRange($VideoOnlyTitle) }
-                $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $pathRecord))
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $pathRecord))
 
                 $dl.Add($url)
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
@@ -4325,8 +4378,10 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     if (-not $job.IsAudioOnly) { $doneBurnOps++ }
                     continue
                 }
-                if ($job.IsVideoOnly) {
-                    Strip-AudioTracksFromRecord -recordFile $pathRecord -fallbackUrl $url
+                if ($job.IsVideoOnly -and -not (Strip-AudioTracksFromRecord $pathRecord $url)) {
+                    $allOk = $false
+                    $doneBurnOps++
+                    continue
                 }
                 if ($willBurn) {
                     $entriesDl = @(Read-DownloadedEntries $pathRecord $url)
@@ -4414,14 +4469,14 @@ function Invoke-Download([string]$url, $state) {
                     '6' { $dl.AddRange($VideoOnlyTitle); $dl.AddRange([string[]]@('-f', 'bv*[acodec=none]/bv*')) }
                     default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
                 }
-                $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $recFile, $url))
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $recFile, $url))
                 Write-Host "`n开始下载（过程中随时按 Esc 或 Ctrl+C 可立即急停并取消）..." -ForegroundColor Cyan
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
                 $result = if ($dlExit -eq -99 -or $script:CancelRequested) { $null } else { ($dlExit -eq 0) }
                 if ($result -eq $true) {
-                    if ($mode -eq '6') { Strip-AudioTracksFromRecord -recordFile $recFile -fallbackUrl $url }
+                    if ($mode -eq '6') { $result = Strip-AudioTracksFromRecord -recordFile $recFile -fallbackUrl $url }
                     Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state
                 }
             } finally {
@@ -4714,12 +4769,12 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     $sum  = ''
     $isAudOnly = $false
     $isVidOnly = $false
-    if ($vObj -and $aObj -and -not $vObj.HasAudio) {
+    if ($vObj -and $aObj -and $aObj.CodecRaw -ne 'embedded' -and -not $vObj.HasAudio) {
         $spec = "$($vObj.FormatId)+$($aObj.FormatId)"
         $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] + $($aObj.CodecShort) ($spec)"
     } elseif ($vObj) {
         $spec = $vObj.FormatId
-        $isVidOnly = ($null -eq $aObj)
+        $isVidOnly = ($null -eq $aObj -or ($aObj.CodecRaw -eq 'embedded' -and -not $vObj.HasAudio))
         $sum  = "[手动$(if ($isVidOnly) { '纯视频' })] $($vObj.DisplayQuality) [$($vObj.CodecShort)] ($spec)"
     } elseif ($aObj) {
         $spec = $aObj.FormatId
@@ -5451,7 +5506,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $pathRecord = Join-Path $workDir "batch_path_$i.txt"
                 if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
                 if ($it.IsVideoOnly) { $dl.AddRange($VideoOnlyTitle) }
-                $dl.AddRange([string[]]@('--print-to-file', 'after_move:%(filepath)s@@URL@@%(webpage_url)s', $pathRecord))
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $pathRecord))
 
                 $dl.Add($u)
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
@@ -5461,10 +5516,10 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 if ($rc -eq -99 -or $script:CancelRequested) { break }
                 $itemOk = ($rc -eq 0)
                 $submittedToPipe = $false
+                if ($itemOk -and $it.IsVideoOnly) {
+                    $itemOk = Strip-AudioTracksFromRecord $pathRecord $u
+                }
                 if ($itemOk) {
-                    if ($it.IsVideoOnly) {
-                        Strip-AudioTracksFromRecord -recordFile $pathRecord -fallbackUrl $u
-                    }
                     if ($doSubHere -and $priSrt) {
                         $ents    = @(Read-DownloadedEntries $pathRecord $u)
                         $lastEnt = if ($ents.Count -gt 0) { $ents[$ents.Count - 1] } else { $null }
@@ -5981,7 +6036,16 @@ function Register-BrowserNativeHost {
 function Unregister-BrowserNativeHost {
     foreach ($entry in (Get-BrowserNativeHostRegPaths)) {
         if (Test-Path -LiteralPath $entry.Path) {
-            Remove-Item -LiteralPath $entry.Path -Recurse -Force -ErrorAction SilentlyContinue
+            # Another portable copy may have registered since this one.
+            $expected = if ($entry.Kind -eq 'firefox') { $NativeManifestFirefoxFile } else { $NativeManifestFile }
+            $key = Get-Item -LiteralPath $entry.Path
+            if ($key.GetValue('') -ieq $expected) {
+                if ($key.SubKeyCount -eq 0 -and $key.ValueCount -eq 1) {
+                    Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+                } else {
+                    Remove-ItemProperty -LiteralPath $entry.Path -Name '(default)' -ErrorAction Stop
+                }
+            }
         }
     }
     foreach ($mf in @($NativeManifestFile, $NativeManifestFirefoxFile)) {
@@ -5992,13 +6056,19 @@ function Unregister-BrowserNativeHost {
 }
 
 function Test-BrowserNativeHostPing {
+    $p = $null; $outMs = $null
     $hostTarget = Ensure-CompiledNativeHost
     if (-not (Test-Path -LiteralPath $hostTarget)) {
         return [PSCustomObject]@{ Ok = $false; Detail = '缺少 native_host.exe / native_host.cmd' }
     }
     try {
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
-        $psi.FileName = $hostTarget
+        if ($hostTarget -eq $NativeHostCmd) {
+            $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $psi.Arguments = '/d /s /c ""' + $hostTarget + '""'
+        } else {
+            $psi.FileName = $hostTarget
+        }
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardInput = $true
@@ -6014,8 +6084,12 @@ function Test-BrowserNativeHostPing {
         $p.StandardInput.Close()
 
         $outMs = [System.IO.MemoryStream]::new()
-        $p.StandardOutput.BaseStream.CopyTo($outMs)
-        [void]$p.WaitForExit(8000)
+        $copy = $p.StandardOutput.BaseStream.CopyToAsync($outMs)
+        $errors = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(8000) -or -not $copy.Wait(1000)) {
+            Stop-ProcessTree $p
+            return [PSCustomObject]@{ Ok = $false; Detail = '宿主自检超时' }
+        }
         $raw = $outMs.ToArray()
         if ($raw.Length -lt 4) { return [PSCustomObject]@{ Ok = $false; Detail = '宿主无响应' } }
         $rLen = [System.BitConverter]::ToUInt32($raw, 0)
@@ -6027,6 +6101,9 @@ function Test-BrowserNativeHostPing {
         return [PSCustomObject]@{ Ok = $false; Detail = [string]$resp.error }
     } catch {
         return [PSCustomObject]@{ Ok = $false; Detail = $_.Exception.Message }
+    } finally {
+        if ($p) { $p.Dispose() }
+        if ($outMs) { $outMs.Dispose() }
     }
 }
 
@@ -6100,7 +6177,7 @@ function Show-BrowserExtensionManager($state) {
             }
             '6' {
                 Unregister-BrowserNativeHost
-                Write-Host "[完成] 已移除全浏览器本地关联项。" -ForegroundColor Yellow
+                Write-Host "[完成] 已移除指向当前目录的浏览器关联项。" -ForegroundColor Yellow
                 Start-Sleep -Milliseconds 900
             }
             default { return }
@@ -6189,7 +6266,9 @@ try {
         Show-Header $state
 
         $clipParsed = [PSCustomObject]@{ Urls = @(); RawCount = 0; DuplicateCount = 0 }
-        try { $clipParsed = Extract-Urls (Get-Clipboard -Format Text -ErrorAction SilentlyContinue) } catch {}
+        if (-not [Console]::IsInputRedirected) {
+            try { $clipParsed = Extract-Urls (Get-Clipboard -Format Text -Raw -ErrorAction SilentlyContinue) } catch {}
+        }
 
         if ($clipParsed.Urls.Count -eq 1) {
             Write-Host "检测到剪贴板链接 : $($clipParsed.Urls[0])" -ForegroundColor Green
@@ -6200,7 +6279,9 @@ try {
             $userInput = (Read-Host "直接回车进入批量下载，或粘贴新链接 / 输入快捷命令").Trim()
             if ([string]::IsNullOrWhiteSpace($userInput)) { $userInput = ($clipParsed.Urls -join ' ') }
         } else {
-            $userInput = (Read-Host "请粘贴视频链接（支持分享文案、防重复粘贴及多链接批量粘贴），或输入快捷命令").Trim()
+            $userInput = Read-Host "请粘贴视频链接（支持分享文案、防重复粘贴及多链接批量粘贴），或输入快捷命令"
+            if ($null -eq $userInput) { break }
+            $userInput = $userInput.Trim()
         }
 
         if ([string]::IsNullOrWhiteSpace($userInput)) { continue }

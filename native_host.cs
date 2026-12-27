@@ -64,8 +64,15 @@ namespace VideoDownloaderNativeHost
             si.wShowWindow = 0;      // SW_HIDE
             PROCESS_INFORMATION pi;
             string cmdLine = "\"" + exePath + "\" " + args;
-            // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200), bInheritHandles = false
-            bool ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, 0x08000200u, IntPtr.Zero, workDir, ref si, out pi);
+            // Firefox closes its Native Messaging job after a one-shot reply.
+            // Keep the user's independent WPF window alive after that reply.
+            const uint hiddenGroup = 0x08000200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            const uint independent = 0x01000000; // CREATE_BREAKAWAY_FROM_JOB
+            bool ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+                hiddenGroup | independent, IntPtr.Zero, workDir, ref si, out pi);
+            if (!ok && Marshal.GetLastWin32Error() == 5) // job disallows breakaway
+                ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+                    hiddenGroup, IntPtr.Zero, workDir, ref si, out pi);
             if (!ok) return 0;
             int pid = pi.dwProcessId;
             CloseHandle(pi.hThread);
@@ -418,13 +425,14 @@ namespace VideoDownloaderNativeHost
             string dir = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string tmp = Path.Combine(dir, string.Format("_tmp_nm_{0}_{1}.tmp", Process.GetCurrentProcess().Id, Guid.NewGuid().ToString("N").Substring(0, 8)));
-            File.WriteAllText(tmp, content, Utf8NoBom);
-            if (File.Exists(destPath))
+            // A polling GUI must never observe a partial inbox item.
+            try
             {
-                try { File.Replace(tmp, destPath, null); return; } catch { }
+                File.WriteAllText(tmp, content, Utf8NoBom);
+                if (File.Exists(destPath)) File.Replace(tmp, destPath, null);
+                else File.Move(tmp, destPath);
             }
-            File.Copy(tmp, destPath, true);
-            try { File.Delete(tmp); } catch { }
+            finally { try { File.Delete(tmp); } catch { } }
         }
 
         private sealed class ExistingInstance
