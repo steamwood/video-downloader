@@ -950,6 +950,7 @@ function Test-HostFile([string]$path, [string]$pattern) {
 }
 
 $sessionCookies = [System.Collections.Generic.HashSet[string]]::new()
+$script:RecoveryFiles = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 function Normalize-IncomingJob($raw) {
     $u = if ($raw.url) { ([string]$raw.url).Trim() } else { '' }
     if (-not (Test-WebUrl $u)) { return $null }
@@ -3099,72 +3100,80 @@ function Parse-DownloadTailProgress([string]$tail, [string]$priorStreamLabel = '
 }
 
 # ---- Non-Blocking 3-Tier Subtitle Acquisition (0ms Embedded -> Direct Signed URL -> yt-dlp Fallback) ----
-function Save-RawDirectEntryWithoutBurn($task, $entry) {
+function Publish-DirectRemux($arguments, $destination) {
+    $tmp = Join-Path (Split-Path -Parent $destination) ("_tmp_remux_{0}{1}" -f [guid]::NewGuid().ToString('N'), [IO.Path]::GetExtension($destination))
+    try {
+        $arguments.Add($tmp)
+        $r = Invoke-ExeFirstLine $FfmpegExe $arguments.ToArray() 180000
+        if ($r.ExitCode -ne 0 -or -not (Test-ValidVideoOutput $tmp)) { return $false }
+        [IO.File]::Move($tmp, $destination)
+        return $true
+    } catch { return $false }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+function Save-RawDirectEntryWithoutBurn($task, $entry, [switch]$StreamsOnly) {
     # Zero-data-loss fallback when subtitles couldn't be obtained or burn failed in Direct-Burn mode:
     # 1) Losslessly remux raw video + raw audio into final MP4 in $task.EffDir
     # 2) If MP4 container rejects codecs (e.g. VP9/Opus), remux losslessly into MKV in $task.EffDir
     # 3) If remuxing fails completely, move raw files OUT of %TEMP% into $task.EffDir so Closing never deletes them!
     if ($entry.IsDirectRaw) {
         $hasAud = ($entry.RawAudioPath -and (Test-Path -LiteralPath $entry.RawAudioPath) -and -not $task.Plan.IsVideoOnly)
-        $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase).mp4"
-        if (Test-Path -LiteralPath $outMp4) {
-            $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mp4"
-        }
-        $ffArgs = [System.Collections.Generic.List[string]]::new()
-        $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
-        $ffArgs.Add('-i'); $ffArgs.Add($entry.FilePath)
-        if ($hasAud) {
-            $ffArgs.Add('-i'); $ffArgs.Add($entry.RawAudioPath)
-            $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-map'); $ffArgs.Add('1:a:0')
-            $aCodec = Get-AudioCodecName $entry.RawAudioPath
-            $ffArgs.Add('-c:v'); $ffArgs.Add('copy')
-            if ($aCodec -in @('aac','mp3','ac3','eac3')) { $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
-            else { $ffArgs.Add('-c:a'); $ffArgs.Add('aac'); $ffArgs.Add('-b:a'); $ffArgs.Add('192k') }
-        } else {
-            $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-c:v'); $ffArgs.Add('copy')
-            if ($task.Plan.IsVideoOnly) { $ffArgs.Add('-an') } else { $ffArgs.Add('-map'); $ffArgs.Add('0:a:0?'); $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
-        }
-        $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
-        $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$($entry.SourceUrl)")
-        $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
-        $ffArgs.Add($outMp4)
-        $r = Invoke-ExeFirstLine $FfmpegExe $ffArgs.ToArray() 180000
-        if ($r.ExitCode -eq 0 -and (Test-ValidVideoOutput $outMp4)) {
-            Write-UrlShortcutForMedia -mediaPath $outMp4 -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
-            $task.LastSavedFile = $outMp4
-            $task.SavedFiles.Add($outMp4)
-            return
-        }
-        Remove-Item -LiteralPath $outMp4 -Force -ErrorAction SilentlyContinue
+        if (-not $StreamsOnly) {
+            $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase).mp4"
+            if (Test-Path -LiteralPath $outMp4) {
+                $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mp4"
+            }
+            $ffArgs = [System.Collections.Generic.List[string]]::new()
+            $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
+            $ffArgs.Add('-i'); $ffArgs.Add($entry.FilePath)
+            if ($hasAud) {
+                $ffArgs.Add('-i'); $ffArgs.Add($entry.RawAudioPath)
+                $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-map'); $ffArgs.Add('1:a:0')
+                $aCodec = Get-AudioCodecName $entry.RawAudioPath
+                $ffArgs.Add('-c:v'); $ffArgs.Add('copy')
+                if ($aCodec -in @('aac','mp3','ac3','eac3')) { $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
+                else { $ffArgs.Add('-c:a'); $ffArgs.Add('aac'); $ffArgs.Add('-b:a'); $ffArgs.Add('192k') }
+            } else {
+                $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-c:v'); $ffArgs.Add('copy')
+                if ($task.Plan.IsVideoOnly) { $ffArgs.Add('-an') } else { $ffArgs.Add('-map'); $ffArgs.Add('0:a:0?'); $ffArgs.Add('-c:a'); $ffArgs.Add('copy') }
+            }
+            $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
+            $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$($entry.SourceUrl)")
+            $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
+            if (Publish-DirectRemux $ffArgs $outMp4) {
+                Write-UrlShortcutForMedia -mediaPath $outMp4 -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+                $task.LastSavedFile = $outMp4
+                $task.SavedFiles.Add($outMp4)
+                return
+            }
 
-        # Tier 2: Lossless MKV remux (supports VP9/AV1/Opus/FLAC natively)
-        $outMkv = Join-Path $task.EffDir "$($entry.FinalBase).mkv"
-        if (Test-Path -LiteralPath $outMkv) {
-            $outMkv = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mkv"
-        }
-        $mkvArgs = [System.Collections.Generic.List[string]]::new()
-        $mkvArgs.Add('-hide_banner'); $mkvArgs.Add('-loglevel'); $mkvArgs.Add('error'); $mkvArgs.Add('-y')
-        $mkvArgs.Add('-i'); $mkvArgs.Add($entry.FilePath)
-        if ($hasAud) {
-            $mkvArgs.Add('-i'); $mkvArgs.Add($entry.RawAudioPath)
-            $mkvArgs.Add('-map'); $mkvArgs.Add('0:v:0'); $mkvArgs.Add('-map'); $mkvArgs.Add('1:a:0')
-            $mkvArgs.Add('-c'); $mkvArgs.Add('copy')
-        } else {
-            $mkvArgs.Add('-map'); $mkvArgs.Add('0:v:0'); $mkvArgs.Add('-c:v'); $mkvArgs.Add('copy')
-            if ($task.Plan.IsVideoOnly) { $mkvArgs.Add('-an') } else { $mkvArgs.Add('-map'); $mkvArgs.Add('0:a:0?'); $mkvArgs.Add('-c:a'); $mkvArgs.Add('copy') }
-        }
-        $mkvArgs.Add('-map_metadata'); $mkvArgs.Add('0')
-        $mkvArgs.Add('-metadata'); $mkvArgs.Add("comment=$($entry.SourceUrl)")
-        $mkvArgs.Add($outMkv)
-        $r2 = Invoke-ExeFirstLine $FfmpegExe $mkvArgs.ToArray() 180000
-        if ($r2.ExitCode -eq 0 -and (Test-ValidVideoOutput $outMkv)) {
-            Write-UrlShortcutForMedia -mediaPath $outMkv -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
-            $task.LastSavedFile = $outMkv
-            $task.SavedFiles.Add($outMkv)
-            return
-        }
-        Remove-Item -LiteralPath $outMkv -Force -ErrorAction SilentlyContinue
+            # Tier 2: Lossless MKV remux (supports VP9/AV1/Opus/FLAC natively)
+            $outMkv = Join-Path $task.EffDir "$($entry.FinalBase).mkv"
+            if (Test-Path -LiteralPath $outMkv) {
+                $outMkv = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mkv"
+            }
+            $mkvArgs = [System.Collections.Generic.List[string]]::new()
+            $mkvArgs.Add('-hide_banner'); $mkvArgs.Add('-loglevel'); $mkvArgs.Add('error'); $mkvArgs.Add('-y')
+            $mkvArgs.Add('-i'); $mkvArgs.Add($entry.FilePath)
+            if ($hasAud) {
+                $mkvArgs.Add('-i'); $mkvArgs.Add($entry.RawAudioPath)
+                $mkvArgs.Add('-map'); $mkvArgs.Add('0:v:0'); $mkvArgs.Add('-map'); $mkvArgs.Add('1:a:0')
+                $mkvArgs.Add('-c'); $mkvArgs.Add('copy')
+            } else {
+                $mkvArgs.Add('-map'); $mkvArgs.Add('0:v:0'); $mkvArgs.Add('-c:v'); $mkvArgs.Add('copy')
+                if ($task.Plan.IsVideoOnly) { $mkvArgs.Add('-an') } else { $mkvArgs.Add('-map'); $mkvArgs.Add('0:a:0?'); $mkvArgs.Add('-c:a'); $mkvArgs.Add('copy') }
+            }
+            $mkvArgs.Add('-map_metadata'); $mkvArgs.Add('0')
+            $mkvArgs.Add('-metadata'); $mkvArgs.Add("comment=$($entry.SourceUrl)")
+            if (Publish-DirectRemux $mkvArgs $outMkv) {
+                Write-UrlShortcutForMedia -mediaPath $outMkv -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+                $task.LastSavedFile = $outMkv
+                $task.SavedFiles.Add($outMkv)
+                return
+            }
 
+        }
         # Tier 3: Rescue raw stream file(s) out of %TEMP% into $task.EffDir so Closing never deletes them!
         try {
             $vExt = [System.IO.Path]::GetExtension($entry.FilePath)
@@ -3173,7 +3182,7 @@ function Save-RawDirectEntryWithoutBurn($task, $entry) {
             if (Test-Path -LiteralPath $rescueVid) {
                 $rescueVid = Join-Path $task.EffDir "$($entry.FinalBase) [raw_$([guid]::NewGuid().ToString('N').Substring(0,6))]$vExt"
             }
-            Move-Item -LiteralPath $entry.FilePath -Destination $rescueVid -Force
+            [IO.File]::Move($entry.FilePath, $rescueVid)
             if ($hasAud -and (Test-Path -LiteralPath $entry.RawAudioPath)) {
                 $aExt = [System.IO.Path]::GetExtension($entry.RawAudioPath)
                 if ([string]::IsNullOrWhiteSpace($aExt)) { $aExt = '.m4a' }
@@ -3181,7 +3190,8 @@ function Save-RawDirectEntryWithoutBurn($task, $entry) {
                 if (Test-Path -LiteralPath $rescueAud) {
                     $rescueAud = Join-Path $task.EffDir "$($entry.FinalBase) [raw_audio_$([guid]::NewGuid().ToString('N').Substring(0,6))]$aExt"
                 }
-                Move-Item -LiteralPath $entry.RawAudioPath -Destination $rescueAud -Force -ErrorAction SilentlyContinue
+                [IO.File]::Move($entry.RawAudioPath, $rescueAud)
+                $task.SavedFiles.Add($rescueAud)
             }
             Write-UrlShortcutForMedia -mediaPath $rescueVid -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
             $task.LastSavedFile = $rescueVid
@@ -3189,9 +3199,10 @@ function Save-RawDirectEntryWithoutBurn($task, $entry) {
             return
         } catch {
             $task.Status = 'error'
-            if ([string]::IsNullOrWhiteSpace($task.ErrorMsg)) {
-                $task.ErrorMsg = "原始流重封装及转存至目标目录失败：$($_.Exception.Message)"
+            foreach ($rawPath in @($entry.FilePath, $entry.RawAudioPath)) {
+                if ($rawPath -and [IO.File]::Exists($rawPath)) { [void]$script:RecoveryFiles.Add($rawPath) }
             }
+            $task.ErrorMsg = "原始流转存未完成，请检查目标目录和临时目录 $($task.WorkDir) ：$($_.Exception.Message)"
             return
         }
     }
@@ -3437,6 +3448,12 @@ function Find-OrConvertFetchedSrt([string]$subDir, [string]$prefix, [string]$lan
 }
 
 function Begin-NextBurnEntryForTask($task) {
+    if ($task.Status -eq 'error') {
+        $script:App.ActiveTask = $null
+        $script:App.QueueUiDirty = $true
+        Pump-TaskQueue
+        return
+    }
     if ($task.BurnQueue.Count -eq 0) {
         $task.Status = 'done'
         $task.Pct    = 100.0
@@ -3602,8 +3619,13 @@ function Stop-TaskById([int]$tid) {
     if ($t.Status -eq 'burning' -and $t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
         Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
-    $t.Status   = 'cancelled'
-    $t.ErrorMsg = '已急停，下载目录中的分片已保留，可用于续传。'
+    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $t.BurnCurrent.IsDirectRaw) {
+        Save-RawDirectEntryWithoutBurn $t $t.BurnCurrent -StreamsOnly
+    }
+    if ($t.Status -ne 'error') {
+        $t.Status   = 'cancelled'
+        $t.ErrorMsg = '已急停，下载目录中的分片已保留，可用于续传。'
+    }
     $script:App.ActiveTask   = $null
     $script:App.QueueUiDirty = $true
     Pump-TaskQueue
@@ -4208,8 +4230,24 @@ $window.Add_Closing({
     if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
     Stop-DraftProbe
     if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc }
+    $active = $script:App.ActiveTask
+    if ($active -and $active.BurnOutPath) {
+        Remove-Item -LiteralPath $active.BurnOutPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($active -and $active.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $active.BurnCurrent.IsDirectRaw) {
+        Save-RawDirectEntryWithoutBurn $active $active.BurnCurrent -StreamsOnly
+    }
     if (Test-Path -LiteralPath $script:App.RootWorkDir) {
-        Remove-Item -LiteralPath $script:App.RootWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($script:RecoveryFiles.Count -eq 0) {
+            Remove-Item -LiteralPath $script:App.RootWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            # A destination may go offline. Keep only unsaved streams, never session cookies or logs.
+            Get-ChildItem -LiteralPath $script:App.RootWorkDir -File -Recurse -Force | ForEach-Object {
+                if (-not $script:RecoveryFiles.Contains($_.FullName)) {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
     }
     foreach ($file in $sessionCookies) {
         Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
