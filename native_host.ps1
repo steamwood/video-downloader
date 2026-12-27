@@ -160,12 +160,7 @@ function Read-ExistingInstance {
         if (-not $proc -or $proc.HasExited) { return $null }
         $pname = ([string]$proc.ProcessName).ToLowerInvariant()
         if ($pname -notin @('powershell','pwsh')) { return $null }
-        if ($obj.PSObject.Properties['processStartUtc'] -and [long]$obj.processStartUtc -gt 0) {
-            try {
-                $actualStart = $proc.StartTime.ToUniversalTime().Ticks
-                if ([Math]::Abs($actualStart - [long]$obj.processStartUtc) -gt ([TimeSpan]::FromSeconds(5).Ticks)) { return $null }
-            } catch { return $null }
-        }
+        if (-not $obj.processStartUtc -or $proc.StartTime.ToUniversalTime().Ticks -ne [long]$obj.processStartUtc) { return $null }
         $known = @()
         if ($obj.knownKeys) { $known = @($obj.knownKeys | ForEach-Object { [string]$_ }) }
         elseif ($obj.canonicalKey) { $known = @([string]$obj.canonicalKey) }

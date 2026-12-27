@@ -1813,7 +1813,7 @@ $script:App = @{
     # Draft (currently displayed in top config form) — pre-seeded with $initJob so SourceInitialized never writes an empty key!
     DraftJob        = $initJob
     DraftWorkDir    = ''
-    HasPendingDraft = ($initJob.mode -eq 'window' -or [bool]$PreviewMode)
+    HasPendingDraft = $true  # also reserve quick jobs until ContentRendered enqueues them
     AutoClosing     = $false
     Parsed          = $null
     SubTracks       = @()
@@ -1866,6 +1866,7 @@ function Invoke-WithInstanceMutex([scriptblock]$action) {
     $locked = $false
     try {
         try { $locked = $mutex.WaitOne(2500) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+        if (-not $locked) { return }
         & $action
     } finally {
         if ($locked) { try { $mutex.ReleaseMutex() } catch {} }
@@ -3657,11 +3658,11 @@ function Receive-IncomingInboxJob($inJob) {
     }
 
     # Check if already present in pending draft or active/waiting queue
-    if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey -eq $inJob.canonicalKey) {
+    if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey -ceq $inJob.canonicalKey) {
         if ($inJob.mode -eq 'window') { return }
     }
     foreach ($t in $script:App.Tasks) {
-        if ($t.CanonicalKey -eq $inJob.canonicalKey -and $t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
+        if ($t.CanonicalKey -ceq $inJob.canonicalKey -and $t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
             $script:App.QueueUiDirty = $true
             Refresh-LayoutVisibility
             return
@@ -4174,16 +4175,13 @@ $window.Add_ContentRendered({
 
 $window.Add_Closing({
     param($sender, $cancelEv)
-    $abortClose = $false
     if ([string]::IsNullOrWhiteSpace($ScreenshotOut)) {
-        Invoke-WithInstanceMutex {
+        # Return a decision from the mutex callback. Assignments there are local to its scope.
+        $canClose = Invoke-WithInstanceMutex {
             # If auto-closing from countdown and a new job just landed in inbox, cancel close and process it!
-            if ($script:App.AutoClosing -and (Test-Path -LiteralPath $InboxDir)) {
+            if (Test-Path -LiteralPath $InboxDir) {
                 $pending = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue)
-                if ($pending.Count -gt 0) {
-                    $abortClose = $true
-                    return
-                }
+                if ($pending.Name -match '^\d+_[a-f0-9]{8}\.json$') { return $false }
             }
             if (Test-Path -LiteralPath $InstanceFile) {
                 try {
@@ -4193,13 +4191,18 @@ $window.Add_Closing({
                     }
                 } catch {}
             }
+            return $true
         }
-    }
-    if ($abortClose) {
-        $script:App.AutoClosing = $false
-        $cancelEv.Cancel = $true
-        Poll-InboxFiles
-        return
+        if (-not $canClose) {
+            $script:App.AutoClosing = $false
+            $cancelEv.Cancel = $true
+            Poll-InboxFiles
+            if ($null -eq $canClose -and $script:App.CloseTimer -and -not $script:App.HasPendingDraft -and -not (Has-RunningOrWaitingTasks)) {
+                $script:App.CountdownSec = 1
+                $script:App.CloseTimer.Start()
+            }
+            return
+        }
     }
     if ($script:App.PollTimer)  { $script:App.PollTimer.Stop() }
     if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }

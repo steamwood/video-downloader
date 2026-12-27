@@ -464,11 +464,7 @@ namespace VideoDownloaderNativeHost
                     {
                         try { savedStart = Convert.ToInt64(obj["processStartUtc"]); } catch { }
                     }
-                    if (savedStart > 0L)
-                    {
-                        long actualStart = p.StartTime.ToUniversalTime().Ticks;
-                        if (Math.Abs(actualStart - savedStart) > TimeSpan.FromSeconds(5).Ticks) return null;
-                    }
+                    if (savedStart <= 0L || p.StartTime.ToUniversalTime().Ticks != savedStart) return null;
                 }
                 catch { return null; }
 
