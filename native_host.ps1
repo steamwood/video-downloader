@@ -344,7 +344,7 @@ try {
                 $existing = Read-ExistingInstance
 
                 if ($existing) {
-                    $alreadyKnown = ($canonKey -in $existing.KnownKeys)
+                    $alreadyKnown = ($canonKey -cin $existing.KnownKeys)
                     # Deliver via IPC inbox (never kill running downloads!)
                     if (-not $alreadyKnown -or $mode -ne 'window') {
                         if (-not (Test-Path -LiteralPath $InboxDir)) {

@@ -38,7 +38,7 @@ async function init() {
   setButtonsEnabled(isHttp);
 
   if (isHttp) {
-    chrome.runtime.sendMessage({ type: "VD_CHECK_COOKIES", url }, (ck) => {
+    chrome.runtime.sendMessage({ type: "VD_CHECK_COOKIES", url, storeId: currentTab && currentTab.cookieStoreId }, (ck) => {
       if (chrome.runtime.lastError || !ck) return;
       document.getElementById("siteChip").textContent = ck.site === "Other" ? "全站视频" : ck.site;
       const chip = document.getElementById("cookieChip");
@@ -72,7 +72,7 @@ async function init() {
       setStatus("正在唤起极简下载窗口...", "ok");
       const theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       chrome.runtime.sendMessage(
-        { type: "VD_LAUNCH", url: currentTab.url, title: currentTab.title || "", mode, theme },
+        { type: "VD_LAUNCH", url: currentTab.url, title: currentTab.title || "", mode, theme, storeId: currentTab.cookieStoreId },
         (res) => {
           const lastErr = chrome.runtime.lastError;
           if (!lastErr && res && res.ok) {

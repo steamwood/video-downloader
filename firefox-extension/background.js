@@ -63,16 +63,17 @@ function getCookiesCompat(query) {
   });
 }
 
-async function collectSiteCookies(url, site) {
+async function collectSiteCookies(url, site, storeId) {
   if (!webHost(url)) return {hasLoginCookie: false, cookieCount: 0, cookiesNetscape: ""};
   try {
+    const baseQuery = typeof storeId === "string" && storeId ? { storeId } : {};
     let cookies = [];
     if (site === "Bilibili") {
-      cookies = await getCookiesCompat({ domain: "bilibili.com" });
+      cookies = await getCookiesCompat({ ...baseQuery, domain: "bilibili.com" });
     } else if (site === "YouTube") {
-      cookies = await getCookiesCompat({ domain: "youtube.com" });
+      cookies = await getCookiesCompat({ ...baseQuery, domain: "youtube.com" });
     } else {
-      cookies = await getCookiesCompat({ url });
+      cookies = await getCookiesCompat({ ...baseQuery, url });
     }
 
     const nowSec = Date.now() / 1000;
@@ -119,12 +120,12 @@ function sendNative(payload) {
   });
 }
 
-async function launchDownload(url, title, mode = "window", theme = "system") {
+async function launchDownload(url, title, mode = "window", theme = "system", storeId) {
   if (!webHost(url)) {
     return { ok: false, error: "当前页面不是可下载的网页链接" };
   }
   const site = detectSite(url);
-  const ck = await collectSiteCookies(url, site);
+  const ck = await collectSiteCookies(url, site, storeId);
   const safeTheme = theme === "dark" || theme === "light" ? theme : "system";
   const res = await sendNative({
     action: "download",
@@ -195,7 +196,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const mode = modeMap[info.menuItemId];
   if (!mode) return;
 
-  const res = await launchDownload(targetUrl, title, mode, "system");
+  const res = await launchDownload(targetUrl, title, mode, "system", tab && tab.cookieStoreId);
   if (tab && tab.id) {
     let okText = res.cookieSynced ? "已唤起视频下载器 · 已同步登录态 Cookie" : "已唤起视频下载器";
     if (res.actionTaken === "focused") {
@@ -232,7 +233,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "VD_CHECK_COOKIES") {
     const site = detectSite(msg.url);
-    collectSiteCookies(msg.url, site).then((ck) => {
+    const storeId = msg.storeId || (sender.tab && sender.tab.cookieStoreId);
+    collectSiteCookies(msg.url, site, storeId).then((ck) => {
       sendResponse({ site, hasLoginCookie: ck.hasLoginCookie, cookieCount: ck.cookieCount });
     });
     return true;
@@ -241,7 +243,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "VD_LAUNCH") {
     const url = msg.url || (sender.tab && sender.tab.url) || "";
     const title = msg.title || (sender.tab && sender.tab.title) || "";
-    launchDownload(url, title, msg.mode || "window", msg.theme || "system").then(sendResponse);
+    const storeId = msg.storeId || (sender.tab && sender.tab.cookieStoreId);
+    launchDownload(url, title, msg.mode || "window", msg.theme || "system", storeId).then(sendResponse);
     return true;
   }
 });

@@ -2796,7 +2796,30 @@ function Enqueue-CurrentDraft {
     $useNoPlaylist = $true
     if ($script:App.MultiPCount -gt 1) {
         if ($multiPIdx -eq 1) { $useNoPlaylist = $false }
-        elseif ($multiPIdx -eq 2) { $useNoPlaylist = $false; $playlistSpec = $script:App.MultiPRangeBox.Text.Trim() }
+        elseif ($multiPIdx -eq 2) {
+            $useNoPlaylist = $false
+            $playlistSpec = $script:App.MultiPRangeBox.Text.Trim()
+            $rangeOk = $false
+            if ($playlistSpec -match '^\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*$') {
+                $rangeOk = $true
+                foreach ($tok in ($playlistSpec -split ',')) {
+                    $t = $tok.Trim()
+                    if ($t -match '^(\d+)\s*-\s*(\d+)$') {
+                        $sN = [int]$Matches[1]; $eN = [int]$Matches[2]
+                        if ($sN -lt 1 -or $eN -lt $sN -or $sN -gt $script:App.MultiPCount) { $rangeOk = $false; break }
+                    } else {
+                        $sN = [int]$t
+                        if ($sN -lt 1 -or $sN -gt $script:App.MultiPCount) { $rangeOk = $false; break }
+                    }
+                }
+            }
+            if (-not $rangeOk) {
+                $script:App.VideoMetaText.Text = "自定义选P范围无效（示例：1-3,5，且应在 1..$($script:App.MultiPCount) 范围内）"
+                $script:App.MultiPRangeBox.Focus() | Out-Null
+                return
+            }
+            $playlistSpec = ($playlistSpec -replace '\s+', '')
+        }
     }
 
     $hardBurn  = ($script:App.SubMethodCombo.SelectedIndex -eq 0)
@@ -2910,7 +2933,7 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
 
         if ($plan.IsVideoOnly) {
             $ytArgs.Add('-f'); $ytArgs.Add($(if ($plan.CustomVid) { $plan.CustomVid.FormatId } else { 'bv*[acodec=none]/bv*' }))
-        } elseif ($plan.CustomVid -and $plan.CustomVid.HasAudio) {
+        } elseif ($plan.CustomVid -and $plan.CustomVid.HasAudio -and -not $plan.CustomAud) {
             $ytArgs.Add('-f'); $ytArgs.Add($plan.CustomVid.FormatId)
         } else {
             # Comma separates video and audio into independent raw files without running yt-dlp Merger!

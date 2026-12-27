@@ -410,17 +410,37 @@ function Format-CompactIndexSpec([int[]]$indices) {
 # ============================================================================
 # 4. Component Version, First-Run Bootstrap & Update Engine
 # ============================================================================
-function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs) {
-    # Never pipe native exe into `Select-Object -First 1` in PS 5.1: it kills upstream early with $LASTEXITCODE = -1!
+function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs, [int]$timeoutMs = 30000) {
+    # Use ProcessStartInfo + WaitForExit(timeoutMs) so probing never hangs indefinitely and never triggers PS 5.1 pipe-kill.
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $p = $null
         try {
-            $global:LASTEXITCODE = 0
-            $out = @(& $exePath @exeArgs 2>$null)
-            $ec  = $LASTEXITCODE
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName               = $exePath
+            $psi.Arguments              = Format-WinArgList $exeArgs
+            $psi.UseShellExecute        = $false
+            $psi.CreateNoWindow         = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError  = $true
+            $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $psi.StandardErrorEncoding  = [System.Text.UTF8Encoding]::new($false)
+
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit($timeoutMs)) {
+                Stop-ProcessTree $p
+                if ($attempt -eq 0) { Start-Sleep -Milliseconds 250; continue }
+                return [PSCustomObject]@{ ExitCode = -2; FirstLine = ''; ErrorText = "Timeout after ${timeoutMs}ms" }
+            }
+            $null = $outTask.Wait(2000)
+            $null = $errTask.Wait(2000)
+            $rawOut = if ($outTask.IsCompleted) { [string]$outTask.Result } else { '' }
+            $ec = $p.ExitCode
             $first = ''
-            foreach ($ln in $out) {
-                if ($null -ne $ln -and -not [string]::IsNullOrWhiteSpace([string]$ln)) {
-                    $first = ([string]$ln).Trim()
+            foreach ($ln in ($rawOut -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($ln)) {
+                    $first = $ln.Trim()
                     break
                 }
             }
@@ -433,6 +453,8 @@ function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs) {
         } catch {
             if ($attempt -eq 0) { Start-Sleep -Milliseconds 350; continue }
             return [PSCustomObject]@{ ExitCode = -1; FirstLine = ''; ErrorText = $_.Exception.Message }
+        } finally {
+            if ($p) { try { $p.Dispose() } catch {} }
         }
     }
     return [PSCustomObject]@{ ExitCode = -1; FirstLine = ''; ErrorText = 'Unknown' }
@@ -4298,7 +4320,8 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
         $pa = if ($choice.Audios.Count -gt 0) { $choice.Audios[0] } else { $null }
         foreach ($v in $choice.Videos) {
             $isVidOnly = ($null -eq $pa -or ($pa.CodecRaw -eq 'embedded' -and -not $v.HasAudio))
-            $baseSpec = if ($v.HasAudio -or $isVidOnly) { $v.FormatId } else { "$($v.FormatId)+$($pa.FormatId)" }
+            $hasExplicitAud = ($null -ne $pa -and $pa.CodecRaw -ne 'embedded')
+            $baseSpec = if ($isVidOnly) { $v.FormatId } elseif ($hasExplicitAud) { "$($v.FormatId)+$($pa.FormatId)" } else { $v.FormatId }
             # On multi-P videos, append resolution-capped fallback matching video-only vs video+audio intent
             $capH = [int]$v.QualityRank
             $spec = if ($choice.IsMultiP) {
@@ -4308,7 +4331,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                     if ($capH -gt 0) { "$baseSpec/$($v.FormatId)+ba/bv*[height<=$capH]+ba/b[height<=$capH]/bv*+ba/b" } else { "$baseSpec/bv*+ba/b" }
                 }
             } else { $baseSpec }
-            $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($pa -and -not $v.HasAudio) { " + $($pa.CodecShort)" } elseif ($isVidOnly) { ' [纯视频·无音频]' })"
+            $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($hasExplicitAud) { " + $($pa.CodecShort)" } elseif ($isVidOnly) { ' [纯视频·无音频]' })"
             $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = $lbl; IsAudioOnly = $false; IsVideoOnly = $isVidOnly })
         }
         for ($i = 1; $i -lt $choice.Audios.Count; $i++) {
@@ -4863,7 +4886,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     $sum  = ''
     $isAudOnly = $false
     $isVidOnly = $false
-    if ($vObj -and $aObj -and $aObj.CodecRaw -ne 'embedded' -and -not $vObj.HasAudio) {
+    if ($vObj -and $aObj -and $aObj.CodecRaw -ne 'embedded') {
         $spec = "$($vObj.FormatId)+$($aObj.FormatId)"
         $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] + $($aObj.CodecShort) ($spec)"
     } elseif ($vObj) {
@@ -5293,7 +5316,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
                 $pArgs = [System.Collections.Generic.List[string]]::new()
                 $pArgs.AddRange($tmpCtx.BaseArgs)
                 $pArgs.AddRange([string[]]@('--no-playlist', '--flat-playlist', '--no-warnings', '--print', '%(title)s', $item.Url))
-                $t = (& $YtDlpExe @pArgs 2>$null | Select-Object -First 1)
+                $t = (Invoke-ExeFirstLine $YtDlpExe $pArgs.ToArray() 15000).FirstLine
                 $r.Cells['Title'].Value = if (-not [string]::IsNullOrWhiteSpace($t)) { $t.Trim() } else { '无法解析（下载时再试）' }
             } finally { Dispose-YtDlpContext $tmpCtx }
             [System.Windows.Forms.Application]::DoEvents()
@@ -6138,18 +6161,29 @@ function Unregister-BrowserNativeHost {
         if (Test-Path -LiteralPath $entry.Path) {
             # Another portable copy may have registered since this one.
             $expected = if ($entry.Kind -eq 'firefox') { $NativeManifestFirefoxFile } else { $NativeManifestFile }
+            $shouldRemoveKey = $false
+            $shouldDeleteVal = $false
             $key = Get-Item -LiteralPath $entry.Path
-            if ($key.GetValue('') -ieq $expected) {
-                if ($key.SubKeyCount -eq 0 -and $key.ValueCount -eq 1) {
-                    Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
-                } else {
-                    # PS 5.1 Remove-ItemProperty does not resolve the unnamed value.
-                    $writable = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($entry.Path.Substring(6), $true)
-                    if ($writable) {
-                        try {
-                            if ($writable.GetValue('') -ieq $expected) { $writable.DeleteValue('', $false) }
-                        } finally { $writable.Dispose() }
+            try {
+                if ($key.GetValue('') -ieq $expected) {
+                    if ($key.SubKeyCount -eq 0 -and $key.ValueCount -eq 1) {
+                        $shouldRemoveKey = $true
+                    } else {
+                        $shouldDeleteVal = $true
                     }
+                }
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+            if ($shouldRemoveKey) {
+                Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+            } elseif ($shouldDeleteVal) {
+                # PS 5.1 Remove-ItemProperty does not resolve the unnamed value.
+                $writable = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($entry.Path.Substring(6), $true)
+                if ($writable) {
+                    try {
+                        if ($writable.GetValue('') -ieq $expected) { $writable.DeleteValue('', $false) }
+                    } finally { $writable.Dispose() }
                 }
             }
         }
