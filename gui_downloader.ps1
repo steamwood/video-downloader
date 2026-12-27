@@ -93,9 +93,16 @@ function Get-SystemProxyAddress {
         $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
         if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$reg.ProxyServer)) {
             $srv = ([string]$reg.ProxyServer).Trim()
-            if ($srv -match '(?i)https?=([^;\s]+)') { return "http://$($Matches[1])" }
-            if ($srv -notmatch '^[a-zA-Z]+://') { return "http://$srv" }
-            return $srv
+            $cand = ''
+            if ($srv -match '(?i)(?:^|;)https?=([^;\s]+)') { $cand = "http://$($Matches[1])" }
+            elseif ($srv -match '(?i)(?:^|;)socks(?:5h?|4a?)?=([^;\s]+)') { $cand = "socks5://$($Matches[1])" }
+            elseif ($srv -notmatch '[;=]' -and $srv -notmatch '^[a-zA-Z]+://') { $cand = "http://$srv" }
+            elseif ($srv -notmatch '[;=]') { $cand = $srv }
+            $uri = $null
+            if ($cand -and $cand -notmatch '[\s\x00-\x1f\x7f"''`]' -and $cand -match '(?i)^(?:https?|socks[45]h?)://' -and
+                [Uri]::TryCreate($cand, [UriKind]::Absolute, [ref]$uri) -and $uri.Host) {
+                return $cand
+            }
         }
     } catch {}
     return ''
@@ -895,7 +902,8 @@ function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCooki
     } elseif ($cfg.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
         $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
         $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
-        if ($effProxy -notmatch '(?i)^socks') {
+        $proxySafeForAria2 = ([string]::IsNullOrEmpty($effProxy) -or ($effProxy -notmatch '(?i)^socks' -and $effProxy -notmatch '[\s\x00-\x1f\x7f"''`]'))
+        if ($proxySafeForAria2) {
             $conn = if ($site -eq 'Bilibili') { 4 } else { 8 }
             $aria2Opts = "-x $conn -s $conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
             if (-not $manualProxy -and $sysProxy) { $aria2Opts += " --all-proxy=$sysProxy" }
@@ -2727,6 +2735,7 @@ function New-DownloadTask($jobObj, $planObj) {
         BurnOutPath      = ''
         BurnFinalOutPath = ''
         BurnEncLabel     = ''
+        ForceCpuFallback = $false
         LastSavedFile  = ''
         SavedFiles     = [System.Collections.Generic.List[string]]::new()
     }
@@ -2969,7 +2978,7 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
         if (Test-Path -LiteralPath $task.DlRecFile) { Remove-Item -LiteralPath $task.DlRecFile -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $task.DlLogOut)  { Remove-Item -LiteralPath $task.DlLogOut  -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $task.DlLogErr)  { Remove-Item -LiteralPath $task.DlLogErr  -Force -ErrorAction SilentlyContinue }
-        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:[%(filepath)j,%(webpage_url)j]'); $ytArgs.Add($task.DlRecFile)
+        $ytArgs.Add('--print-to-file'); $ytArgs.Add('after_move:[%(filepath|null)j,%(webpage_url|null)j]'); $ytArgs.Add($task.DlRecFile)
         $ytArgs.Add($task.Url)
     }
 
@@ -3257,10 +3266,11 @@ function Start-AsyncSubtitleFetch($task, [object]$track, [string]$prefix, [strin
 
     # Tier 2 (Direct Signed URL via curl.exe — 0 extra yt-dlp/Deno webpage hits, minimizes YouTube 429!)
     $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
-    if (-not $forceYtDlp -and $task.Plan.UseNoPlaylist -and -not [string]::IsNullOrWhiteSpace($track.DirectUrl) -and (Test-Path -LiteralPath $curlExe)) {
+    if (-not $forceYtDlp -and $task.Plan.UseNoPlaylist -and -not [string]::IsNullOrWhiteSpace($track.DirectUrl) -and (Test-WebUrl $track.DirectUrl) -and (Test-Path -LiteralPath $curlExe)) {
         $ext = if ($track.DirectExt) { $track.DirectExt } else { 'vtt' }
         $dstRaw = Join-Path $task.SubDir "$prefix.$($track.Code).$ext"
         $cArgs = [System.Collections.Generic.List[string]]::new()
+        $cArgs.Add('-q'); $cArgs.Add('--proto'); $cArgs.Add('=https,http'); $cArgs.Add('--proto-redir'); $cArgs.Add('=https,http')
         $cArgs.Add('-fsSL'); $cArgs.Add('--retry'); $cArgs.Add('1'); $cArgs.Add('--retry-delay'); $cArgs.Add('1')
         $cArgs.Add('--connect-timeout'); $cArgs.Add('12'); $cArgs.Add('--max-time'); $cArgs.Add('35')
         $cArgs.Add('-A'); $cArgs.Add('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36')
@@ -3503,10 +3513,14 @@ function Start-TaskFfmpegBurn($task) {
     $ffArgs.Add('-progress'); $ffArgs.Add($progName); $ffArgs.Add('-nostats')
 
     if ($plan.HardBurn) {
-        if ($null -eq $script:App.CachedEncoder) {
-            $script:App.CachedEncoder = Select-BestEncoderArgs $script:App.Cfg
+        if ($task.ForceCpuFallback) {
+            $enc = Select-BestEncoderArgs @{ PreferredEncoder = 'libx264' }
+        } else {
+            if ($null -eq $script:App.CachedEncoder) {
+                $script:App.CachedEncoder = Select-BestEncoderArgs $script:App.Cfg
+            }
+            $enc = $script:App.CachedEncoder
         }
-        $enc = $script:App.CachedEncoder
         $task.BurnEncLabel = $enc.Label
         $ffArgs.Add('-i'); $ffArgs.Add($rawFile)
         if ($hasSeparateAud) {
@@ -3946,8 +3960,9 @@ $script:App.PollTimer.Add_Tick({
                         Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
                     }
                     $t.BurnOutPath = ''
-                    if ($plan.HardBurn -and $script:App.CachedEncoder.Id -ne 'libx264') {
-                        $script:App.CachedEncoder = Select-BestEncoderArgs @{ PreferredEncoder = 'libx264' }
+                    if ($plan.HardBurn -and -not $t.ForceCpuFallback -and $script:App.CachedEncoder -and $script:App.CachedEncoder.Id -ne 'libx264') {
+                        # Task-local CPU fallback so a single bad clip never permanently disables GPU for later tasks
+                        $t.ForceCpuFallback = $true
                         Start-TaskFfmpegBurn $t
                         return
                     }

@@ -123,9 +123,16 @@ function Get-SystemProxyAddress {
         $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
         if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$reg.ProxyServer)) {
             $srv = ([string]$reg.ProxyServer).Trim()
-            if ($srv -match '(?i)https?=([^;\s]+)') { return "http://$($Matches[1])" }
-            if ($srv -notmatch '^[a-zA-Z]+://') { return "http://$srv" }
-            return $srv
+            $cand = ''
+            if ($srv -match '(?i)(?:^|;)https?=([^;\s]+)') { $cand = "http://$($Matches[1])" }
+            elseif ($srv -match '(?i)(?:^|;)socks(?:5h?|4a?)?=([^;\s]+)') { $cand = "socks5://$($Matches[1])" }
+            elseif ($srv -notmatch '[;=]' -and $srv -notmatch '^[a-zA-Z]+://') { $cand = "http://$srv" }
+            elseif ($srv -notmatch '[;=]') { $cand = $srv }
+            $uri = $null
+            if ($cand -and $cand -notmatch '[\s\x00-\x1f\x7f"''`]' -and $cand -match '(?i)^(?:https?|socks[45]h?)://' -and
+                [Uri]::TryCreate($cand, [UriKind]::Absolute, [ref]$uri) -and $uri.Host) {
+                return $cand
+            }
         }
     } catch {}
     return ''
@@ -136,6 +143,9 @@ function Get-SystemProxyAddress {
 # ============================================================================
 function New-CurlArgs($state, [string[]]$extraArgs) {
     $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('-q')
+    $argsList.Add('--proto');       $argsList.Add('=https')
+    $argsList.Add('--proto-redir'); $argsList.Add('=https')
     $effProxy = if ($state -and -not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy.Trim() } else { Get-SystemProxyAddress }
     if (-not [string]::IsNullOrWhiteSpace($effProxy)) {
         $argsList.Add('-x')
@@ -846,7 +856,8 @@ function Start-BackgroundMaintenance($state, [bool]$skipYtDlpCheck = $false) {
                 BiliApiRaw        = ''
                 BiliChecked       = $false
             }
-            $proxyArgs = if (-not [string]::IsNullOrWhiteSpace($c.Proxy)) { @('-x', $c.Proxy) } else { @() }
+            $proxyArgs = @('-q', '--proto', '=https', '--proto-redir', '=https')
+            if (-not [string]::IsNullOrWhiteSpace($c.Proxy)) { $proxyArgs += @('-x', $c.Proxy) }
 
             if ($c.BiliCookie -and (Test-Path -LiteralPath $c.BiliCookie)) {
                 $res.BiliChecked = $true
@@ -1413,6 +1424,7 @@ function Parse-MediaFormats($infoJson) {
                 CodecRaw     = $vcodec
                 CodecDesc    = $desc
                 BitrateKbps  = [int][Math]::Round($tbr)
+                BitrateText  = if ($tbr -gt 0) { "$([int][Math]::Round($tbr))k" } else { '-' }
                 SizeBytes    = $sizeBytes
                 SizeText     = if ($isHls -and $sizeBytes -gt 0) { "约 $(Format-FileSize $sizeBytes)" } else { Format-FileSize $sizeBytes }
                 HasAudio     = $hasAudio
@@ -1422,6 +1434,7 @@ function Parse-MediaFormats($infoJson) {
         } elseif ($acodec -ne 'none') {
             $ac = Get-AudioCodecInfo $acodec $ext
             $aDesc = if ($isHls) { "$($ac.Desc) [HLS分片·较慢]" } else { $ac.Desc }
+            $aBrVal = [int][Math]::Round($(if ($abr -gt 0) { $abr } else { $tbr }))
             $audioItems.Add([PSCustomObject]@{
                 FormatId    = [string]$f.format_id
                 Ext         = $ext
@@ -1430,7 +1443,8 @@ function Parse-MediaFormats($infoJson) {
                 CodecShort  = $ac.Short
                 CodecRaw    = $acodec
                 CodecDesc   = $aDesc
-                BitrateKbps = [int][Math]::Round($(if ($abr -gt 0) { $abr } else { $tbr }))
+                BitrateKbps = $aBrVal
+                BitrateText = if ($aBrVal -gt 0) { "${aBrVal}k" } else { '-' }
                 SizeBytes   = $sizeBytes
                 SizeText    = Format-FileSize $sizeBytes
                 Lang        = if ($f.language) { [string]$f.language } else { '' }
@@ -1445,7 +1459,7 @@ function Parse-MediaFormats($infoJson) {
             $audioItems.Add([PSCustomObject]@{
                 FormatId = $mux.FormatId; Ext = $mux.Ext; IsHls = $mux.IsHls
                 CodecShort = '内嵌'; CodecDesc = '保留视频内嵌音轨（如有）'; CodecRaw = 'embedded'
-                BitrateKbps = 0; SizeBytes = 0; SizeText = '-'; Lang = ''
+                BitrateKbps = 0; BitrateText = '-'; SizeBytes = 0; SizeText = '-'; Lang = ''
             })
         }
     }
@@ -2629,6 +2643,8 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [st
         $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
         if ($effProxy -match '(?i)^socks') {
             $aria2Note = 'yt-dlp 原生 10M 分块（SOCKS 代理自动回退）'
+        } elseif ($effProxy -and $effProxy -match '[\s\x00-\x1f\x7f"''`]') {
+            $aria2Note = 'yt-dlp 原生 10M 分块（代理格式不兼容 aria2c，自动回退）'
         } else {
             $aria2Conn = if ($aria2Connections -gt 0) { $aria2Connections } elseif ($site -eq 'Bilibili') { 4 } else { 8 }
             $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
@@ -2691,19 +2707,28 @@ function Stop-ProcessTree($proc) {
     } catch {}
 }
 
+$script:CancelCaptureDepth = 0
 function Enter-CancelCapture {
     if ([Console]::IsInputRedirected) { return }
     try {
-        $script:PrevTreatCtrlC = [Console]::TreatControlCAsInput
-        [Console]::TreatControlCAsInput = $true
-        while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+        if ($script:CancelCaptureDepth -le 0) {
+            $script:PrevTreatCtrlC = [Console]::TreatControlCAsInput
+            [Console]::TreatControlCAsInput = $true
+            while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+            $script:CancelCaptureDepth = 1
+        } else {
+            $script:CancelCaptureDepth++
+        }
     } catch {}
 }
 
 function Exit-CancelCapture {
     if ([Console]::IsInputRedirected) { return }
     try {
-        [Console]::TreatControlCAsInput = $script:PrevTreatCtrlC
+        if ($script:CancelCaptureDepth -gt 0) { $script:CancelCaptureDepth-- }
+        if ($script:CancelCaptureDepth -eq 0) {
+            [Console]::TreatControlCAsInput = $script:PrevTreatCtrlC
+        }
     } catch {}
 }
 
@@ -2987,8 +3012,12 @@ function Clear-InlineProgressLine {
     $script:LastBarLen = 0
 }
 
-function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载') {
+function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载', [bool]$AllowAria2Fallback = $true) {
     if ($script:CancelRequested) { return -99 }
+    $usedAria2 = $false
+    foreach ($a in $ytArgs) {
+        if ($a -eq 'https:aria2c' -or $a -eq 'http:aria2c') { $usedAria2 = $true; break }
+    }
     $runArgs = [System.Collections.Generic.List[string]]::new()
     $runArgs.AddRange([string[]]@(
         '--newline',
@@ -3012,6 +3041,7 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
     $pState = @{
         BarActive      = $false
         IsAria2        = $false
+        SawAria2Error  = $false
         StreamTag      = ''
         LastSize       = ''
         LastSpeed      = ''
@@ -3149,6 +3179,9 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
             $pState.LastSize = ''; $pState.LastSpeed = ''; $pState.LastEta = ''; $pState.LastSpeedTime = [DateTime]::MinValue; $pState.LastRedirected = -25
         }
 
+        if ($line -match '(?i)aria2c exited with code|aria2c.*(?:SSL|certificate|TLS|error)') {
+            $pState.SawAria2Error = $true
+        }
         if ($line -match '^\[download\] Destination:\s*(.+)$') {
             $destLow = $Matches[1].Trim().ToLowerInvariant()
             $pState.StreamTag = if ($destLow -match '\.(m4a|opus|mp3|flac|aac|wav|ogg)$') { '·音轨' } else { '·视频' }
@@ -3188,6 +3221,21 @@ function Invoke-YtDlpWithProgress([string[]]$ytArgs, [string]$barLabel = '下载
             } elseif (-not [Console]::IsOutputRedirected) {
                 [Console]::WriteLine(); $script:LastBarLen = 0
             }
+        }
+        if ($exitCode -ne 0 -and $exitCode -ne -99 -and -not $script:CancelRequested -and $AllowAria2Fallback -and $usedAria2 -and $pState.SawAria2Error) {
+            Write-Host "[自动抗错续传] 检测到 aria2c 异常退出，自动回退为 yt-dlp 原生 10M 分块续传..." -ForegroundColor Yellow
+            $fbArgs = [System.Collections.Generic.List[string]]::new()
+            for ($idx = 0; $idx -lt $ytArgs.Length; $idx++) {
+                $cur = $ytArgs[$idx]
+                if ($cur -eq '--downloader' -and ($idx + 1) -lt $ytArgs.Length -and $ytArgs[$idx + 1] -match '^(?:http|https):aria2c$') {
+                    $idx++; continue
+                }
+                if ($cur -eq '--downloader-args' -and ($idx + 1) -lt $ytArgs.Length -and $ytArgs[$idx + 1] -like 'aria2c:*') {
+                    $idx++; continue
+                }
+                $fbArgs.Add($cur)
+            }
+            return (Invoke-YtDlpWithProgress -ytArgs $fbArgs.ToArray() -barLabel $barLabel -AllowAria2Fallback $false)
         }
         return $exitCode
     } finally {
@@ -3503,7 +3551,7 @@ function Invoke-SplitBurnOnVideo(
         if ($LASTEXITCODE -ne 0) { return $false }
 
         $segs = @(Get-ChildItem -LiteralPath $splitDir -Filter 'seg_*.mkv' -File -ErrorAction SilentlyContinue | Sort-Object Name)
-        if ($segs.Count -ne 2 -or $segs[0].Length -lt 8192 -or $segs[1].Length -lt 8192) { return $false }
+        if ($segs.Count -ne 2 -or -not (Test-ValidVideoOutput $segs[0].FullName) -or -not (Test-ValidVideoOutput $segs[1].FullName)) { return $false }
 
         $d0 = Get-VideoDurationSeconds $segs[0].FullName
         $d1 = Get-VideoDurationSeconds $segs[1].FullName
@@ -3820,7 +3868,7 @@ function Poll-BurnPipeline($pipe, [switch]$BreakLineBeforeLog) {
         $reaped = $true
         if ($BreakLineBeforeLog) { Clear-InlineProgressLine; $BreakLineBeforeLog = $false }
 
-        $ok = ($job.Proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $job.OutFile) -and (Get-Item -LiteralPath $job.OutFile).Length -gt 1024)
+        $ok = ($job.Proc.ExitCode -eq 0 -and (Test-ValidVideoOutput $job.OutFile))
         if ($ok) {
             if ($pipe.Choice.KeepAss -and (Test-Path -LiteralPath $job.AssPath)) {
                 Copy-Item -LiteralPath $job.AssPath -Destination (Join-Path $job.OutDir "$($job.OutBase) [$($job.Tag)].ass") -Force
@@ -3935,6 +3983,7 @@ function Submit-BurnPipelineJob(
     }
 
     Wait-BurnPipelineSlot $pipe
+    if ($script:CancelRequested) { return }
 
     # Re-check Long-Tail Rescue in case waiting emptied all other active slots
     if ($isLongTail -and $pipe.ActiveJobs.Count -eq 0) {
@@ -4113,7 +4162,7 @@ function Invoke-ParallelDownloadPool([object[]]$tasks, $state, [int]$maxWorkers 
                     '--newline', '--color', 'never', '--progress-delta', '0.25',
                     '--progress-template', 'download:@@PROG@@|%(progress._percent_str)s|%(progress.status)s|%(progress._speed_str)s|%(info.vcodec)s|%(info.acodec)s',
                     '--progress-template', 'postprocess:@@POST@@|%(progress.postprocessor)s|%(progress.status)s',
-                    '--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $wRec
+                    '--print-to-file', 'after_move:[%(filepath|null)j,%(webpage_url|null)j]', $wRec
                 ))
                 $argsList.AddRange($wCtx.BaseArgs)
                 # Override BaseArgs's -N 8 down to 4 per worker (2 workers x 4 = 8 total) to prevent site rate-limiting
@@ -4230,7 +4279,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
         try {
             $dl = [System.Collections.Generic.List[string]]::new()
             $dl.AddRange($ctx.BaseArgs)
-            $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $recFile, $url))
+            $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath|null)j,%(webpage_url|null)j]', $recFile, $url))
             $ok = ((Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载') -eq 0)
             if ($ok) { Write-UrlShortcutsFromRecord -recordFile $recFile -fallbackUrl $url -state $state }
             return $ok
@@ -4265,12 +4314,12 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
         for ($i = 1; $i -lt $choice.Audios.Count; $i++) {
             $a = $choice.Audios[$i]
             $spec = if ($choice.IsMultiP) { "$($a.FormatId)/ba/b" } else { $a.FormatId }
-            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true; IsVideoOnly = $false })
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true; IsVideoOnly = $false; NeedsAudioExtract = ($a.CodecRaw -eq 'embedded') })
         }
     } else {
         foreach ($a in $choice.Audios) {
             $spec = if ($choice.IsMultiP) { "$($a.FormatId)/ba/b" } else { $a.FormatId }
-            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true; IsVideoOnly = $false })
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = "纯音频: $($a.CodecShort) ($($a.BitrateKbps)k)"; IsAudioOnly = $true; IsVideoOnly = $false; NeedsAudioExtract = ($a.CodecRaw -eq 'embedded') })
         }
     }
 
@@ -4292,6 +4341,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 $extra.AddRange([string[]]@('--yes-playlist', '-I', "$epIdx", '-f', $job.FormatSpec))
                 if ($choice.WriteExtraSub) { $extra.AddRange([string[]]@('--write-subs', '--all-subs')) }
                 if ($job.IsAudioOnly -and $choice.AudioMp3) { $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                elseif ($job.IsAudioOnly -and $job.NeedsAudioExtract) { $extra.Add('-x') }
                 if ($choice.UseSubfolder) { $extra.AddRange([string[]]@('-o', "%(playlist_title)s/P%(playlist_index)$pad - %(title)s [%(id)s].%(ext)s")) }
                 $poolTasks.Add([PSCustomObject]@{
                     Label       = "P$epIdx ($($job.Label))"
@@ -4395,6 +4445,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 $dl.AddRange([string[]]@('-f', $job.FormatSpec))
                 if ($choice.WriteExtraSub -and $j -eq 0) { $dl.AddRange([string[]]@('--write-subs', '--all-subs')) }
                 if ($job.IsAudioOnly -and $choice.AudioMp3) { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
+                elseif ($job.IsAudioOnly -and $job.NeedsAudioExtract) { $dl.Add('-x') }
 
                 if ($choice.IsMultiP -and $choice.UseSubfolder) {
                     $tpl = if ($multiFmt) { "%(playlist_title)s/P%(playlist_index)$pad - %(title)s [%(id)s-%(format_id)s].%(ext)s" }
@@ -4409,7 +4460,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 $pathRecord = Join-Path $workDir "downloaded_path_$j.txt"
                 if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
                 if ($job.IsVideoOnly) { $dl.AddRange($VideoOnlyTitle) }
-                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $pathRecord))
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath|null)j,%(webpage_url|null)j]', $pathRecord))
 
                 $dl.Add($url)
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
@@ -4512,7 +4563,7 @@ function Invoke-Download([string]$url, $state) {
                     '6' { $dl.AddRange($VideoOnlyTitle); $dl.AddRange([string[]]@('-f', 'bv*[acodec=none]/bv*')) }
                     default { Write-Host "无效选项，已取消。" -ForegroundColor Red; return }
                 }
-                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $recFile, $url))
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath|null)j,%(webpage_url|null)j]', $recFile, $url))
                 Write-Host "`n开始下载（过程中随时按 Esc 或 Ctrl+C 可立即急停并取消）..." -ForegroundColor Cyan
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
                 $dlExit = Invoke-YtDlpWithProgress -ytArgs $dl.ToArray() -barLabel '下载'
@@ -4825,11 +4876,12 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         $sum  = "[手动纯音] $($aObj.CodecShort) ($($aObj.BitrateText))$(if ($chkMp3.Checked) { ' -> MP3' }) ($spec)"
     }
     $out = [PSCustomObject]@{
-        FormatSpec  = $spec
-        Summary     = $sum
-        IsAudioOnly = $isAudOnly
-        IsVideoOnly = $isVidOnly
-        AudioMp3    = ($isAudOnly -and $chkMp3.Checked)
+        FormatSpec        = $spec
+        Summary           = $sum
+        IsAudioOnly       = $isAudOnly
+        IsVideoOnly       = $isVidOnly
+        AudioMp3          = ($isAudOnly -and $chkMp3.Checked)
+        NeedsAudioExtract = ($isAudOnly -and $aObj -and $aObj.CodecRaw -eq 'embedded')
     }
     $form.Dispose()
     return $out
@@ -5302,8 +5354,9 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
             FormatSpec  = if ($ct) { $ct.FormatSpec }  else { $uniFmt }
             IsAudioOnly = if ($ct) { $ct.IsAudioOnly } else { $uniAudioOnly }
             IsVideoOnly = if ($ct) { [bool]$ct.IsVideoOnly } else { $uniVideoOnly }
-            AudioMp3    = if ($ct) { $ct.AudioMp3 }    else { ($uniAudioOnly -and $chkBatchMp3.Checked) }
-            TrackLabel  = if ($ct) { $ct.Summary }     else { '' }
+            AudioMp3          = if ($ct) { $ct.AudioMp3 }    else { ($uniAudioOnly -and $chkBatchMp3.Checked) }
+            NeedsAudioExtract = if ($ct) { [bool]$ct.NeedsAudioExtract } else { $false }
+            TrackLabel        = if ($ct) { $ct.Summary }     else { '' }
         })
     }
 
@@ -5437,6 +5490,8 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $extra.AddRange([string[]]@('-f', $it.FormatSpec)) }
                 if ($it.IsAudioOnly -and $it.AudioMp3) {
                     $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
+                } elseif ($it.IsAudioOnly -and $it.NeedsAudioExtract) {
+                    $extra.Add('-x')
                 } elseif (-not $it.IsAudioOnly -and -not [string]::IsNullOrWhiteSpace($cfg.MergeFormat)) {
                     $extra.AddRange([string[]]@('--merge-output-format', $cfg.MergeFormat))
                 }
@@ -5539,6 +5594,8 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $dl.AddRange([string[]]@('-f', $it.FormatSpec)) }
                 if ($it.IsAudioOnly -and $it.AudioMp3) {
                     $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
+                } elseif ($it.IsAudioOnly -and $it.NeedsAudioExtract) {
+                    $dl.Add('-x')
                 } elseif (-not $it.IsAudioOnly -and -not [string]::IsNullOrWhiteSpace($cfg.MergeFormat)) {
                     $dl.AddRange([string[]]@('--merge-output-format', $cfg.MergeFormat))
                 }
@@ -5549,7 +5606,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $pathRecord = Join-Path $workDir "batch_path_$i.txt"
                 if (Test-Path -LiteralPath $pathRecord) { Remove-Item -LiteralPath $pathRecord -Force -ErrorAction SilentlyContinue }
                 if ($it.IsVideoOnly) { $dl.AddRange($VideoOnlyTitle) }
-                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath)j,%(webpage_url)j]', $pathRecord))
+                $dl.AddRange([string[]]@('--print-to-file', 'after_move:[%(filepath|null)j,%(webpage_url|null)j]', $pathRecord))
 
                 $dl.Add($u)
                 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
@@ -6344,7 +6401,7 @@ try {
             '^[uU]$' { Show-UpdateManager -state $state; continue }
             '^[oO]$' {
                 if (-not (Test-Path -LiteralPath $state.DownloadDir)) { New-Item -ItemType Directory -Path $state.DownloadDir -Force | Out-Null }
-                Start-Process explorer.exe $state.DownloadDir
+                Start-Process explorer.exe -ArgumentList "`"$($state.DownloadDir)`""
                 continue
             }
             '^[dD]$' {
@@ -6383,7 +6440,7 @@ try {
                 Start-Sleep -Milliseconds 900
                 continue
             }
-            '^[cC]$' { Start-Process notepad.exe $ConfFile; continue }
+            '^[cC]$' { Start-Process notepad.exe -ArgumentList "`"$ConfFile`""; continue }
             default {
                 $parsedInput = Extract-Urls $userInput
                 if ($parsedInput.Urls.Count -eq 1) {

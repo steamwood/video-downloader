@@ -45,7 +45,7 @@ except ImportError:
 APP_VERSION = "v1.6.0"
 # Separate the default title-based filename before yt-dlp checks for an existing download.
 VIDEO_ONLY_TITLE = ["--replace-in-metadata", "title", r"\Z", " [VideoOnly]"]
-OUTPUT_RECORD = "after_move:[%(filepath)j,%(webpage_url)j]"
+OUTPUT_RECORD = "after_move:[%(filepath|null)j,%(webpage_url|null)j]"
 APP_REPO = "steamwood/video-downloader"
 
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "video-downloader"
@@ -1221,6 +1221,8 @@ def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", overrid
         eff_proxy = manual_proxy or get_system_proxy()
         if eff_proxy.lower().startswith("socks"):
             aria2_note = "yt-dlp 原生 10M 分块（SOCKS 代理自动回退）"
+        elif eff_proxy and any(c.isspace() or c in "\"'`" or ord(c) < 32 or ord(c) == 127 for c in eff_proxy):
+            aria2_note = "yt-dlp 原生 10M 分块（代理格式不兼容 aria2c，自动回退）"
         else:
             conn = aria2_conn if aria2_conn > 0 else (4 if site == "Bilibili" else 8)
             a_opts = f"-x {conn} -s {conn} -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
