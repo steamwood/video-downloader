@@ -3,15 +3,26 @@
 
 const HOST_NAME = "com.steamwood.videodownloader";
 
+function webHost(url) {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url) || /[\s\x00-\x1f\x7f\\"]/.test(url)) return "";
+  try {
+    const u = new URL(url);
+    return u.username || u.password || u.port === "0" ? "" : u.hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return "";
+  }
+}
+
 function detectSite(url) {
-  const u = (url || "").toLowerCase();
-  if (u.includes("bilibili.com") || u.includes("b23.tv") || u.includes("bili2233.cn")) return "Bilibili";
-  if (u.includes("youtube.com") || u.includes("youtu.be")) return "YouTube";
-  if (u.includes("douyin.com") || u.includes("iesdouyin.com")) return "Douyin";
-  if (u.includes("twitter.com") || u.includes("x.com")) return "X_Twitter";
-  if (u.includes("tiktok.com")) return "TikTok";
-  if (u.includes("vimeo.com")) return "Vimeo";
-  if (u.includes("nicovideo.jp")) return "Niconico";
+  const host = webHost(url);
+  const matches = (domain) => host === domain || host.endsWith("." + domain);
+  if (matches("bilibili.com") || matches("b23.tv") || matches("bili2233.cn")) return "Bilibili";
+  if (matches("youtube.com") || matches("youtu.be")) return "YouTube";
+  if (matches("douyin.com") || matches("iesdouyin.com")) return "Douyin";
+  if (matches("twitter.com") || matches("x.com")) return "X_Twitter";
+  if (matches("tiktok.com")) return "TikTok";
+  if (matches("vimeo.com")) return "Vimeo";
+  if (matches("nicovideo.jp")) return "Niconico";
   return "Other";
 }
 
@@ -24,6 +35,7 @@ function cookiesToNetscape(cookies) {
   const seen = new Set();
   for (const c of cookies) {
     if (!c || !c.domain || !c.name) continue;
+    if ([c.domain, c.path, c.name, c.value].some(v => /[\r\n\t\0]/.test(v))) continue;
     const key = `${c.domain}|${c.path || "/"}|${c.name}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -52,16 +64,13 @@ function getCookiesCompat(query) {
 }
 
 async function collectSiteCookies(url, site) {
+  if (!webHost(url)) return {hasLoginCookie: false, cookieCount: 0, cookiesNetscape: ""};
   try {
     let cookies = [];
     if (site === "Bilibili") {
       cookies = await getCookiesCompat({ domain: "bilibili.com" });
     } else if (site === "YouTube") {
-      const [yt, gg] = await Promise.all([
-        getCookiesCompat({ domain: "youtube.com" }),
-        getCookiesCompat({ domain: "google.com" })
-      ]);
-      cookies = [...yt, ...gg];
+      cookies = await getCookiesCompat({ domain: "youtube.com" });
     } else {
       cookies = await getCookiesCompat({ url });
     }
@@ -102,7 +111,7 @@ function sendNative(payload) {
           });
           return;
         }
-        resolve(response || { ok: true });
+        resolve(response || { ok: false, error: "本地宿主未返回结果" });
       });
     } catch (e) {
       resolve({ ok: false, error: String(e), notRegistered: true });
@@ -111,7 +120,7 @@ function sendNative(payload) {
 }
 
 async function launchDownload(url, title, mode = "window", theme = "system") {
-  if (!url || !/^https?:\/\//i.test(url)) {
+  if (!webHost(url)) {
     return { ok: false, error: "当前页面不是可下载的网页链接" };
   }
   const site = detectSite(url);

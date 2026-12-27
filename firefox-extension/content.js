@@ -245,6 +245,7 @@
     btn.setAttribute("aria-label", "视频下载器");
     btn.innerHTML = svg;
     btn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
       triggerDownload(btn, "window");
