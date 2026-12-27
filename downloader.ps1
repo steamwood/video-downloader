@@ -1184,7 +1184,17 @@ function Import-CookieContent([string]$rawText, [string]$sourceLabel, $state) {
         else                                     { 'cookies.txt' }
 
     $targetPath = Join-Path $BaseDir $targetName
-    [System.IO.File]::WriteAllText($targetPath, $rawText.Trim() + "`r`n", [System.Text.UTF8Encoding]::new($false))
+    $tmpPath = Join-Path $BaseDir ("_tmp_ck_{0}_{1}.tmp" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $rawText.Trim() + "`r`n", [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $targetPath) {
+            [System.IO.File]::Replace($tmpPath, $targetPath, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $targetPath)
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+    }
     $state.CookieMode = 'file'
     Save-LauncherState $state
     Write-Host "[已导入] 已保存到 $targetName（共 $($lines.Count) 条 Cookie），正在验证登录状态..." -ForegroundColor Green
@@ -1258,8 +1268,12 @@ function Show-CookieManager($state) {
             }
             '2' { Import-LatestCookieFromDownloads $state }
             '3' {
+                if ([Console]::IsInputRedirected) {
+                    Write-Host "[提示] 当前为非交互重定向输入，已跳过系统剪贴板读取。" -ForegroundColor Yellow
+                    continue
+                }
                 $clip = ''
-                try { $clip = Get-Clipboard -Format Text -ErrorAction SilentlyContinue } catch {}
+                try { $clip = Get-Clipboard -Format Text -Raw -ErrorAction SilentlyContinue } catch {}
                 Import-CookieContent -rawText $clip -sourceLabel '剪贴板' -state $state | Out-Null
             }
             '4' {
@@ -3629,6 +3643,16 @@ function Invoke-SplitBurnOnVideo(
     }
 }
 
+function Test-ValidVideoOutput([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $false }
+    try {
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -le 0) { return $false }
+    } catch { return $false }
+    if (-not (Test-Path -LiteralPath $FfprobeExe)) { return $true }
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', $path)
+    return ($r.ExitCode -eq 0 -and $r.FirstLine.Trim().ToLowerInvariant() -eq 'video')
+}
+
 function Invoke-BurnSubtitleOnVideo(
     [string]$videoPath,
     [string]$priSrt,
@@ -3684,6 +3708,7 @@ function Invoke-BurnSubtitleOnVideo(
     $assPath = Join-Path $workDir 'merged.ass'
     Build-MergedAssFile -primarySrt $priSrt -secondarySrt $secSrt -outAssPath $assPath -videoW $dims.Width -videoH $dims.Height -fontScale $choice.FontScale
     $metaArgs = Get-FfmpegMetadataArgs -sourceUrl $SourceUrl -metaInputIndex 0
+    $tmpOut   = Join-Path $outDir ("_tmp_burn_{0}_{1}{2}" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 6), $outExt)
 
     if ($choice.HardBurn) {
         Write-Host "正在使用 $($encObj.Label) 硬压字幕（$audioNote），请稍候..." -ForegroundColor Cyan
@@ -3712,29 +3737,47 @@ function Invoke-BurnSubtitleOnVideo(
                 $curEnc = $chain[$k]
                 $curAud = if ($k -eq 0) { $audioArgs } else { @('-c:a', 'aac', '-b:a', '192k') }
                 if ($k -gt 0) {
+                    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
                     Write-Host "[提示] 上一编码器未通过，自动回退为 $($curEnc.Label) 继续压制..." -ForegroundColor Yellow
                 }
                 $vArgs  = Get-EncoderFfmpegArgs $curEnc.Id $choice.QualityTier
                 $preIn  = if ($curEnc.IsGpu) { @('-hwaccel', 'auto') } else { @() }
-                $ffArgs = @('-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $curAud + $metaArgs + @('-movflags', '+faststart', $outFile)
+                $ffArgs = @('-y') + $preIn + @('-i', $videoPath, '-map', '0:v:0', '-map', '0:a?', '-vf', 'ass=merged.ass') + $vArgs + $curAud + $metaArgs + @('-movflags', '+faststart', $tmpOut)
                 $ffExit = Invoke-FfmpegWithProgress -ffArgs $ffArgs -totalSeconds $totalSec -barLabel "$($curEnc.Short)压制"
-                if ($ffExit -eq 0 -or $ffExit -eq -99 -or $script:CancelRequested) { break }
+                if ($ffExit -eq -99 -or $script:CancelRequested) { break }
+                if ($ffExit -eq 0 -and (Test-ValidVideoOutput $tmpOut)) { break }
+                $ffExit = 1
             }
         } else {
-            $mkvArgs = @('-hide_banner', '-loglevel', 'warning', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $outFile)
+            $mkvArgs = @('-hide_banner', '-loglevel', 'warning', '-y', '-i', $videoPath, '-i', 'merged.ass', '-map', '0:v:0', '-map', '0:a?', '-map', '1:0') + $metaArgs + @('-c', 'copy', '-disposition:s:0', 'default', $tmpOut)
             & $FfmpegExe @mkvArgs | Out-Host
             $ffExit = $LASTEXITCODE
         }
     } finally { Pop-Location }
 
     if ($ffExit -eq -99 -or $script:CancelRequested) {
-        if ($videoPath -ne $outFile -and (Test-Path -LiteralPath $outFile)) { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
         Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
         return $false
     }
-    if ($ffExit -ne 0 -or -not (Test-Path -LiteralPath $outFile)) {
+    if ($ffExit -ne 0 -or -not (Test-ValidVideoOutput $tmpOut)) {
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
         Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
         Write-Host "[失败] FFmpeg 压制字幕失败（无字幕原片已保留: $videoPath）。" -ForegroundColor Red
+        return $false
+    }
+    if (Test-Path -LiteralPath $outFile) {
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+        Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
+        Write-Host "[失败] 已存在同名字幕成片，请先改名或移走：$outFile" -ForegroundColor Red
+        return $false
+    }
+    try {
+        [System.IO.File]::Move($tmpOut, $outFile)
+    } catch {
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+        Write-UrlShortcutForMedia -mediaPath $videoPath -sourceUrl $SourceUrl -state $State
+        Write-Host "[失败] 写入字幕成片失败：$($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
     if ($choice.KeepAss) { Copy-Item -LiteralPath $assPath -Destination (Join-Path $outDir "$outBase [$tag].ass") -Force }

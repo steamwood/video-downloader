@@ -457,6 +457,18 @@ namespace VideoDownloaderNativeHost
                 {
                     Process p = Process.GetProcessById(pid);
                     if (p == null || p.HasExited) return null;
+                    string pname = (p.ProcessName ?? "").ToLowerInvariant();
+                    if (pname != "powershell" && pname != "pwsh") return null;
+                    long savedStart = 0L;
+                    if (obj.ContainsKey("processStartUtc") && obj["processStartUtc"] != null)
+                    {
+                        try { savedStart = Convert.ToInt64(obj["processStartUtc"]); } catch { }
+                    }
+                    if (savedStart > 0L)
+                    {
+                        long actualStart = p.StartTime.ToUniversalTime().Ticks;
+                        if (Math.Abs(actualStart - savedStart) > TimeSpan.FromSeconds(5).Ticks) return null;
+                    }
                 }
                 catch { return null; }
 
@@ -490,8 +502,17 @@ namespace VideoDownloaderNativeHost
 
         private static void WriteInstanceState(int guiPid, long hwnd, string url, string canonicalKey, bool isBusy)
         {
+            long startTicks = 0L;
+            try
+            {
+                Process p = Process.GetProcessById(guiPid);
+                if (p != null && !p.HasExited) startTicks = p.StartTime.ToUniversalTime().Ticks;
+            }
+            catch { }
             Dictionary<string, object> obj = new Dictionary<string, object> {
                 { "pid", guiPid },
+                { "processStartUtc", startTicks },
+                { "baseDir", BaseDir },
                 { "hwnd", hwnd },
                 { "url", url },
                 { "canonicalKey", canonicalKey },

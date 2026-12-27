@@ -158,6 +158,14 @@ function Read-ExistingInstance {
         if (-not $obj -or -not $obj.pid) { return $null }
         $proc = Get-Process -Id ([int]$obj.pid) -ErrorAction SilentlyContinue
         if (-not $proc -or $proc.HasExited) { return $null }
+        $pname = ([string]$proc.ProcessName).ToLowerInvariant()
+        if ($pname -notin @('powershell','pwsh')) { return $null }
+        if ($obj.PSObject.Properties['processStartUtc'] -and [long]$obj.processStartUtc -gt 0) {
+            try {
+                $actualStart = $proc.StartTime.ToUniversalTime().Ticks
+                if ([Math]::Abs($actualStart - [long]$obj.processStartUtc) -gt ([TimeSpan]::FromSeconds(5).Ticks)) { return $null }
+            } catch { return $null }
+        }
         $known = @()
         if ($obj.knownKeys) { $known = @($obj.knownKeys | ForEach-Object { [string]$_ }) }
         elseif ($obj.canonicalKey) { $known = @([string]$obj.canonicalKey) }
@@ -174,14 +182,21 @@ function Read-ExistingInstance {
 }
 
 function Write-InstanceState([int]$guiPid, [long]$hwnd, [string]$url, [string]$canonicalKey, [bool]$isBusy = $false) {
+    $startTicks = 0L
+    try {
+        $gp = Get-Process -Id $guiPid -ErrorAction SilentlyContinue
+        if ($gp -and -not $gp.HasExited) { $startTicks = $gp.StartTime.ToUniversalTime().Ticks }
+    } catch {}
     $obj = @{
-        pid          = $guiPid
-        hwnd         = $hwnd
-        url          = $url
-        canonicalKey = $canonicalKey
-        knownKeys    = @($canonicalKey)
-        isBusy       = $isBusy
-        updatedAt    = (Get-Date).ToString('o')
+        pid             = $guiPid
+        processStartUtc = $startTicks
+        baseDir         = $BaseDir
+        hwnd            = $hwnd
+        url             = $url
+        canonicalKey    = $canonicalKey
+        knownKeys       = @($canonicalKey)
+        isBusy          = $isBusy
+        updatedAt       = (Get-Date).ToString('o')
     }
     Write-FileAtomicUtf8NoBom -destPath $InstanceFile -content ($obj | ConvertTo-Json -Compress)
 }

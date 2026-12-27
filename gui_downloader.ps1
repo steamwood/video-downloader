@@ -1802,10 +1802,11 @@ $script:App = @{
     SyncingUi       = $false
     AdvExpanded     = $false
 
-    # Draft (currently displayed in top config form)
-    DraftJob        = $null
+    # Draft (currently displayed in top config form) — pre-seeded with $initJob so SourceInitialized never writes an empty key!
+    DraftJob        = $initJob
     DraftWorkDir    = ''
-    HasPendingDraft = $true
+    HasPendingDraft = ($initJob.mode -eq 'window' -or [bool]$PreviewMode)
+    AutoClosing     = $false
     Parsed          = $null
     SubTracks       = @()
     SubHintBase     = '（正在探测字幕轨...）'
@@ -1850,39 +1851,73 @@ foreach ($cn in $ctrlNames) { $script:App[$cn] = $window.FindName($cn) }
 # ============================================================================
 # 4. Single-Instance State Sync & Theme Engine
 # ============================================================================
+$script:ProcessStartUtcTicks = try { (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks } catch { 0L }
+
+function Invoke-WithInstanceMutex([scriptblock]$action) {
+    $mutex = [System.Threading.Mutex]::new($false, 'Local\SteamwoodVideoDownloaderSingleInstance')
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(2500) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+        & $action
+    } finally {
+        if ($locked) { try { $mutex.ReleaseMutex() } catch {} }
+        $mutex.Dispose()
+    }
+}
+
+function Test-ValidVideoOutput([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $false }
+    try {
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -le 0) { return $false }
+    } catch { return $false }
+    if (-not (Test-Path -LiteralPath $FfprobeExe)) { return $true }
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=codec_type','-of','csv=p=0',$path)
+    return ($r.ExitCode -eq 0 -and $r.FirstLine.Trim().ToLowerInvariant() -eq 'video')
+}
+
 function Update-InstanceRegistryFile {
     if (-not [string]::IsNullOrWhiteSpace($ScreenshotOut)) { return }
-    try {
-        $known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey) {
-            [void]$known.Add($script:App.DraftJob.canonicalKey)
-        }
-        $isBusy = $false
-        foreach ($t in $script:App.Tasks) {
-            if ($t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
-                $isBusy = $true
-                if ($t.CanonicalKey) { [void]$known.Add($t.CanonicalKey) }
+    Invoke-WithInstanceMutex {
+        $tmpI = $null
+        try {
+            $known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey) {
+                [void]$known.Add($script:App.DraftJob.canonicalKey)
             }
+            $isBusy = $false
+            foreach ($t in $script:App.Tasks) {
+                if ($t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
+                    $isBusy = $true
+                    if ($t.CanonicalKey) { [void]$known.Add($t.CanonicalKey) }
+                }
+            }
+            # When all tasks finished (idle/countdown), clear canonicalKey so re-clicking the same video cancels countdown & reloads!
+            $primaryKey = if ($script:App.HasPendingDraft -and $script:App.DraftJob) {
+                $script:App.DraftJob.canonicalKey
+            } elseif ($isBusy -and $script:App.ActiveTask) {
+                $script:App.ActiveTask.CanonicalKey
+            } else { '' }
+            $instObj = @{
+                pid             = $PID
+                processStartUtc = $script:ProcessStartUtcTicks
+                baseDir         = $BaseDir
+                hwnd            = $script:App.Hwnd
+                url             = if ($script:App.HasPendingDraft -and $script:App.DraftJob) { $script:App.DraftJob.url } elseif ($isBusy -and $script:App.ActiveTask) { $script:App.ActiveTask.Url } else { '' }
+                canonicalKey    = $primaryKey
+                knownKeys       = @($known)
+                isBusy          = $isBusy
+                updatedAt       = (Get-Date).ToString('o')
+            }
+            $tmpI = "$InstanceFile.$PID.tmp"
+            [System.IO.File]::WriteAllText($tmpI, ($instObj | ConvertTo-Json -Compress), $utf8NoBom)
+            if (Test-Path -LiteralPath $InstanceFile) {
+                [IO.File]::Replace($tmpI, $InstanceFile, [NullString]::Value)
+            } else {
+                [IO.File]::Move($tmpI, $InstanceFile)
+            }
+        } catch {} finally {
+            if ($tmpI) { Remove-Item -LiteralPath $tmpI -Force -ErrorAction SilentlyContinue }
         }
-        $primaryKey = if ($script:App.DraftJob) { $script:App.DraftJob.canonicalKey } elseif ($script:App.ActiveTask) { $script:App.ActiveTask.CanonicalKey } else { '' }
-        $instObj = @{
-            pid          = $PID
-            hwnd         = $script:App.Hwnd
-            url          = if ($script:App.DraftJob) { $script:App.DraftJob.url } else { '' }
-            canonicalKey = $primaryKey
-            knownKeys    = @($known)
-            isBusy       = $isBusy
-            updatedAt    = (Get-Date).ToString('o')
-        }
-        $tmpI = "$InstanceFile.$PID.tmp"
-        [System.IO.File]::WriteAllText($tmpI, ($instObj | ConvertTo-Json -Compress), $utf8NoBom)
-        if (Test-Path -LiteralPath $InstanceFile) {
-            [IO.File]::Replace($tmpI, $InstanceFile, [NullString]::Value)
-        } else {
-            [IO.File]::Move($tmpI, $InstanceFile)
-        }
-    } catch {} finally {
-        if ($tmpI) { Remove-Item -LiteralPath $tmpI -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -2352,6 +2387,7 @@ function Show-CompletionSummary {
             $script:App.CountdownSec--
             if ($script:App.CountdownSec -le 0) {
                 $script:App.CloseTimer.Stop()
+                $script:App.AutoClosing = $true
                 $script:App.Win.Close()
             } else {
                 $script:App.CountdownText.Text = "$($script:App.CountdownSec) 秒后自动关闭"
@@ -2687,9 +2723,10 @@ function New-DownloadTask($jobObj, $planObj) {
         BurnStartTime    = [DateTime]::UtcNow
         BurnProgFile     = ''
         BurnErrFile    = ''
-        BurnAssPath    = ''
-        BurnOutPath    = ''
-        BurnEncLabel   = ''
+        BurnAssPath      = ''
+        BurnOutPath      = ''
+        BurnFinalOutPath = ''
+        BurnEncLabel     = ''
         LastSavedFile  = ''
         SavedFiles     = [System.Collections.Generic.List[string]]::new()
     }
@@ -3030,9 +3067,12 @@ function Parse-DownloadTailProgress([string]$tail, [string]$priorStreamLabel = '
 
 # ---- Non-Blocking 3-Tier Subtitle Acquisition (0ms Embedded -> Direct Signed URL -> yt-dlp Fallback) ----
 function Save-RawDirectEntryWithoutBurn($task, $entry) {
-    # Zero-data-loss fallback when subtitles couldn't be obtained in Direct-Burn mode:
-    # Losslessly remux raw video + raw audio straight into final MP4!
+    # Zero-data-loss fallback when subtitles couldn't be obtained or burn failed in Direct-Burn mode:
+    # 1) Losslessly remux raw video + raw audio into final MP4 in $task.EffDir
+    # 2) If MP4 container rejects codecs (e.g. VP9/Opus), remux losslessly into MKV in $task.EffDir
+    # 3) If remuxing fails completely, move raw files OUT of %TEMP% into $task.EffDir so Closing never deletes them!
     if ($entry.IsDirectRaw) {
+        $hasAud = ($entry.RawAudioPath -and (Test-Path -LiteralPath $entry.RawAudioPath) -and -not $task.Plan.IsVideoOnly)
         $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase).mp4"
         if (Test-Path -LiteralPath $outMp4) {
             $outMp4 = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mp4"
@@ -3040,7 +3080,7 @@ function Save-RawDirectEntryWithoutBurn($task, $entry) {
         $ffArgs = [System.Collections.Generic.List[string]]::new()
         $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
         $ffArgs.Add('-i'); $ffArgs.Add($entry.FilePath)
-        if ($entry.RawAudioPath -and (Test-Path -LiteralPath $entry.RawAudioPath) -and -not $task.Plan.IsVideoOnly) {
+        if ($hasAud) {
             $ffArgs.Add('-i'); $ffArgs.Add($entry.RawAudioPath)
             $ffArgs.Add('-map'); $ffArgs.Add('0:v:0'); $ffArgs.Add('-map'); $ffArgs.Add('1:a:0')
             $aCodec = Get-AudioCodecName $entry.RawAudioPath
@@ -3056,10 +3096,69 @@ function Save-RawDirectEntryWithoutBurn($task, $entry) {
         $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
         $ffArgs.Add($outMp4)
         $r = Invoke-ExeFirstLine $FfmpegExe $ffArgs.ToArray() 180000
-        if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $outMp4)) {
+        if ($r.ExitCode -eq 0 -and (Test-ValidVideoOutput $outMp4)) {
             Write-UrlShortcutForMedia -mediaPath $outMp4 -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
             $task.LastSavedFile = $outMp4
             $task.SavedFiles.Add($outMp4)
+            return
+        }
+        Remove-Item -LiteralPath $outMp4 -Force -ErrorAction SilentlyContinue
+
+        # Tier 2: Lossless MKV remux (supports VP9/AV1/Opus/FLAC natively)
+        $outMkv = Join-Path $task.EffDir "$($entry.FinalBase).mkv"
+        if (Test-Path -LiteralPath $outMkv) {
+            $outMkv = Join-Path $task.EffDir "$($entry.FinalBase) [$([guid]::NewGuid().ToString('N').Substring(0,8))].mkv"
+        }
+        $mkvArgs = [System.Collections.Generic.List[string]]::new()
+        $mkvArgs.Add('-hide_banner'); $mkvArgs.Add('-loglevel'); $mkvArgs.Add('error'); $mkvArgs.Add('-y')
+        $mkvArgs.Add('-i'); $mkvArgs.Add($entry.FilePath)
+        if ($hasAud) {
+            $mkvArgs.Add('-i'); $mkvArgs.Add($entry.RawAudioPath)
+            $mkvArgs.Add('-map'); $mkvArgs.Add('0:v:0'); $mkvArgs.Add('-map'); $mkvArgs.Add('1:a:0')
+            $mkvArgs.Add('-c'); $mkvArgs.Add('copy')
+        } else {
+            $mkvArgs.Add('-map'); $mkvArgs.Add('0:v:0'); $mkvArgs.Add('-c:v'); $mkvArgs.Add('copy')
+            if ($task.Plan.IsVideoOnly) { $mkvArgs.Add('-an') } else { $mkvArgs.Add('-map'); $mkvArgs.Add('0:a:0?'); $mkvArgs.Add('-c:a'); $mkvArgs.Add('copy') }
+        }
+        $mkvArgs.Add('-map_metadata'); $mkvArgs.Add('0')
+        $mkvArgs.Add('-metadata'); $mkvArgs.Add("comment=$($entry.SourceUrl)")
+        $mkvArgs.Add($outMkv)
+        $r2 = Invoke-ExeFirstLine $FfmpegExe $mkvArgs.ToArray() 180000
+        if ($r2.ExitCode -eq 0 -and (Test-ValidVideoOutput $outMkv)) {
+            Write-UrlShortcutForMedia -mediaPath $outMkv -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+            $task.LastSavedFile = $outMkv
+            $task.SavedFiles.Add($outMkv)
+            return
+        }
+        Remove-Item -LiteralPath $outMkv -Force -ErrorAction SilentlyContinue
+
+        # Tier 3: Rescue raw stream file(s) out of %TEMP% into $task.EffDir so Closing never deletes them!
+        try {
+            $vExt = [System.IO.Path]::GetExtension($entry.FilePath)
+            if ([string]::IsNullOrWhiteSpace($vExt)) { $vExt = '.mp4' }
+            $rescueVid = Join-Path $task.EffDir "$($entry.FinalBase) [raw]$vExt"
+            if (Test-Path -LiteralPath $rescueVid) {
+                $rescueVid = Join-Path $task.EffDir "$($entry.FinalBase) [raw_$([guid]::NewGuid().ToString('N').Substring(0,6))]$vExt"
+            }
+            Move-Item -LiteralPath $entry.FilePath -Destination $rescueVid -Force
+            if ($hasAud -and (Test-Path -LiteralPath $entry.RawAudioPath)) {
+                $aExt = [System.IO.Path]::GetExtension($entry.RawAudioPath)
+                if ([string]::IsNullOrWhiteSpace($aExt)) { $aExt = '.m4a' }
+                $rescueAud = Join-Path $task.EffDir "$($entry.FinalBase) [raw_audio]$aExt"
+                if (Test-Path -LiteralPath $rescueAud) {
+                    $rescueAud = Join-Path $task.EffDir "$($entry.FinalBase) [raw_audio_$([guid]::NewGuid().ToString('N').Substring(0,6))]$aExt"
+                }
+                Move-Item -LiteralPath $entry.RawAudioPath -Destination $rescueAud -Force -ErrorAction SilentlyContinue
+            }
+            Write-UrlShortcutForMedia -mediaPath $rescueVid -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+            $task.LastSavedFile = $rescueVid
+            $task.SavedFiles.Add($rescueVid)
+            return
+        } catch {
+            $task.Status = 'error'
+            if ([string]::IsNullOrWhiteSpace($task.ErrorMsg)) {
+                $task.ErrorMsg = "原始流重封装及转存至目标目录失败：$($_.Exception.Message)"
+            }
             return
         }
     }
@@ -3316,7 +3415,8 @@ function Begin-NextBurnEntryForTask($task) {
     }
     $entry = $task.BurnQueue.Dequeue()
     # Never let cancellation of a later episode delete a completed output.
-    $task.BurnOutPath = ''
+    $task.BurnOutPath      = ''
+    $task.BurnFinalOutPath = ''
     $task.BurnCurrent       = $entry
     $task.PriSrtPath        = ''
     $task.SecSrtPath        = ''
@@ -3375,19 +3475,27 @@ function Start-TaskFfmpegBurn($task) {
     $subTag = if (-not [string]::IsNullOrWhiteSpace($task.SecSrtPath)) { '[双语字幕]' } else { '[字幕]' }
     $outExt = if ($plan.HardBurn) { '.mp4' } else { '.mkv' }
     $outPath = Join-Path $dir "$base $subTag$outExt"
-    if ((Test-Path -LiteralPath $outPath) -and $task.BurnOutPath -ne $outPath) {
+    if (Test-Path -LiteralPath $outPath) {
+        Save-RawDirectEntryWithoutBurn $task $entry
+        if ($task.BurnQueue.Count -gt 0) {
+            # Multi-P: skip only this colliding episode and preserve remaining episodes!
+            $task.SubWarning = "部分分P已存在同名字幕成片，已保留原片并跳过覆盖：$outPath"
+            Begin-NextBurnEntryForTask $task
+            return
+        }
         $task.Status = 'error'
         $task.ErrorMsg = "已存在同名字幕成片，请先改名或移走：$outPath"
-        Save-RawDirectEntryWithoutBurn $task $entry
         $script:App.ActiveTask = $null
         $script:App.QueueUiDirty = $true
         Pump-TaskQueue
         return
     }
-    $task.BurnOutPath  = $outPath
-    $progName          = "ffprog_$tag.txt"
-    $task.BurnProgFile = Join-Path $task.SubDir $progName
-    $task.BurnErrFile  = Join-Path $task.SubDir "fferr_$tag.txt"
+    $tmpBurnPath = Join-Path $dir ("_tmp_burn_{0}_{1}{2}" -f $PID, $tag, $outExt)
+    $task.BurnFinalOutPath = $outPath
+    $task.BurnOutPath      = $tmpBurnPath
+    $progName              = "ffprog_$tag.txt"
+    $task.BurnProgFile     = Join-Path $task.SubDir $progName
+    $task.BurnErrFile      = Join-Path $task.SubDir "fferr_$tag.txt"
 
     $ffArgs = [System.Collections.Generic.List[string]]::new()
     $ffArgs.Add('-nostdin'); $ffArgs.Add('-hide_banner'); $ffArgs.Add('-loglevel'); $ffArgs.Add('error'); $ffArgs.Add('-y')
@@ -3423,7 +3531,7 @@ function Start-TaskFfmpegBurn($task) {
         $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
         $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$srcUrl")
         $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
-        $ffArgs.Add($outPath)
+        $ffArgs.Add($tmpBurnPath)
         $task.Stage = if ($hasSeparateAud) { "一步直压（音画+字幕）· $($enc.Label)" } else { "正在压制零重叠字幕 · $($enc.Label)" }
     } else {
         $task.BurnEncLabel = 'MKV 无损软封'
@@ -3434,7 +3542,7 @@ function Start-TaskFfmpegBurn($task) {
         $ffArgs.Add('-disposition:s:0'); $ffArgs.Add('default')
         $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
         $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$srcUrl")
-        $ffArgs.Add($outPath)
+        $ffArgs.Add($tmpBurnPath)
         $task.Stage = '正在无损封装 MKV 字幕...'
     }
 
@@ -3789,10 +3897,39 @@ $script:App.PollTimer.Add_Tick({
                 $plan  = $t.Plan
                 $entry = $t.BurnCurrent
 
-                if ($rc -eq 0 -and (Test-Path -LiteralPath $t.BurnOutPath)) {
-                    Write-UrlShortcutForMedia -mediaPath $t.BurnOutPath -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
+                if ($rc -eq 0 -and (Test-ValidVideoOutput $t.BurnOutPath)) {
+                    $finalOut = $t.BurnFinalOutPath
+                    if (Test-Path -LiteralPath $finalOut) {
+                        Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
+                        Save-RawDirectEntryWithoutBurn -task $t -entry $entry
+                        if ($t.BurnQueue.Count -gt 0) {
+                            $t.SubWarning = "部分分P已存在同名字幕成片，已保留原片并跳过覆盖：$finalOut"
+                            Begin-NextBurnEntryForTask $t
+                        } else {
+                            $t.Status   = 'error'
+                            $t.ErrorMsg = "已存在同名字幕成片，请先改名或移走：$finalOut"
+                            $script:App.ActiveTask   = $null
+                            $script:App.QueueUiDirty = $true
+                            Pump-TaskQueue
+                        }
+                        return
+                    }
+                    try {
+                        [System.IO.File]::Move($t.BurnOutPath, $finalOut)
+                    } catch {
+                        Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
+                        $t.Status   = 'error'
+                        $t.ErrorMsg = "保存字幕成片失败（原视频已保留）：$($_.Exception.Message)"
+                        Save-RawDirectEntryWithoutBurn -task $t -entry $entry
+                        $script:App.ActiveTask   = $null
+                        $script:App.QueueUiDirty = $true
+                        Pump-TaskQueue
+                        return
+                    }
+                    $t.BurnOutPath = ''
+                    Write-UrlShortcutForMedia -mediaPath $finalOut -sourceUrl $entry.SourceUrl -cfg $script:App.Cfg
                     if ($plan.KeepAss -and (Test-Path -LiteralPath $t.BurnAssPath)) {
-                        $assDest = Join-Path (Split-Path -Parent $t.BurnOutPath) ("$([System.IO.Path]::GetFileNameWithoutExtension($t.BurnOutPath)).ass")
+                        $assDest = Join-Path (Split-Path -Parent $finalOut) ("$([System.IO.Path]::GetFileNameWithoutExtension($finalOut)).ass")
                         Copy-Item -LiteralPath $t.BurnAssPath -Destination $assDest -Force -ErrorAction SilentlyContinue
                     }
                     if ($plan.DeleteRaw -and (Test-Path -LiteralPath $entry.FilePath)) {
@@ -3801,10 +3938,14 @@ $script:App.PollTimer.Add_Tick({
                     if ($entry.PSObject.Properties['RawAudioPath'] -and $entry.RawAudioPath -and (Test-Path -LiteralPath $entry.RawAudioPath)) {
                         Remove-Item -LiteralPath $entry.RawAudioPath -Force -ErrorAction SilentlyContinue
                     }
-                    $t.LastSavedFile = $t.BurnOutPath
-                    $t.SavedFiles.Add($t.BurnOutPath)
+                    $t.LastSavedFile = $finalOut
+                    $t.SavedFiles.Add($finalOut)
                     Begin-NextBurnEntryForTask $t
                 } else {
+                    if ($t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
+                        Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
+                    }
+                    $t.BurnOutPath = ''
                     if ($plan.HardBurn -and $script:App.CachedEncoder.Id -ne 'libx264') {
                         $script:App.CachedEncoder = Select-BestEncoderArgs @{ PreferredEncoder = 'libx264' }
                         Start-TaskFfmpegBurn $t
@@ -3994,6 +4135,34 @@ $window.Add_ContentRendered({
 })
 
 $window.Add_Closing({
+    param($sender, $cancelEv)
+    $abortClose = $false
+    if ([string]::IsNullOrWhiteSpace($ScreenshotOut)) {
+        Invoke-WithInstanceMutex {
+            # If auto-closing from countdown and a new job just landed in inbox, cancel close and process it!
+            if ($script:App.AutoClosing -and (Test-Path -LiteralPath $InboxDir)) {
+                $pending = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue)
+                if ($pending.Count -gt 0) {
+                    $abortClose = $true
+                    return
+                }
+            }
+            if (Test-Path -LiteralPath $InstanceFile) {
+                try {
+                    $curI = [System.IO.File]::ReadAllText($InstanceFile, $utf8NoBom) | ConvertFrom-Json
+                    if ($curI -and [int]$curI.pid -eq $PID) {
+                        Remove-Item -LiteralPath $InstanceFile -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
+            }
+        }
+    }
+    if ($abortClose) {
+        $script:App.AutoClosing = $false
+        $cancelEv.Cancel = $true
+        Poll-InboxFiles
+        return
+    }
     if ($script:App.PollTimer)  { $script:App.PollTimer.Stop() }
     if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
     Stop-DraftProbe
@@ -4006,14 +4175,6 @@ $window.Add_Closing({
     }
     if (Test-HostFile $script:App.JobFile '^vd_gui_job_[0-9a-f]{12}\.json$') {
         Remove-Item -LiteralPath $script:App.JobFile -Force -ErrorAction SilentlyContinue
-    }
-    if ([string]::IsNullOrWhiteSpace($ScreenshotOut) -and (Test-Path -LiteralPath $InstanceFile)) {
-        try {
-            $curI = [System.IO.File]::ReadAllText($InstanceFile, $utf8NoBom) | ConvertFrom-Json
-            if ($curI -and [int]$curI.pid -eq $PID) {
-                Remove-Item -LiteralPath $InstanceFile -Force -ErrorAction SilentlyContinue
-            }
-        } catch {}
     }
 })
 
