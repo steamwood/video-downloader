@@ -6043,7 +6043,13 @@ function Unregister-BrowserNativeHost {
                 if ($key.SubKeyCount -eq 0 -and $key.ValueCount -eq 1) {
                     Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
                 } else {
-                    Remove-ItemProperty -LiteralPath $entry.Path -Name '(default)' -ErrorAction Stop
+                    # PS 5.1 Remove-ItemProperty does not resolve the unnamed value.
+                    $writable = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($entry.Path.Substring(6), $true)
+                    if ($writable) {
+                        try {
+                            if ($writable.GetValue('') -ieq $expected) { $writable.DeleteValue('', $false) }
+                        } finally { $writable.Dispose() }
+                    }
                 }
             }
         }
