@@ -199,7 +199,11 @@ namespace VideoDownloaderNativeHost
         private static void HandleDownloadAction(Stream stdout, Dictionary<string, object> msg)
         {
             string url = GetStr(msg, "url").Trim();
-            if (!Regex.IsMatch(url, @"^https?://\S+", RegexOptions.IgnoreCase))
+            Uri target;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out target) ||
+                (target.Scheme != "http" && target.Scheme != "https") ||
+                target.Host.Length == 0 || target.UserInfo.Length != 0 || target.Port == 0 ||
+                Regex.IsMatch(url, @"[\s\x00-\x1f\x7f\\""]"))
             {
                 SendNative(stdout, new Dictionary<string, object> {
                     { "ok", false }, { "error", "无效的网页链接（仅支持 http/https）" }
@@ -221,14 +225,9 @@ namespace VideoDownloaderNativeHost
             string theme = GetStr(msg, "theme");
             if (theme != "dark" && theme != "light") theme = "system";
 
-            string siteRaw = GetStr(msg, "site");
-            string site;
-            if (!string.IsNullOrEmpty(siteRaw) && siteRaw != "Other")
-                site = (siteRaw == "X_Twitter") ? "X/Twitter" : siteRaw;
-            else
-                site = DetectSite(url);
-
-            bool hasLogin = GetBool(msg, "hasLoginCookie");
+            string site = DetectSite(url);
+            object login;
+            bool hasLogin = msg.TryGetValue("hasLoginCookie", out login) && login is bool && (bool)login;
             string ckText = GetStr(msg, "cookiesNetscape");
             string syncedFile;
             string tempCookieFile;
@@ -251,11 +250,14 @@ namespace VideoDownloaderNativeHost
             using (Mutex mutex = new Mutex(false, @"Local\SteamwoodVideoDownloaderSingleInstance"))
             {
                 bool locked = false;
+                bool delivered = false;
+                string jobPath = null;
                 try
                 {
                     try { locked = mutex.WaitOne(4000); }
                     catch (AbandonedMutexException) { locked = true; }
 
+                    if (!locked) throw new TimeoutException("下载队列繁忙，请稍后重试。");
                     ExistingInstance existing = ReadExistingInstance();
                     if (existing != null)
                     {
@@ -265,6 +267,7 @@ namespace VideoDownloaderNativeHost
                             Directory.CreateDirectory(InboxDir);
                             string inboxName = string.Format("{0}_{1}.json", DateTime.UtcNow.Ticks, Guid.NewGuid().ToString("N").Substring(0, 8));
                             WriteFileAtomic(Path.Combine(InboxDir, inboxName), Json.Serialize(jobPayload));
+                            delivered = true;
                         }
                         else if (!string.IsNullOrEmpty(tempCookieFile) && File.Exists(tempCookieFile))
                         {
@@ -293,18 +296,20 @@ namespace VideoDownloaderNativeHost
                         {
                             foreach (string f in Directory.GetFiles(InboxDir))
                             {
-                                try { File.Delete(f); } catch { }
+                                if (Regex.IsMatch(Path.GetFileName(f), @"^\d+_[a-f0-9]{8}\.json$"))
+                                    try { File.Delete(f); } catch { }
                             }
                         }
                         catch { }
                     }
 
-                    string jobPath = Path.Combine(Path.GetTempPath(), "vd_gui_job_" + Guid.NewGuid().ToString("N").Substring(0, 12) + ".json");
+                    jobPath = Path.Combine(Path.GetTempPath(), "vd_gui_job_" + Guid.NewGuid().ToString("N").Substring(0, 12) + ".json");
                     File.WriteAllText(jobPath, Json.Serialize(jobPayload), Utf8NoBom);
 
                     int childPid = StartMinimalGuiProcess(jobPath);
                     if (childPid > 0)
                     {
+                        delivered = true;
                         WriteInstanceState(childPid, 0L, url, canonKey, mode != "window");
                     }
                     SendNative(stdout, new Dictionary<string, object> {
@@ -319,6 +324,11 @@ namespace VideoDownloaderNativeHost
                 }
                 finally
                 {
+                    if (!delivered)
+                    {
+                        try { if (File.Exists(jobPath)) File.Delete(jobPath); } catch { }
+                        try { if (File.Exists(tempCookieFile)) File.Delete(tempCookieFile); } catch { }
+                    }
                     if (locked) { try { mutex.ReleaseMutex(); } catch { } }
                 }
             }
@@ -366,17 +376,18 @@ namespace VideoDownloaderNativeHost
 
         private static string DetectSite(string url)
         {
-            if (Regex.IsMatch(url, @"(bilibili\.com|b23\.tv|bili2233\.cn)", RegexOptions.IgnoreCase)) return "Bilibili";
-            if (Regex.IsMatch(url, @"(youtube\.com|youtu\.be)", RegexOptions.IgnoreCase)) return "YouTube";
-            if (Regex.IsMatch(url, @"(douyin\.com|iesdouyin\.com)", RegexOptions.IgnoreCase)) return "Douyin";
-            if (Regex.IsMatch(url, @"(twitter\.com|x\.com)", RegexOptions.IgnoreCase)) return "X/Twitter";
+            string host = new Uri(url).Host.TrimEnd('.');
+            if (Regex.IsMatch(host, @"(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$", RegexOptions.IgnoreCase)) return "Bilibili";
+            if (Regex.IsMatch(host, @"(^|\.)(youtube\.com|youtu\.be)$", RegexOptions.IgnoreCase)) return "YouTube";
+            if (Regex.IsMatch(host, @"(^|\.)(douyin\.com|iesdouyin\.com)$", RegexOptions.IgnoreCase)) return "Douyin";
+            if (Regex.IsMatch(host, @"(^|\.)(twitter\.com|x\.com)$", RegexOptions.IgnoreCase)) return "X/Twitter";
             return "通用站点";
         }
 
         private static string GetCanonicalVideoKey(string url)
         {
             string u = (url ?? "").Trim();
-            Match m = Regex.Match(u, @"bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)", RegexOptions.IgnoreCase);
+            Match m = Regex.Match(u, @"^https?://(?:[a-z0-9-]+\.)*bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)", RegexOptions.IgnoreCase);
             if (m.Success)
             {
                 string vid = m.Groups[1].Value;
@@ -384,16 +395,16 @@ namespace VideoDownloaderNativeHost
                 string pNum = pm.Success ? pm.Groups[1].Value : "1";
                 return "bili:" + vid + ":p" + pNum;
             }
-            m = Regex.Match(u, @"bilibili\.com/bangumi/play/(ep\d+|ss\d+)", RegexOptions.IgnoreCase);
+            m = Regex.Match(u, @"^https?://(?:[a-z0-9-]+\.)*bilibili\.com/bangumi/play/(ep\d+|ss\d+)", RegexOptions.IgnoreCase);
             if (m.Success) return "bili:" + m.Groups[1].Value.ToLowerInvariant();
 
-            m = Regex.Match(u, @"(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})", RegexOptions.IgnoreCase);
+            m = Regex.Match(u, @"^https?://(?:[a-z0-9-]+\.)*(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})", RegexOptions.IgnoreCase);
             if (m.Success) return "yt:" + m.Groups[1].Value;
 
             try
             {
                 Uri uri = new Uri(u);
-                return uri.Scheme.ToLowerInvariant() + "://" + uri.Host.ToLowerInvariant() + uri.AbsolutePath.TrimEnd('/') + uri.Query;
+                return uri.Scheme.ToLowerInvariant() + "://" + uri.Authority.ToLowerInvariant() + uri.AbsolutePath.TrimEnd('/') + uri.Query;
             }
             catch
             {

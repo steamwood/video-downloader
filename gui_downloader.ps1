@@ -101,29 +101,38 @@ function Get-SystemProxyAddress {
     return ''
 }
 
+function Test-WebUrl([string]$url) {
+    $uri = $null
+    return ($url -match '^https?://' -and $url -notmatch '[\s\x00-\x1f\x7f\\"]' -and
+        [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and $uri.Host -and
+        -not $uri.UserInfo -and $uri.Port -ne 0)
+}
+
 function Detect-Site([string]$u) {
-    if ($u -match '(?i)(bilibili\.com|b23\.tv|bili2233\.cn)') { return 'Bilibili' }
-    if ($u -match '(?i)(youtube\.com|youtu\.be)')             { return 'YouTube' }
-    if ($u -match '(?i)(douyin\.com|iesdouyin\.com)')         { return 'Douyin' }
-    if ($u -match '(?i)(twitter\.com|x\.com)')                { return 'X/Twitter' }
+    if (-not (Test-WebUrl $u)) { return '通用站点' }
+    $domain = ([Uri]$u).Host.TrimEnd('.')
+    if ($domain -match '(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$') { return 'Bilibili' }
+    if ($domain -match '(^|\.)(youtube\.com|youtu\.be)$') { return 'YouTube' }
+    if ($domain -match '(^|\.)(douyin\.com|iesdouyin\.com)$') { return 'Douyin' }
+    if ($domain -match '(^|\.)(twitter\.com|x\.com)$') { return 'X/Twitter' }
     return '通用站点'
 }
 
 function Get-CanonicalVideoKey([string]$url) {
     $u = ([string]$url).Trim()
-    if ($u -match '(?i)bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)') {
+    if ($u -match '(?i)^https?://(?:[a-z0-9-]+\.)*bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)') {
         $vid = $Matches[1]
         $pNum = '1'
         if ($u -match '(?i)[?&]p=(\d+)') { $pNum = $Matches[1] }
         return "bili:$($vid):p$pNum"
     }
-    if ($u -match '(?i)bilibili\.com/bangumi/play/(ep\d+|ss\d+)') { return "bili:$($Matches[1].ToLowerInvariant())" }
-    if ($u -match '(?i)(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})') {
+    if ($u -match '(?i)^https?://(?:[a-z0-9-]+\.)*bilibili\.com/bangumi/play/(ep\d+|ss\d+)') { return "bili:$($Matches[1].ToLowerInvariant())" }
+    if ($u -match '(?i)^https?://(?:[a-z0-9-]+\.)*(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})') {
         return "yt:$($Matches[1])"
     }
     try {
         $uri = [System.Uri]::new($u)
-        return "$($uri.Scheme.ToLowerInvariant())://$($uri.Host.ToLowerInvariant())$($uri.AbsolutePath.TrimEnd('/'))$($uri.Query)"
+        return "$($uri.Scheme.ToLowerInvariant())://$($uri.Authority.ToLowerInvariant())$($uri.AbsolutePath.TrimEnd('/'))$($uri.Query)"
     } catch { return $u.Split('#')[0].TrimEnd('/') }
 }
 
@@ -137,17 +146,17 @@ function Get-SiteFolderName([string]$site, [string]$u = '') {
     if (-not [string]::IsNullOrWhiteSpace($u)) {
         try {
             $h = ([System.Uri]::new($u)).Host.ToLowerInvariant()
-            if ($h -like '*tiktok.com')       { return 'TikTok' }
-            if ($h -like '*nicovideo.jp')     { return 'Niconico' }
-            if ($h -like '*vimeo.com')        { return 'Vimeo' }
-            if ($h -like '*twitch.tv')        { return 'Twitch' }
-            if ($h -like '*instagram.com')    { return 'Instagram' }
-            if ($h -like '*weibo.com')        { return 'Weibo' }
-            if ($h -like '*xiaohongshu.com' -or $h -like '*xhslink.com') { return 'Xiaohongshu' }
-            if ($h -like '*facebook.com' -or $h -like '*fb.watch')       { return 'Facebook' }
-            if ($h -like '*acfun.cn')         { return 'AcFun' }
+            if ($h -match '(^|\.)tiktok\.com$')       { return 'TikTok' }
+            if ($h -match '(^|\.)nicovideo\.jp$')     { return 'Niconico' }
+            if ($h -match '(^|\.)vimeo\.com$')        { return 'Vimeo' }
+            if ($h -match '(^|\.)twitch\.tv$')        { return 'Twitch' }
+            if ($h -match '(^|\.)instagram\.com$')    { return 'Instagram' }
+            if ($h -match '(^|\.)weibo\.com$')        { return 'Weibo' }
+            if ($h -match '(^|\.)xiaohongshu\.com$' -or $h -match '(^|\.)xhslink\.com$') { return 'Xiaohongshu' }
+            if ($h -match '(^|\.)facebook\.com$' -or $h -match '(^|\.)fb\.watch$')       { return 'Facebook' }
+            if ($h -match '(^|\.)acfun\.cn$')         { return 'AcFun' }
             $cleanHost = ($h -replace '^(www\.|m\.)', '') -replace '[^a-zA-Z0-9\.\-_]', '_'
-            if (-not [string]::IsNullOrWhiteSpace($cleanHost)) { return $cleanHost }
+            if ($cleanHost.Trim('.') -and $cleanHost -notmatch '^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)') { return $cleanHost }
         } catch {}
     }
     return '其他站点'
@@ -226,11 +235,19 @@ function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs, [int]$timeout
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = $utf8NoBom
     $psi.StandardErrorEncoding = $utf8NoBom
+    $p = $null
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
-        $outText = $p.StandardOutput.ReadToEnd()
-        [void]$p.StandardError.ReadToEnd()
-        $p.WaitForExit($timeoutMs) | Out-Null
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($timeoutMs)) {
+            try { $p.Kill() } catch {}
+            return [PSCustomObject]@{ ExitCode = -1; FirstLine = '' }
+        }
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outTask, $errTask), 1000)) {
+            return [PSCustomObject]@{ ExitCode = -1; FirstLine = '' }
+        }
+        $outText = $outTask.Result
         $first = ''
         foreach ($ln in ($outText -split "`r?`n")) {
             $t = $ln.Trim()
@@ -239,6 +256,8 @@ function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs, [int]$timeout
         return [PSCustomObject]@{ ExitCode = $p.ExitCode; FirstLine = $first }
     } catch {
         return [PSCustomObject]@{ ExitCode = -1; FirstLine = '' }
+    } finally {
+        if ($p) { $p.Dispose() }
     }
 }
 
@@ -283,7 +302,7 @@ function Read-SharedTextTail([string]$path, [int]$maxBytes = 16384) {
 
 function Write-UrlShortcutForMedia([string]$mediaPath, [string]$sourceUrl, $cfg) {
     if ($cfg -and -not [bool]$cfg.SaveUrlShortcut) { return }
-    if ([string]::IsNullOrWhiteSpace($mediaPath) -or [string]::IsNullOrWhiteSpace($sourceUrl)) { return }
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-WebUrl $sourceUrl)) { return }
     if (-not (Test-Path -LiteralPath $mediaPath)) { return }
     try {
         $dir = Split-Path -Parent $mediaPath
@@ -330,23 +349,10 @@ function Strip-AudioTrackIfPresent([string]$mediaPath) {
     if ($ext -ieq '.mp4') { $ffArgs += @('-movflags', '+faststart') }
     $ffArgs += $tmpOut
     $r = Invoke-ExeFirstLine $FfmpegExe $ffArgs 120000
-    if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 4096) {
+    if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 0) {
         Move-Item -LiteralPath $tmpOut -Destination $mediaPath -Force
     } elseif (Test-Path -LiteralPath $tmpOut) {
         Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Clear-PartialDownloadFiles([string[]]$dirs, [DateTime]$sinceTime) {
-    foreach ($d in $dirs) {
-        if ([string]::IsNullOrWhiteSpace($d) -or -not (Test-Path -LiteralPath $d)) { continue }
-        foreach ($f in (Get-ChildItem -LiteralPath $d -File -Recurse -ErrorAction SilentlyContinue)) {
-            if ($f.LastWriteTime -lt $sinceTime.AddSeconds(-3)) { continue }
-            $n = $f.Name
-            if ($n -like '*.part' -or $n -like '*.aria2' -or $n -like '*.ytdl' -or $n -like '*.part-Frag*' -or $n -match '\.f\d+\.(mp4|m4a|webm|mkv|mp3)$' -or $n -match '\.temp\.(mp4|mkv|webm|m4a)$') {
-                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
-            }
-        }
     }
 }
 
@@ -855,8 +861,7 @@ function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCooki
         $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
         if ($effProxy -notmatch '(?i)^socks') {
             $conn = if ($site -eq 'Bilibili') { 4 } else { 8 }
-            # --check-certificate=false + --lowest-speed-limit=80K + tight timeouts defeat Bilibili PCDN TLS resets & slow residential peers!
-            $aria2Opts = "-x $conn -s $conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=false --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            $aria2Opts = "-x $conn -s $conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
             if (-not $manualProxy -and $sysProxy) { $aria2Opts += " --all-proxy=$sysProxy" }
             $argsList.Add('--downloader');      $argsList.Add('http:aria2c')
             $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
@@ -891,21 +896,37 @@ function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCooki
     }
 }
 
+function Test-HostFile([string]$path, [string]$pattern) {
+    if (-not $path -or [IO.Path]::GetFileName($path) -notmatch $pattern) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        return (-not $item.PSIsContainer -and $item.DirectoryName -eq [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\','/') -and
+                -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
+    } catch { return $false }
+}
+
+$sessionCookies = [System.Collections.Generic.HashSet[string]]::new()
 function Normalize-IncomingJob($raw) {
     $u = if ($raw.url) { ([string]$raw.url).Trim() } else { '' }
-    $site = if ($raw.site -and [string]$raw.site -ne 'Other') { [string]$raw.site } else { Detect-Site $u }
+    if (-not (Test-WebUrl $u)) { return $null }
+    $site = Detect-Site $u
+    $cookie = ''
+    if (Test-HostFile $raw.tempCookieFile '^vd_cookie_[0-9a-f]{12}\.txt$') {
+        $cookie = [string]$raw.tempCookieFile
+        [void]$sessionCookies.Add($cookie)
+    }
     $mode = if ($raw.mode -and ([string]$raw.mode) -in @('window','best_mp4','best_1080','video_only','audio_mp3')) { [string]$raw.mode } else { 'window' }
     $theme = if ($raw.theme -and ([string]$raw.theme) -in @('dark','light')) { [string]$raw.theme } else { 'system' }
     return [PSCustomObject]@{
         url            = $u
-        canonicalKey   = if ($raw.canonicalKey) { [string]$raw.canonicalKey } else { Get-CanonicalVideoKey $u }
+        canonicalKey   = Get-CanonicalVideoKey $u
         title          = if ($raw.title) { [string]$raw.title } else { $u }
         mode           = $mode
         theme          = $theme
         site           = $site
         cookieSynced   = if ($null -ne $raw.cookieSynced) { [bool]$raw.cookieSynced } else { $false }
         syncedFile     = if ($raw.syncedFile) { [string]$raw.syncedFile } else { '' }
-        tempCookieFile = if ($raw.tempCookieFile) { [string]$raw.tempCookieFile } else { '' }
+        tempCookieFile = $cookie
     }
 }
 
@@ -3374,12 +3395,12 @@ function Stop-TaskById([int]$tid) {
     $t = $script:App.ActiveTask
     if ($null -eq $t -or $t.Id -ne $tid) { return }
     if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc; $script:App.ActiveProc = $null }
-    Clear-PartialDownloadFiles -dirs @($t.EffDir) -sinceTime $t.DlStartTime
+    # Other jobs can write to the same folder. Keep partial files for resume.
     if ($t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
         Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
     $t.Status   = 'cancelled'
-    $t.ErrorMsg = '已急停取消并自动清理未完成的临时分片文件。'
+    $t.ErrorMsg = '已急停，下载目录中的分片已保留，可用于续传。'
     $script:App.ActiveTask   = $null
     $script:App.QueueUiDirty = $true
     Pump-TaskQueue
@@ -3463,12 +3484,13 @@ function Poll-InboxFiles {
     if (-not (Test-Path -LiteralPath $InboxDir)) { return }
     $files = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
     foreach ($f in $files) {
+        if ($f.Name -notmatch '^\d+_[a-f0-9]{8}\.json$') { continue }
         try {
             $raw = [System.IO.File]::ReadAllText($f.FullName, $utf8NoBom) | ConvertFrom-Json
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
             if ($raw -and $raw.url) {
                 $nj = Normalize-IncomingJob $raw
-                Receive-IncomingInboxJob $nj
+                if ($nj) { Receive-IncomingInboxJob $nj }
             }
         } catch {
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
@@ -3895,7 +3917,10 @@ $window.Add_Closing({
     if (Test-Path -LiteralPath $script:App.RootWorkDir) {
         Remove-Item -LiteralPath $script:App.RootWorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if (-not [string]::IsNullOrWhiteSpace($script:App.JobFile) -and (Test-Path -LiteralPath $script:App.JobFile)) {
+    foreach ($file in $sessionCookies) {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-HostFile $script:App.JobFile '^vd_gui_job_[0-9a-f]{12}\.json$') {
         Remove-Item -LiteralPath $script:App.JobFile -Force -ErrorAction SilentlyContinue
     }
     if ([string]::IsNullOrWhiteSpace($ScreenshotOut) -and (Test-Path -LiteralPath $InstanceFile)) {

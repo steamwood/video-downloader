@@ -154,7 +154,7 @@ function Extract-Urls([string]$text) {
     $list = [System.Collections.Generic.List[string]]::new()
     foreach ($m in $ms) {
         $u = $m.Value.TrimEnd(')', ']', '}', ',', '.', ';', '。', '！', '，', '；')
-        if ([string]::IsNullOrWhiteSpace($u)) { continue }
+        if (-not (Test-WebUrl $u)) { continue }
         $res.RawCount++
         if ($seen.Add($u)) { $list.Add($u) } else { $res.DuplicateCount++ }
     }
@@ -162,11 +162,20 @@ function Extract-Urls([string]$text) {
     return $res
 }
 
+function Test-WebUrl([string]$url) {
+    $uri = $null
+    return ($url -match '^https?://' -and $url -notmatch '[\s\x00-\x1f\x7f\\"]' -and
+        [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and $uri.Host -and
+        -not $uri.UserInfo -and $uri.Port -ne 0)
+}
+
 function Detect-Site([string]$url) {
-    if ($url -match '(?i)(bilibili\.com|b23\.tv)')      { return 'Bilibili' }
-    if ($url -match '(?i)(youtube\.com|youtu\.be)')     { return 'YouTube' }
-    if ($url -match '(?i)(douyin\.com|iesdouyin\.com)') { return 'Douyin' }
-    if ($url -match '(?i)(twitter\.com|x\.com)')        { return 'X/Twitter' }
+    if (-not (Test-WebUrl $url)) { return '通用站点' }
+    $domain = ([Uri]$url).Host.TrimEnd('.')
+    if ($domain -match '(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$') { return 'Bilibili' }
+    if ($domain -match '(^|\.)(youtube\.com|youtu\.be)$') { return 'YouTube' }
+    if ($domain -match '(^|\.)(douyin\.com|iesdouyin\.com)$') { return 'Douyin' }
+    if ($domain -match '(^|\.)(twitter\.com|x\.com)$') { return 'X/Twitter' }
     return '通用站点'
 }
 
@@ -180,19 +189,19 @@ function Get-SiteFolderName([string]$site, [string]$url = '') {
     if (-not [string]::IsNullOrWhiteSpace($url)) {
         try {
             $h = ([System.Uri]::new($url)).Host.ToLowerInvariant()
-            if ($h -like '*tiktok.com')       { return 'TikTok' }
-            if ($h -like '*nicovideo.jp')     { return 'Niconico' }
-            if ($h -like '*vimeo.com')        { return 'Vimeo' }
-            if ($h -like '*twitch.tv')        { return 'Twitch' }
-            if ($h -like '*instagram.com')    { return 'Instagram' }
-            if ($h -like '*weibo.com')        { return 'Weibo' }
-            if ($h -like '*xiaohongshu.com' -or $h -like '*xhslink.com') { return 'Xiaohongshu' }
-            if ($h -like '*facebook.com' -or $h -like '*fb.watch')       { return 'Facebook' }
-            if ($h -like '*acfun.cn')         { return 'AcFun' }
-            if ($h -like '*iqiyi.com')        { return 'iQIYI' }
-            if ($h -like '*v.qq.com')         { return 'TencentVideo' }
+            if ($h -match '(^|\.)tiktok\.com$')       { return 'TikTok' }
+            if ($h -match '(^|\.)nicovideo\.jp$')     { return 'Niconico' }
+            if ($h -match '(^|\.)vimeo\.com$')        { return 'Vimeo' }
+            if ($h -match '(^|\.)twitch\.tv$')        { return 'Twitch' }
+            if ($h -match '(^|\.)instagram\.com$')    { return 'Instagram' }
+            if ($h -match '(^|\.)weibo\.com$')        { return 'Weibo' }
+            if ($h -match '(^|\.)xiaohongshu\.com$' -or $h -match '(^|\.)xhslink\.com$') { return 'Xiaohongshu' }
+            if ($h -match '(^|\.)facebook\.com$' -or $h -match '(^|\.)fb\.watch$')       { return 'Facebook' }
+            if ($h -match '(^|\.)acfun\.cn$')         { return 'AcFun' }
+            if ($h -match '(^|\.)iqiyi\.com$')        { return 'iQIYI' }
+            if ($h -match '(^|\.)v\.qq\.com$')         { return 'TencentVideo' }
             $cleanHost = ($h -replace '^(www\.|m\.)', '') -replace '[^a-zA-Z0-9\.\-_]', '_'
-            if (-not [string]::IsNullOrWhiteSpace($cleanHost)) { return $cleanHost }
+            if ($cleanHost.Trim('.') -and $cleanHost -notmatch '^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)') { return $cleanHost }
         } catch {}
     }
     return '其他站点'
@@ -208,7 +217,7 @@ function Get-EffectiveDownloadDir([string]$site, $state, [string]$url = '', [obj
 
 function Write-UrlShortcutForMedia([string]$mediaPath, [string]$sourceUrl, $state) {
     if ($state -and $null -ne $state.SaveUrlShortcut -and -not [bool]$state.SaveUrlShortcut) { return }
-    if ([string]::IsNullOrWhiteSpace($mediaPath) -or [string]::IsNullOrWhiteSpace($sourceUrl)) { return }
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-WebUrl $sourceUrl)) { return }
     if (-not (Test-Path -LiteralPath $mediaPath)) { return }
     try {
         $dir = Split-Path -Parent $mediaPath
@@ -258,7 +267,7 @@ function Strip-AudioTrackIfPresent([string]$mediaPath) {
     if ($ext -ieq '.mp4') { $ffArgs += @('-movflags', '+faststart') }
     $ffArgs += $tmpOut
     & $FfmpegExe @ffArgs 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 4096) {
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut) -and (Get-Item -LiteralPath $tmpOut).Length -gt 0) {
         Move-Item -LiteralPath $tmpOut -Destination $mediaPath -Force
         Write-Host "  [纯视频完成] 已无损剥离音轨（仅保留视频画面）。" -ForegroundColor Green
     } else {
@@ -724,7 +733,7 @@ function Initialize-MissingDependencies($state) {
     $sysProxy = Get-SystemProxyAddress
     if ([string]::IsNullOrWhiteSpace($state.Proxy)) {
         if ($sysProxy) {
-            Write-Host "[已自动检测到系统代理] $sysProxy（直接回车即可自动使用）" -ForegroundColor Green
+            Write-Host "[已自动检测到系统代理]（直接回车即可自动使用）" -ForegroundColor Green
         } else {
             Write-Host "提示：组件托管在 GitHub，国内直连若较慢可输入代理地址（常见如 http://127.0.0.1:7890 或 7897 / 10809）。" -ForegroundColor Gray
         }
@@ -2565,7 +2574,7 @@ function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [st
             $aria2Note = 'yt-dlp 原生 10M 分块（SOCKS 代理自动回退）'
         } else {
             $aria2Conn = if ($aria2Connections -gt 0) { $aria2Connections } elseif ($site -eq 'Bilibili') { 4 } else { 8 }
-            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=false --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
             if (-not $manualProxy -and $sysProxy) {
                 $aria2Opts += " --all-proxy=$sysProxy"
             }
@@ -2706,7 +2715,7 @@ function Clear-PartialDownloadFiles([string[]]$dirs, [DateTime]$sinceTime) {
     foreach ($d in $dirs) {
         if ([string]::IsNullOrWhiteSpace($d) -or -not (Test-Path -LiteralPath $d)) { continue }
         if (-not $seenDirs.Add($d)) { continue }
-        foreach ($f in (Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue)) {
+        foreach ($f in (Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)) {
             if ($f.LastWriteTime -lt $cutoff) { continue }
             $n = $f.Name
             if ($n -match '(?i)(\.part(-Frag\d+)?|\.aria2|\.ytdl|\.temp\.[a-z0-9]+|\.f\d+\.(mp4|m4a|webm|mkv|mp3|opus|ts))$') {
@@ -2719,12 +2728,8 @@ function Clear-PartialDownloadFiles([string[]]$dirs, [DateTime]$sinceTime) {
     $totalBytes = 0L
     foreach ($f in $found) { $totalBytes += $f.Length }
     Write-Host "`n检测到 $($found.Count) 个未完成的下载半成品残留（共 $(Format-FileSize $totalBytes)）：" -ForegroundColor Yellow
-    foreach ($f in ($found | Select-Object -First 6)) { Write-Host "  - $($f.Name) ($(Format-FileSize $f.Length))" -ForegroundColor Gray }
-    if ($found.Count -gt 6) { Write-Host "  ... 等共 $($found.Count) 个文件" -ForegroundColor Gray }
-
-    $doClean = if ([Console]::IsInputRedirected) { $true } else {
-        Read-YesNoPrompt '是否立即清理这些未完成的半成品？（选 n 可保留断点，下次粘贴同链接续传）' $true
-    }
+    foreach ($f in $found) { Write-Host "  - $($f.FullName) ($(Format-FileSize $f.Length))" -ForegroundColor Gray }
+    $doClean = -not [Console]::IsInputRedirected -and (Read-YesNoPrompt '确认清单中的文件均属于本任务并删除？（默认保留断点）' $false)
     if ($doClean) {
         foreach ($f in $found) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
         Write-Host "[已清理] 已删除 $($found.Count) 个未完成半成品文件。" -ForegroundColor Green
@@ -5698,7 +5703,7 @@ function Show-DeviceDiagnostics($state) {
 
     $sysProxy = Get-SystemProxyAddress
     $effProxyDiag = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy } else { $sysProxy }
-    $proxyDisp = if ($state.Proxy) { "手动指定 ($($state.Proxy))" } elseif ($sysProxy) { "自动跟随系统代理 ($sysProxy)" } else { '直连（未检测到系统代理）' }
+    $proxyDisp = if ($state.Proxy) { '手动指定' } elseif ($sysProxy) { '自动跟随系统代理' } else { '直连（未检测到系统代理）' }
     Write-Host "  网络代理 : $proxyDisp" -ForegroundColor Gray
     $ariaDiag = if (-not $script:Aria2LocalVer) { 'aria2c 未安装（使用 yt-dlp 原生 10M 分块，可在 [U] 安装）' }
         elseif (-not $state.UseAria2)           { "aria2c $($script:Aria2LocalVer) 已关闭（可在 [S] 重新开启）" }
@@ -6110,7 +6115,7 @@ function Show-Header($state) {
     Write-Host "  B站账号  : $($script:BiliAccount.Summary)" -ForegroundColor $script:BiliAccount.Color
     Write-Host "  YouTube  : $($script:YtCookieStatus.Summary)" -ForegroundColor $script:YtCookieStatus.Color
     $sysP = Get-SystemProxyAddress
-    $proxyLine = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy } elseif ($sysP) { "自动跟随系统代理 ($sysP)" } else { '跟随系统默认（下载 YouTube 可按 P 手动设置）' }
+    $proxyLine = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { '已设置' } elseif ($sysP) { '自动跟随系统代理' } else { '跟随系统默认（下载 YouTube 可按 P 手动设置）' }
     Write-Host "  代理设置 : $proxyLine" -ForegroundColor $(if ($state.Proxy) { 'Yellow' } else { 'Gray' })
     $coreColor = if ($script:VersionStatus -like '*发现新版*') { 'Yellow' } else { 'Gray' }
     Write-Host "  核心版本 : yt-dlp $($script:VersionStatus)  |  自动更新: $(if ($state.AutoUpdate) { '后台已开' } else { '已关闭' })" -ForegroundColor $coreColor
@@ -6217,7 +6222,7 @@ try {
                 continue
             }
             '^[pP]$' {
-                Write-Host "`n当前代理: $(if ($state.Proxy) { $state.Proxy } else { '跟随系统默认' })" -ForegroundColor Cyan
+                Write-Host "`n当前代理: $(if ($state.Proxy) { '已设置' } else { '跟随系统默认' })" -ForegroundColor Cyan
                 Write-Host "示例: http://127.0.0.1:7890 或 socks5://127.0.0.1:10808（输入 clear 清除代理）" -ForegroundColor Gray
                 $newProxy = (Read-Host "请输入代理地址（留空取消）").Trim()
                 if ($newProxy -ieq 'clear' -or $newProxy -ieq 'off') {
@@ -6226,7 +6231,7 @@ try {
                     Start-Sleep -Milliseconds 700
                 } elseif (-not [string]::IsNullOrWhiteSpace($newProxy)) {
                     $state.Proxy = $newProxy; Save-LauncherState $state
-                    Write-Host "已保存代理: $newProxy" -ForegroundColor Green
+                    Write-Host "已保存代理" -ForegroundColor Green
                     Start-Sleep -Milliseconds 700
                 }
                 continue

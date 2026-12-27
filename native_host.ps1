@@ -86,32 +86,41 @@ function Send-NativeMessage($payloadObj) {
     $stdout.Flush()
 }
 
+function Test-WebUrl([string]$url) {
+    $uri = $null
+    return ($url -match '^https?://' -and $url -notmatch '[\s\x00-\x1f\x7f\\"]' -and
+        [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and $uri.Host -and
+        -not $uri.UserInfo -and $uri.Port -ne 0)
+}
+
 function Detect-SiteFromUrl([string]$url) {
-    if ($url -match '(?i)(bilibili\.com|b23\.tv|bili2233\.cn)') { return 'Bilibili' }
-    if ($url -match '(?i)(youtube\.com|youtu\.be)')             { return 'YouTube' }
-    if ($url -match '(?i)(douyin\.com|iesdouyin\.com)')         { return 'Douyin' }
-    if ($url -match '(?i)(twitter\.com|x\.com)')                { return 'X/Twitter' }
+    if (-not (Test-WebUrl $url)) { return '通用站点' }
+    $domain = ([Uri]$url).Host.TrimEnd('.')
+    if ($domain -match '(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$') { return 'Bilibili' }
+    if ($domain -match '(^|\.)(youtube\.com|youtu\.be)$') { return 'YouTube' }
+    if ($domain -match '(^|\.)(douyin\.com|iesdouyin\.com)$') { return 'Douyin' }
+    if ($domain -match '(^|\.)(twitter\.com|x\.com)$') { return 'X/Twitter' }
     return '通用站点'
 }
 
 function Get-CanonicalVideoKey([string]$url) {
     $u = ([string]$url).Trim()
-    if ($u -match '(?i)bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)') {
+    if ($u -match '(?i)^https?://(?:[a-z0-9-]+\.)*bilibili\.com/video/(BV[0-9A-Za-z]+|av\d+)') {
         $vid = $Matches[1]
         $pNum = '1'
         if ($u -match '(?i)[?&]p=(\d+)') { $pNum = $Matches[1] }
         return "bili:$($vid):p$pNum"
     }
-    if ($u -match '(?i)bilibili\.com/bangumi/play/(ep\d+|ss\d+)') {
+    if ($u -match '(?i)^https?://(?:[a-z0-9-]+\.)*bilibili\.com/bangumi/play/(ep\d+|ss\d+)') {
         return "bili:$($Matches[1].ToLowerInvariant())"
     }
-    if ($u -match '(?i)(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})') {
+    if ($u -match '(?i)^https?://(?:[a-z0-9-]+\.)*(?:youtube\.com/watch\?[^#]*[?&]v=|youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})') {
         return "yt:$($Matches[1])"
     }
     try {
         $uri = [System.Uri]::new($u)
         $path = $uri.AbsolutePath.TrimEnd('/')
-        return "$($uri.Scheme.ToLowerInvariant())://$($uri.Host.ToLowerInvariant())$path$($uri.Query)"
+        return "$($uri.Scheme.ToLowerInvariant())://$($uri.Authority.ToLowerInvariant())$path$($uri.Query)"
     } catch {
         return $u.Split('#')[0].TrimEnd('/')
     }
@@ -269,7 +278,7 @@ try {
 
         if ($action -eq 'download') {
             $url = if ($msg.url) { ([string]$msg.url).Trim() } else { '' }
-            if ($url -notmatch '^https?://\S+') {
+            if (-not (Test-WebUrl $url)) {
                 Send-NativeMessage @{ ok = $false; error = '无效的网页链接（仅支持 http/https）' }
                 continue
             }
@@ -283,14 +292,8 @@ try {
 
             $theme = if ($msg.theme -and ([string]$msg.theme) -in @('dark', 'light')) { [string]$msg.theme } else { 'system' }
 
-            $site = if ($msg.site -and [string]$msg.site -ne 'Other') {
-                $sRaw = [string]$msg.site
-                if ($sRaw -eq 'X_Twitter') { 'X/Twitter' } else { $sRaw }
-            } else {
-                Detect-SiteFromUrl $url
-            }
-
-            $hasLogin = if ($null -ne $msg.hasLoginCookie) { [bool]$msg.hasLoginCookie } else { $false }
+            $site = Detect-SiteFromUrl $url
+            $hasLogin = ($msg.hasLoginCookie -is [bool] -and $msg.hasLoginCookie)
             $ckText   = if ($msg.cookiesNetscape) { [string]$msg.cookiesNetscape } else { '' }
             $ckRes    = Sync-SiteCookies -site $site -hasLoginCookie $hasLogin -cookiesNetscape $ckText
             $canonKey = Get-CanonicalVideoKey $url
@@ -310,8 +313,11 @@ try {
 
             $mutex = [System.Threading.Mutex]::new($false, 'Local\SteamwoodVideoDownloaderSingleInstance')
             $locked = $false
+            $delivered = $false
+            $jobPath = $null
             try {
                 try { $locked = $mutex.WaitOne(4000) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+                if (-not $locked) { throw "下载队列繁忙，请稍后重试。" }
                 $existing = Read-ExistingInstance
 
                 if ($existing) {
@@ -323,6 +329,7 @@ try {
                         }
                         $inboxName = "{0}_{1}.json" -f [DateTime]::UtcNow.Ticks, [Guid]::NewGuid().ToString('N').Substring(0, 8)
                         Write-FileAtomicUtf8NoBom -destPath (Join-Path $InboxDir $inboxName) -content ($jobPayload | ConvertTo-Json -Depth 4)
+                        $delivered = $true
                     } elseif ($ckRes.TempCookieFile -and (Test-Path -LiteralPath $ckRes.TempCookieFile)) {
                         Remove-Item -LiteralPath $ckRes.TempCookieFile -Force -ErrorAction SilentlyContinue
                     }
@@ -344,7 +351,7 @@ try {
 
                 # Clean any stale orphaned inbox items from a crashed prior session
                 if (Test-Path -LiteralPath $InboxDir) {
-                    Get-ChildItem -LiteralPath $InboxDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                    Get-ChildItem -LiteralPath $InboxDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+_[a-f0-9]{8}\.json$' } | Remove-Item -Force -ErrorAction SilentlyContinue
                 }
 
                 $jobId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -353,6 +360,7 @@ try {
 
                 $childPid = Start-MinimalGuiProcess -jobFilePath $jobPath
                 if ($childPid -gt 0) {
+                    $delivered = $true
                     Write-InstanceState -guiPid $childPid -hwnd 0 -url $url -canonicalKey $canonKey -isBusy ($mode -ne 'window')
                 }
                 Send-NativeMessage @{
@@ -365,6 +373,11 @@ try {
                     pid          = $childPid
                 }
             } finally {
+                if (-not $delivered) {
+                    foreach ($item in @($jobPath, $ckRes.TempCookieFile)) {
+                        if ($item) { Remove-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue }
+                    }
+                }
                 if ($locked) { try { $mutex.ReleaseMutex() } catch {} }
                 $mutex.Dispose()
             }
