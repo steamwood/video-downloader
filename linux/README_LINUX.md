@@ -1,6 +1,6 @@
 # 视频下载器 Linux 版（Debian / Ubuntu `.deb` 安装包指南）
 
-本目录提供与 Windows `v1.6.0` 核心功能对齐的 **Linux 完整版**（纯 Python 3 零第三方 pip 依赖，跨架构 `Architecture: all`，支持 x86_64 与 ARM64 / 树莓派），并附带标准 Debian `.deb` 安装包构建器（自动注册 **Chrome / Chromium / Edge / Brave / Firefox** Native Messaging 本地宿主并内置双端浏览器插件）。
+本目录提供 **Linux 启动器及浏览器伴侣**（纯 Python 3 零第三方 pip 依赖，跨架构 `Architecture: all`，支持 x86_64 与 ARM64 / 树莓派），并附带标准 Debian `.deb` 安装包构建器（自动注册 **Chrome / Chromium / Edge / Brave / Firefox** Native Messaging 本地宿主并内置双端浏览器插件）。
 
 ---
 
@@ -31,21 +31,31 @@ sudo apt install ./video-downloader_1.6.0_all.deb
   video-downloader --check               # 查看本机 GPU 加速（NVENC/VAAPI）、字体与组件诊断
   video-downloader --version             # 查看版本
   ```
-- **首次运行**：会自动从 GitHub 官方源下载最新版 `yt-dlp` 到 `~/.local/share/video-downloader/bin/yt-dlp`（彻底避开 Debian/Ubuntu 仓库里陈旧的 `yt-dlp` 导致解析失败的问题）。
+- **首次运行**：核心缺失或自动更新开启且系统版本过旧时，从 GitHub 官方源下载最新版 `yt-dlp` 到 `~/.local/share/video-downloader/bin/yt-dlp`（彻底避开 Debian/Ubuntu 仓库里陈旧的 `yt-dlp` 导致解析失败的问题）。
 
 ---
+
+### 从源码运行本分支
+
+在仓库根目录运行 `python3 linux/video_downloader.py --check`。请保留 `linux/vd_common.py` 与两个入口脚本的相对位置。首次使用浏览器伴侣前先运行终端版完成依赖初始化，再按 `B → 1` 注册用户清单。若源码来自不保留执行权限的压缩包，先执行 `chmod +x linux/native_host.py`。扩展在仓库根目录的 `chrome-extension/` 与 `firefox-extension/`。
+
+- 浏览器入口需要 Tk 和有效的 DISPLAY（含 XWayland）。不同链接分别开窗，重复的交互请求会尝试聚焦最近一个相同视频窗口（可选 xdotool）。Linux 极简窗口提供四种快捷模式，多 P 和字幕请用终端菜单 2。SSH 无桌面可用终端选轨。
+- 带 URL 的命令仍需选模式。成功或主动选 0 返回 0，下载失败或批量部分失败返回 1，非法链接或模式返回 2，中断返回 130。批量不会在第一项下载失败时立即结束。
+- 无声版会给标题加 `[VideoOnly]`。默认文件名因此分开，手写模板请保留 `%(title)s`。输出文件名若仍然相同，处理前请改目录。新字幕成片遇到同名文件会停止并保留原片。
+- 关闭自动更新会停用后台版本检查。安装缺失的核心组件、手动更新和使用已存凭证的 B 站登录验证是独立操作。
+- 浏览器临时任务与 Cookie 使用 `$XDG_RUNTIME_DIR/video-downloader-ipc/`，未定义时放在配置目录下。长效 Cookie 和代理配置仍是本地明文。停用不需要的扩展，分享文件前留意原链中的查询参数。
 
 ## 三、核心特性一览
 
 | 功能 | 说明 |
 | --- | --- |
-| **秒开 + 后台异步更新/验活** | 零等待启动，后台守护线程静默检查 `yt-dlp` / `Deno` / `aria2c` / 启动器更新及 B 站登录态 |
+| **秒开 + 后台异步更新/验活** | 零等待启动，启用自动更新后，后台守护线程静默检查 `yt-dlp` / `Deno` / `aria2c` / 启动器更新及 B 站登录态 |
 | **全链路纯视频模式（无音频）** | 快捷菜单 `[6]`、批量 `[6]`、工作台「一键纯视频(无声)」；DASH 站直下纯视频轨，混合流自动无损 `ffmpeg -c:v copy -an` 剥离音轨 |
 | **按站点智能引擎分流** | YouTube 自动走 `yt-dlp` 原生 `10M` 分块规避 `aria2c` 限速；B 站自动 `aria2c` 4 线程；其它直链站 8 线程；SOCKS 代理自动回退 |
 | **统一时间轴零重叠双语字幕** | $O((N+M)\log(N+M))$ 扫描线算法融合为单一 `Layer 0` 标准 ASS v4+，多行换行绝不重叠，自动匹配 Linux 中文字体 |
 | **Linux 硬件 GPU 自动加速** | 自动探测 NVIDIA `NVENC`、Intel/AMD `VAAPI` (`/dev/dri/renderD128`)，不可用时无缝回退 CPU `libx264` |
 | **图形工作台 + SSH 终端双模** | 桌面环境自动弹出 Tkinter 可视化工作台；无桌面的 SSH 服务器自动降级为完整终端交互选轨 |
-| **急停与原链留存** | 随时 `Esc` / `Ctrl+C` 整进程组毫秒级急停 + 清理半成品；自动按平台分子目录并生成 `.desktop` 网页原链快捷方式 + MP4/MKV 元数据 |
+| **急停与原链留存** | 随时 `Esc` / `Ctrl+C` 尝试停止下载进程组。交互终端可核对清单后清理，默认保留分片；自动按平台分子目录并生成 `.desktop` 网页原链快捷方式 + MP4/MKV 元数据 |
 | **Chrome / Chromium / Edge / Brave / Firefox 伴侣插件（`v1.6.0`）** | `.deb` 安装时已自动写入 Chrome / Chromium / Edge / Brave 与 Firefox (`/usr/lib/mozilla/native-messaging-hosts/`) 宿主清单（也可在主界面按 `[B]` 一键写入用户级清单）；Chromium 系加载 `/usr/share/video-downloader/chrome-extension`，Firefox 载入 `/usr/share/video-downloader/firefox-extension/manifest.json` 即可在视频页一键唤起亮暗联动极简窗口并自动同步登录态 Cookie（权限 `600`） |
 
 ---
@@ -69,3 +79,6 @@ sudo apt install ./video-downloader_1.6.0_all.deb
 ```bash
 python3 linux/build_deb.py
 ```
+
+
+设置 `SOURCE_DATE_EPOCH` 可在相同构建环境中固定包时间戳。构建器只包含明确列出的扩展资源，增加资源时请同步更新 `extension_files`。测试命令见仓库根目录的 AUDIT.md。此分支尚未发布。
