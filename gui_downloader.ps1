@@ -2970,6 +2970,10 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
             $ytArgs.Add('-f'); $ytArgs.Add($vFmt)
             $ytArgs.Add('--merge-output-format'); $ytArgs.Add('mp4')
         } elseif ($plan.CustomVid -and $plan.CustomAud) {
+            if ($plan.CustomVid.HasAudio) {
+                # Keep the explicit track, discard only the mixed stream's own audio.
+                $ytArgs.AddRange([string[]]@('--audio-multistreams', '--postprocessor-args', 'Merger+ffmpeg_o:-map -0:a?'))
+            }
             # Graceful multi-P fallback: exact P1 IDs -> exact vid + best aud -> <= chosen resolution cap + best aud -> global best!
             $vidId = $plan.CustomVid.FormatId; $audId = $plan.CustomAud.FormatId; $cap = [int]$plan.CustomVid.QualityRank
             $fmtSpec = if ($cap -gt 0) {

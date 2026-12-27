@@ -4334,7 +4334,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 }
             } else { $baseSpec }
             $lbl  = "$($v.DisplayQuality) [$($v.CodecShort)]$(if ($hasExplicitAud) { " + $($pa.CodecShort)" } elseif ($isVidOnly) { ' [纯视频·无音频]' })"
-            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; Label = $lbl; IsAudioOnly = $false; IsVideoOnly = $isVidOnly })
+            $jobs.Add([PSCustomObject]@{ FormatSpec = $spec; ReplaceEmbeddedAudio = ($hasExplicitAud -and $v.HasAudio); Label = $lbl; IsAudioOnly = $false; IsVideoOnly = $isVidOnly })
         }
         for ($i = 1; $i -lt $choice.Audios.Count; $i++) {
             $a = $choice.Audios[$i]
@@ -4364,6 +4364,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
             foreach ($epIdx in $choice.EpIndices) {
                 $extra = [System.Collections.Generic.List[string]]::new()
                 $extra.AddRange([string[]]@('--yes-playlist', '-I', "$epIdx", '-f', $job.FormatSpec))
+                Add-SelectedAudioMapping $extra $job
                 if ($choice.WriteExtraSub) { $extra.AddRange([string[]]@('--write-subs', '--all-subs')) }
                 if ($job.IsAudioOnly -and $choice.AudioMp3) { $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
                 elseif ($job.IsAudioOnly -and $job.NeedsAudioExtract) { $extra.Add('-x') }
@@ -4468,6 +4469,7 @@ function Invoke-StudioDownload([string]$url, [string]$site, $state, $ctx) {
                 else                  { $dl.Add('--no-playlist') }
 
                 $dl.AddRange([string[]]@('-f', $job.FormatSpec))
+                Add-SelectedAudioMapping $dl $job
                 if ($choice.WriteExtraSub -and $j -eq 0) { $dl.AddRange([string[]]@('--write-subs', '--all-subs')) }
                 if ($job.IsAudioOnly -and $choice.AudioMp3) { $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0')) }
                 elseif ($job.IsAudioOnly -and $job.NeedsAudioExtract) { $dl.Add('-x') }
@@ -4637,6 +4639,13 @@ function Find-BestTrackByLangGroup($tracks, [string]$langGroup) {
         if ($hit) { return $hit }
     }
     return $null
+}
+
+# yt-dlp otherwise discards the selected audio when the video already has one.
+function Add-SelectedAudioMapping($target, $selection) {
+    if ($selection.ReplaceEmbeddedAudio) {
+        $target.AddRange([string[]]@('--audio-multistreams', '--postprocessor-args', 'Merger+ffmpeg_o:-map -0:a?'))
+    }
 }
 
 function Build-BatchFormatSpec([int]$resIdx, [int]$vCodecIdx, [int]$aCodecIdx) {
@@ -4902,6 +4911,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     }
     $out = [PSCustomObject]@{
         FormatSpec        = $spec
+        ReplaceEmbeddedAudio = ($vObj -and $vObj.HasAudio -and $aObj -and $aObj.CodecRaw -ne 'embedded')
         Summary           = $sum
         IsAudioOnly       = $isAudOnly
         IsVideoOnly       = $isVidOnly
@@ -5381,6 +5391,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
             IsVideoOnly = if ($ct) { [bool]$ct.IsVideoOnly } else { $uniVideoOnly }
             AudioMp3          = if ($ct) { $ct.AudioMp3 }    else { ($uniAudioOnly -and $chkBatchMp3.Checked) }
             NeedsAudioExtract = if ($ct) { [bool]$ct.NeedsAudioExtract } else { $false }
+            ReplaceEmbeddedAudio = ($ct -and $ct.ReplaceEmbeddedAudio)
             TrackLabel        = if ($ct) { $ct.Summary }     else { '' }
         })
     }
@@ -5513,6 +5524,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 $extra = [System.Collections.Generic.List[string]]::new()
                 if ($cfg.NoPlaylist) { $extra.Add('--no-playlist') }
                 if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $extra.AddRange([string[]]@('-f', $it.FormatSpec)) }
+                Add-SelectedAudioMapping $extra $it
                 if ($it.IsAudioOnly -and $it.AudioMp3) {
                     $extra.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
                 } elseif ($it.IsAudioOnly -and $it.NeedsAudioExtract) {
@@ -5617,6 +5629,7 @@ function Invoke-BatchDownload([string[]]$urls, $state, [int]$duplicateCount = 0)
                 if ($cfg.NoPlaylist) { $dl.Add('--no-playlist') }
 
                 if (-not [string]::IsNullOrWhiteSpace($it.FormatSpec)) { $dl.AddRange([string[]]@('-f', $it.FormatSpec)) }
+                Add-SelectedAudioMapping $dl $it
                 if ($it.IsAudioOnly -and $it.AudioMp3) {
                     $dl.AddRange([string[]]@('-x', '--audio-format', 'mp3', '--audio-quality', '0'))
                 } elseif ($it.IsAudioOnly -and $it.NeedsAudioExtract) {
