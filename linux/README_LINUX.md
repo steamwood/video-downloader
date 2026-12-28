@@ -6,11 +6,11 @@
 
 ## 一、一键安装（Debian 11/12/13 · Ubuntu 20.04/22.04/24.04 · Mint · Kali）
 
-从 [GitHub Releases](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.2_all.deb` 后执行：
+从 [GitHub Releases](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.3_all.deb` 后执行：
 
 ```bash
 sudo apt update
-sudo apt install ./video-downloader_1.6.2_all.deb
+sudo apt install ./video-downloader_1.6.3_all.deb
 ```
 
 > 使用 `sudo apt install ./xxx.deb`（而非裸 `dpkg -i`）会自动安装所需依赖（`python3`、`ffmpeg`、`curl`）以及推荐组件（`aria2` 多线程引擎、`python3-tk` 图形工作台、`fonts-noto-cjk` 中文字体、`xdg-utils`）。
@@ -67,14 +67,14 @@ sudo apt install ./video-downloader_1.6.2_all.deb
 
 - 配置文件与 Cookie：`~/.config/video-downloader/`（导入的 Cookie 自动设 `chmod 600` 保护隐私）
 - 自动管理的最新二进制：`~/.local/share/video-downloader/bin/`
-- 默认下载目录：`~/Videos/VideoDownloader/`（可在主界面按 `[D]` 修改）
+- 默认下载目录：`~/Videos/VideoDownloader/`（可在主界面按 `[D]` 或 `[S] → [4]` 修改，修改后会自动询问是否将原目录已下载文件同步迁移到新目录，支持跨分区移动与防覆盖）
 - **卸载软件包**（不会删除你的下载视频与个人配置）：
   ```bash
   sudo apt remove video-downloader
   ```
 - **回滚降级到上一版本**（所有历史 `.deb` 均保留在 Releases 页面，个人配置 `~/.config/video-downloader/`、`chmod 600` Cookie、用户目录独立内核 `~/.local/share/video-downloader/bin/yt-dlp` 与已下载视频均不受影响）：
   ```bash
-  sudo apt install --allow-downgrades ./video-downloader_1.6.1_all.deb
+  sudo apt install --allow-downgrades ./video-downloader_1.6.2_all.deb
   ```
   > 若曾通过源码运行并执行过用户级 `B → 1`，请检查 `~/.config/*/NativeMessagingHosts/com.steamwood.videodownloader.json` 与 `~/.mozilla/native-messaging-hosts/com.steamwood.videodownloader.json` 是否覆盖了系统级清单。
 

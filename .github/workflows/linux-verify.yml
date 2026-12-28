@@ -37,13 +37,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Build v1.6.1 baseline and v1.6.2 candidate .deb packages
+      - name: Build v1.6.2 baseline and v1.6.3 candidate .deb packages
         run: |
           mkdir -p /tmp/debs
-          git worktree add /tmp/wt-v161 v1.6.1
-          python3 /tmp/wt-v161/linux/build_deb.py --repo /tmp/wt-v161 --out /tmp/debs/video-downloader_1.6.1_all.deb
-          git worktree remove --force /tmp/wt-v161
-          python3 linux/build_deb.py --repo . --out /tmp/debs/video-downloader_1.6.2_all.deb
+          git worktree add /tmp/wt-v162 v1.6.2
+          python3 /tmp/wt-v162/linux/build_deb.py --repo /tmp/wt-v162 --out /tmp/debs/video-downloader_1.6.2_all.deb
+          git worktree remove --force /tmp/wt-v162
+          python3 linux/build_deb.py --repo . --out /tmp/debs/video-downloader_1.6.3_all.deb
           ls -lh /tmp/debs
       - name: Run isolated Debian/Ubuntu E2E matrix inside ${{ matrix.image }}
         run: |

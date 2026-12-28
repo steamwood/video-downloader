@@ -58,7 +58,7 @@ try:
 except ImportError:
     HAS_TERMIOS = False
 
-APP_VERSION = "v1.6.2"
+APP_VERSION = "v1.6.3"
 # Separate the default title-based filename before yt-dlp checks for an existing download.
 VIDEO_ONLY_TITLE = ["--replace-in-metadata", "title", r"\Z", " [VideoOnly]"]
 OUTPUT_RECORD = "after_move:[%(filepath|null)j,%(webpage_url|null)j]"

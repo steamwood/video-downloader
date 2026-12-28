@@ -10,11 +10,13 @@ dpkg-query -W -f='${Status}\t${Version}\n' yt-dlp
 APT_VER="$(/usr/bin/yt-dlp --version)"
 echo "APT yt-dlp version: ${APT_VER}"
 
-echo "=== [2] Install v1.6.1 .deb then upgrade to v1.6.2 .deb ==="
-apt-get install -y /debs/video-downloader_1.6.1_all.deb
-dpkg-query -W -f='${Status}\t${Version}\n' video-downloader
+echo "=== [2] Install v1.6.2 .deb then upgrade to v1.6.3 .deb ==="
 apt-get install -y /debs/video-downloader_1.6.2_all.deb
-dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.2"
+dpkg-query -W -f='${Status}\t${Version}\n' video-downloader
+apt-get install -y /debs/video-downloader_1.6.3_all.deb
+dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.3"
+grep -q -- "--windows-filenames" /usr/share/video-downloader/yt-dlp.conf
+! grep -q -- "--restrict-filenames" /usr/share/video-downloader/yt-dlp.conf
 
 echo "=== [3] Create unprivileged non-sudo user tester ==="
 useradd -m -s /bin/bash tester
@@ -56,7 +58,7 @@ n = struct.unpack("<I", raw[:4])[0]
 ping = json.loads(raw[4:4+n])
 print("Native host ping:", ping)
 assert ping["ok"] is True
-assert ping["version"] == "v1.6.2"
+assert ping["version"] == "v1.6.3"
 assert ping["ytdlpManaged"] is True
 assert ping["ytdlpPath"] == str(managed)
 
@@ -82,6 +84,21 @@ assert subprocess.check_output([str(managed), "--version"], text=True).strip() =
 sim = vd.inspect_apt_ytdlp_removal()
 print("apt-get -s remove (no rdeps):", sim["reason"], sim["removed"])
 assert sim["can_remove"] is True and sim["removed"] == ["yt-dlp"]
+
+# 4g) Verify legacy --restrict-filenames auto-migration + download dir migration with CJK files!
+vd.LOCAL_CONF.write_text("-o \"%(title)s [%(id)s].%(ext)s\"\n--restrict-filenames\n", encoding="utf-8")
+vd.load_state()
+migrated_conf = vd.LOCAL_CONF.read_text(encoding="utf-8")
+assert "--restrict-filenames" not in migrated_conf and "--windows-filenames" in migrated_conf
+
+old_dl = vd.Path.home() / "old_vd_dl"
+new_dl = vd.Path.home() / "new_vd_dl"
+(old_dl / "Bilibili").mkdir(parents=True, exist_ok=True)
+(old_dl / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4").write_bytes(b"cjk-video")
+state["DownloadDir"] = str(old_dl)
+assert vd.change_download_dir(state, str(new_dl), interactive=False) is True
+assert (new_dl / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4").read_bytes() == b"cjk-video"
+assert not (old_dl / "Bilibili").exists()
 PY
 
 # Verify CLI entrypoints actually report and invoke the NEW managed binary!
@@ -136,9 +153,9 @@ PY
 video-downloader --version | grep -q "(managed:"
 '
 
-echo "=== [7] Test D: Downgrade / rollback v1.6.2 .deb -> v1.6.1 .deb ==="
-apt-get install -y --allow-downgrades /debs/video-downloader_1.6.1_all.deb
-dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.1"
+echo "=== [7] Test D: Downgrade / rollback v1.6.3 .deb -> v1.6.2 .deb ==="
+apt-get install -y --allow-downgrades /debs/video-downloader_1.6.2_all.deb
+dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.2"
 test -x /home/tester/.local/share/video-downloader/bin/yt-dlp
 test -f /home/tester/.config/video-downloader/launcher.json
 

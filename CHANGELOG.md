@@ -6,9 +6,20 @@
 > - **仅主启动器快速回滚**：通过 `[U] -> [6]` 在线升级主启动器时，旧版会自动备份为同目录的 `downloader.ps1.bak`，可在 `[U] -> [7]` 还原（**注意**：`U -> 6 / 7` 仅覆盖或还原 `downloader.ps1`，不会同步更新/回滚宿主、WPF 窗口与浏览器扩展）。
 > - **完整升级或回滚（`v1.6.x` 推荐方式）**：
 >   - **Windows**：先退出当前任务与 WPF 窗口，从 [Releases 页面](https://github.com/steamwood/video-downloader/releases) 下载对应版本的 `yt-dlp-video-downloader-*.zip` 整包覆盖程序目录（保留你的 `launcher.json`、`yt-dlp.conf`、Cookie 与下载目录），按 **`B -> 1`** 重新编译并注册原生宿主，然后在浏览器中重载扩展。
->   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；降级回旧版只需执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.1_all.deb`（个人配置 `~/.config/video-downloader/`、用户级独立内核与已下载视频均保留不受影响）。
+>   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；降级回旧版只需执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.2_all.deb`（个人配置 `~/.config/video-downloader/`、用户级独立内核与已下载视频均保留不受影响）。
 
 ---
+
+## [v1.6.3] - 2026-12-28
+- **修复 Linux 中文视频标题被替换为 `_` 的问题（如 B 站视频变成 `_ [BV...].mp4`）**：
+  - 将 `linux/yt-dlp.conf` 与默认配置中的 `--restrict-filenames`（该参数会移除全部非 ASCII/中日韩字符）替换为 `--windows-filenames` + `--trim-filenames 200`，完整保留中文/Unicode 标题并兼顾跨平台合法文件名。
+  - 老用户升级后启动时自动迁移 `~/.config/video-downloader/yt-dlp.conf` 中的旧 `--restrict-filenames` 行（完整保留其他自定义配置）。
+- **修复 Linux 桌面系统代理未自动生效与 YouTube `list=RD...` 无限混音电台链接问题**：
+  - 升级 Linux `get_system_proxy()`：按「环境变量 → GNOME/XFCE `gsettings` (`org.gnome.system.proxy`) → KDE `kreadconfig6/5` (`kioslaverc`)」自动探测桌面系统代理，并显式透传给 `yt-dlp --proxy` 与 `curl -x`；同时扩展海外站网络重置/超时失败提示（含 YouTube、Pornhub 等）。
+  - Windows 与 Linux 快捷模式 `[1]/[3]/[4]/[6]` 自动识别 YouTube 混音电台链接（`watch?v=...&list=RD...`），自动附加 `--no-playlist` 仅下载当前视频（需下载整张列表仍可选 `[2]` 可视化工作台）。
+- **新增通用功能：更改下载目录时同步迁移之前已下载的文件（Windows + Linux 双端）**：
+  - 在主界面 `[D]` 与 `[S] -> [4]` 修改下载目录时，若原目录存在已下载文件，自动统计数量与总大小并询问是否同步迁移（默认 `Y`）。
+  - 支持跨盘/跨分区安全移动（先复制到目标临时文件 → 校验大小一致 → 原子落盘 → 再删源文件）、递归合并平台子目录、同名冲突绝不覆盖（自动加 `(migrated_N)` 后缀）、目标目录嵌套在原目录内安全防死循环，以及程序/系统/主目录/配置目录防误搬保护。
 
 ## [v1.6.2] - 2026-12-28
 - **修复 Debian/Ubuntu 已装 `apt` 版 `yt-dlp` 时内核更新失败问题（无损独立可更新内核架构）**：

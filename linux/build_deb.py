@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 PKG_NAME = "video-downloader"
-PKG_VERSION = "1.6.2"
+PKG_VERSION = "1.6.3"
 PKG_ARCH = "all"
 NATIVE_HOST_NAME = "com.steamwood.videodownloader"
 CHROME_EXT_ID = "bpkddlfdkddbleehclcfmonjdpjlfokp"
