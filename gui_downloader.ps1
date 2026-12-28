@@ -894,11 +894,11 @@ function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCooki
     if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
 
     $usedAria2 = $false
-    $engineNote = '原生 10M 分块'
+    $engineNote = '普通下载'
     if ($forceNative) {
-        $engineNote = '原生 10M 分块（自动抗错续传）'
+        $engineNote = '普通下载'
     } elseif ($site -eq 'YouTube') {
-        $engineNote = '原生 10M 分块（YouTube 抗限速）'
+        $engineNote = '普通下载'
     } elseif ($cfg.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
         $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
         $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
@@ -911,7 +911,7 @@ function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCooki
             $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
             $argsList.Add('--downloader-args'); $argsList.Add("aria2c:$aria2Opts")
             $usedAria2 = $true
-            $engineNote = "aria2c ${conn}线程加速"
+            $engineNote = "多线程(${conn})"
         }
     }
 
@@ -988,7 +988,7 @@ if (-not [string]::IsNullOrWhiteSpace($JobFile) -and (Test-Path -LiteralPath $Jo
 if ($PreviewMode -and [string]::IsNullOrWhiteSpace([string]$initRaw.url)) {
     $initRaw = [PSCustomObject]@{
         url = 'https://www.bilibili.com/video/BV1xx411c7mD'
-        title = 'Google Material Design 3 极简下载窗口（支持队列 · 亮暗联动 · 零重叠字幕）'
+        title = '示例视频标题（预览模式）'
         mode = 'window'; site = 'Bilibili'; theme = 'system'; cookieSynced = $true; syncedFile = 'bilibili_cookies.txt'
     }
 }
@@ -1528,13 +1528,13 @@ $xamlText = @'
           <Border x:Name="CookieChip" Background="{DynamicResource ChipOkBg}" CornerRadius="10" Padding="8,3" Visibility="Collapsed">
             <StackPanel Orientation="Horizontal">
               <Ellipse x:Name="CookieDot" Width="6" Height="6" Fill="{DynamicResource ChipOkFg}" Margin="0,0,5,0" VerticalAlignment="Center"/>
-              <TextBlock x:Name="CookieChipText" Text="已同步登录态" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipOkFg}"/>
+              <TextBlock x:Name="CookieChipText" Text="已登录" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipOkFg}"/>
             </StackPanel>
           </Border>
         </StackPanel>
 
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" Content="☾" FontSize="13.5" ToolTip="切换深色 / 浅色外观"/>
+          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" Content="☾" FontSize="13.5" ToolTip="切换深浅色"/>
           <Button x:Name="MinBtn"   Style="{StaticResource IconBtn}" Content="─" ToolTip="最小化"/>
           <Button x:Name="CloseBtn" Style="{StaticResource IconBtn}" Content="✕" ToolTip="关闭"/>
         </StackPanel>
@@ -1550,16 +1550,16 @@ $xamlText = @'
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
               <TextBlock x:Name="VideoTitleText" Grid.Column="0"
-                         Text="正在读取视频信息..."
+                         Text="读取中..."
                          FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"
                          TextWrapping="Wrap" MaxHeight="44" TextTrimming="CharacterEllipsis"/>
               <Border x:Name="NewJobTag" Grid.Column="1" Visibility="Collapsed" Background="{DynamicResource ChipBlueBg}"
                       CornerRadius="8" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Top">
-                <TextBlock Text="待加入队列" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+                <TextBlock Text="待加入" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
               </Border>
             </Grid>
             <TextBlock x:Name="VideoMetaText"
-                       Text="正在后台解析可用清晰度与字幕轨，您也可以直接点「开始下载」"
+                       Text="解析中，可直接点开始"
                        FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
             <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
               <TextBlock Text="保存到：" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
@@ -1574,26 +1574,26 @@ $xamlText = @'
         <UniformGrid x:Name="ModeGrid" Columns="4" Margin="18,0,11,9">
           <RadioButton x:Name="ModeBestMp4" GroupName="DlMode" Style="{StaticResource ModeTile}" IsChecked="True">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="最佳 MP4" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="自动音画合一" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="最高画质" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="MP4" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="Mode1080" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
               <TextBlock Text="最高 1080P" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="均衡省空间" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="省空间" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="ModeVideoOnly" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="纯视频" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="无声剪辑素材" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="只要画面" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="无声" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="ModeAudioMp3" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="纯音频 MP3" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="最高音质提取" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="只要声音" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="MP3" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
         </UniformGrid>
@@ -1605,10 +1605,10 @@ $xamlText = @'
             <ColumnDefinition Width="*"/>
           </Grid.ColumnDefinitions>
           <Button x:Name="AdvToggleBtn" Grid.Column="0" Style="{StaticResource TextLinkBtn}"
-                  Content="高级选项 · 挑画质 / 多P选集 / 零重叠双语字幕 ▾" HorizontalAlignment="Left"/>
+                  Content="更多选项（画质 / 选集 / 字幕）▾" HorizontalAlignment="Left"/>
           <Border x:Name="MultiPChip" Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="10" Padding="8,3"
-                  HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" Cursor="Hand" ToolTip="点击展开多P选集">
-            <TextBlock x:Name="MultiPChipText" Text="检测到多P" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" Cursor="Hand" ToolTip="展开选集">
+            <TextBlock x:Name="MultiPChipText" Text="多P" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
           </Border>
         </Grid>
 
@@ -1623,18 +1623,18 @@ $xamlText = @'
                 <ColumnDefinition Width="*"/>
               </Grid.ColumnDefinitions>
               <StackPanel Grid.Column="0">
-                <TextBlock Text="指定视频画质源" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <TextBlock Text="画面" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                 <ComboBox x:Name="VideoCombo"/>
               </StackPanel>
               <StackPanel Grid.Column="2">
-                <TextBlock Text="指定音轨" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <TextBlock Text="声音" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                 <ComboBox x:Name="AudioCombo"/>
               </StackPanel>
             </Grid>
 
             <Border x:Name="TrackWarnBanner" Visibility="Collapsed" Background="{DynamicResource WarnBannerBg}"
                     BorderBrush="{DynamicResource WarnBannerBorder}" BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,9,0,0">
-              <TextBlock x:Name="TrackWarnText" Text="⚠ 不能同时选择「不要视频」和「不要音频」，请至少保留视频或音轨中的一项。"
+              <TextBlock x:Name="TrackWarnText" Text="画面和声音至少选一个。"
                          FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource WarnBannerFg}" TextWrapping="Wrap"/>
             </Border>
 
@@ -1647,15 +1647,15 @@ $xamlText = @'
                   <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                  <TextBlock x:Name="MultiPLabel" Text="多P / 合集范围" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBlock x:Name="MultiPLabel" Text="选集" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                   <ComboBox x:Name="MultiPModeCombo">
-                    <ComboBoxItem Content="仅下载当前这一集" IsSelected="True"/>
-                    <ComboBoxItem Content="下载全部剧集"/>
-                    <ComboBoxItem Content="自定义选P范围"/>
+                    <ComboBoxItem Content="只下当前集" IsSelected="True"/>
+                    <ComboBoxItem Content="全部下载"/>
+                    <ComboBoxItem Content="自选集数"/>
                   </ComboBox>
                 </StackPanel>
                 <StackPanel Grid.Column="2">
-                  <TextBlock Text="选P范围（如 1-5,8）" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBlock Text="集数（如 1-5,8）" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                   <TextBox x:Name="MultiPRangeBox" IsEnabled="False" Text="1"/>
                 </StackPanel>
               </Grid>
@@ -1664,8 +1664,8 @@ $xamlText = @'
             <Border Height="1" Background="{DynamicResource DividerBg}" Margin="0,11,0,10"/>
             <StackPanel>
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <CheckBox x:Name="SubEnableCheck" Content="启用零重叠字幕压制"/>
-                <TextBlock x:Name="SubStatusHint" Text="（正在探测字幕轨...）" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                <CheckBox x:Name="SubEnableCheck" Content="加字幕"/>
+                <TextBlock x:Name="SubStatusHint" Text="解析中..." FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
               </StackPanel>
 
               <StackPanel x:Name="SubOptionsPanel" Visibility="Collapsed" Margin="0,9,0,0">
@@ -1676,11 +1676,11 @@ $xamlText = @'
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0">
-                    <TextBlock Text="主字幕（白色大字）" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <TextBlock Text="主字幕" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
                     <ComboBox x:Name="SubPriCombo"/>
                   </StackPanel>
                   <StackPanel Grid.Column="2">
-                    <TextBlock Text="副字幕（浅青小字·双语）" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <TextBlock Text="副字幕" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
                     <ComboBox x:Name="SubSecCombo"/>
                   </StackPanel>
                 </Grid>
@@ -1691,12 +1691,12 @@ $xamlText = @'
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
                   <ComboBox x:Name="SubMethodCombo" Grid.Column="0" Margin="0,0,10,0">
-                    <ComboBoxItem Content="硬压进 MP4（GPU 硬件加速·零重叠）" IsSelected="True"/>
-                    <ComboBoxItem Content="软封进 MKV（极速无损·可开关）"/>
+                    <ComboBoxItem Content="压进画面 MP4" IsSelected="True"/>
+                    <ComboBoxItem Content="封装进 MKV（可开关）"/>
                   </ComboBox>
                   <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <CheckBox x:Name="SubDelRawCheck" Content="删原片" IsChecked="True" Margin="0,0,10,0"/>
-                    <CheckBox x:Name="SubKeepAssCheck" Content="留.ass"/>
+                    <CheckBox x:Name="SubKeepAssCheck" Content="留 .ass"/>
                   </StackPanel>
                 </Grid>
               </StackPanel>
@@ -1713,7 +1713,7 @@ $xamlText = @'
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="正在准备下载..." FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="准备中..." FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
             <TextBlock x:Name="ProgPctText" Grid.Column="1" Text="0.0%" FontSize="12.5" FontWeight="Bold" Foreground="{DynamicResource LinkFg}" Margin="8,0,0,0"/>
           </Grid>
 
@@ -1722,7 +1722,7 @@ $xamlText = @'
             <Border x:Name="ProgFill" Background="{DynamicResource ProgFillBg}" CornerRadius="3.5" HorizontalAlignment="Left" Width="0"/>
           </Grid>
 
-          <TextBlock x:Name="ProgDetailText" Text="连接视频源中..." FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="ProgDetailText" Text="连接中..." FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
       </Border>
 
@@ -1736,7 +1736,7 @@ $xamlText = @'
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock Grid.Column="0" Text="下载与处理队列" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="0" Text="下载队列" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
             <Border Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="8,2" Margin="8,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
               <TextBlock x:Name="QueueSummaryText" Text="进行中 1" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
             </Border>
@@ -1761,7 +1761,7 @@ $xamlText = @'
           <TextBlock x:Name="ResultDetailText" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="31,5,0,0" TextWrapping="Wrap"/>
           <StackPanel x:Name="AutoCloseRow" Orientation="Horizontal" Margin="31,7,0,0" Visibility="Collapsed">
             <TextBlock x:Name="CountdownText" Text="3 秒后自动关闭" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
-            <Button x:Name="StayOpenBtn" Style="{StaticResource TextLinkBtn}" Content="保持打开" Margin="8,0,0,0" Padding="6,2"/>
+            <Button x:Name="StayOpenBtn" Style="{StaticResource TextLinkBtn}" Content="不关闭" Margin="8,0,0,0" Padding="6,2"/>
           </StackPanel>
         </StackPanel>
       </Border>
@@ -1773,7 +1773,7 @@ $xamlText = @'
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
 
-        <CheckBox x:Name="AutoCloseCheck" Grid.Column="0" Content="全部完成后自动关闭" IsChecked="True" VerticalAlignment="Center"/>
+        <CheckBox x:Name="AutoCloseCheck" Grid.Column="0" Content="下完自动关闭" IsChecked="True" VerticalAlignment="Center"/>
 
         <StackPanel x:Name="IdleActions" Grid.Column="1" Orientation="Horizontal">
           <Button x:Name="CancelIdleBtn" Style="{StaticResource TonalPillBtn}" Content="取消" Margin="0,0,8,0"/>
@@ -1781,13 +1781,13 @@ $xamlText = @'
         </StackPanel>
 
         <StackPanel x:Name="RunActions" Grid.Column="1" Orientation="Horizontal" Visibility="Collapsed">
-          <Button x:Name="StopBtn" Style="{StaticResource DangerPillBtn}" Content="急停当前任务"/>
+          <Button x:Name="StopBtn" Style="{StaticResource DangerPillBtn}" Content="停止"/>
         </StackPanel>
 
         <StackPanel x:Name="DoneActions" Grid.Column="1" Orientation="Horizontal" Visibility="Collapsed">
           <Button x:Name="RetryBtn" Style="{StaticResource TonalPillBtn}" Content="重试" Margin="0,0,8,0" Visibility="Collapsed"/>
           <Button x:Name="OpenFolderBtn" Style="{StaticResource TonalPillBtn}" Content="打开文件夹" Margin="0,0,8,0"/>
-          <Button x:Name="FinishCloseBtn" Style="{StaticResource PrimaryPillBtn}" Content="完成并关闭"/>
+          <Button x:Name="FinishCloseBtn" Style="{StaticResource PrimaryPillBtn}" Content="关闭"/>
         </StackPanel>
       </Grid>
     </StackPanel>
@@ -1818,7 +1818,7 @@ $script:App = @{
     AutoClosing     = $false
     Parsed          = $null
     SubTracks       = @()
-    SubHintBase     = '（正在探测字幕轨...）'
+    SubHintBase     = '解析中...'
     MultiPCount     = 1
     ProbeProc       = $null
     ProbeOut        = ''
@@ -1995,7 +1995,7 @@ function Apply-AppTheme([bool]$dark) {
     }
     foreach ($k in $palette.Keys) { $script:App.Win.Resources[$k] = $bc.ConvertFromString($palette[$k]) }
     $script:App.ThemeBtn.Content = if ($dark) { '☀' } else { '☾' }
-    $script:App.ThemeBtn.ToolTip = if ($dark) { '切换到浅色外观' } else { '切换到深色外观' }
+    $script:App.ThemeBtn.ToolTip = if ($dark) { '切浅色' } else { '切深色' }
     $script:App.CardShadow.Opacity = if ($dark) { 0.48 } else { 0.16 }
     Update-CookieChipVisual
     if ($script:App.ResultCard.Visibility -eq 'Visible') {
@@ -2017,13 +2017,13 @@ function Update-CookieChipVisual {
         $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipOkBg']
         $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipOkFg']
         $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipOkFg']
-        $script:App.CookieChipText.Text       = if ($j.syncedFile -in @('bilibili_cookies.txt','youtube_cookies.txt')) { '已同步登录态 Cookie' } else { '已携带当前页 Cookie' }
+        $script:App.CookieChipText.Text       = '已登录'
     } elseif ($hasLocal) {
         $script:App.CookieChip.Visibility     = 'Visible'
         $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipBlueBg']
         $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipBlueFg']
         $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipBlueFg']
-        $script:App.CookieChipText.Text       = '已加载本地 Cookie'
+        $script:App.CookieChipText.Text       = '本地 Cookie'
     } else {
         $script:App.CookieChip.Visibility     = 'Collapsed'
     }
@@ -2075,10 +2075,10 @@ function Sync-SelectionState([string]$trigger = 'combo') {
         if ($noVid -and $noAud) {
             $script:App.TrackWarnBanner.Visibility = 'Visible'
             $script:App.StartBtn.IsEnabled = $false
-            $script:App.StartBtn.Content = '请先选择流'
+            $script:App.StartBtn.Content = '请先选择'
             $script:App.SubEnableCheck.IsChecked = $false
             $script:App.SubEnableCheck.IsEnabled = $false
-            $script:App.SubStatusHint.Text = '（请至少保留视频或音轨中的一项）'
+            $script:App.SubStatusHint.Text = '画面和声音至少选一个'
             return
         }
 
@@ -2087,13 +2087,13 @@ function Sync-SelectionState([string]$trigger = 'combo') {
 
         if ($noVid) {
             if ($trigger -eq 'combo') { $script:App.ModeAudioMp3.IsChecked = $true }
-            $script:App.StartBtn.Content = if ($busyQ) { '加入队列 · 纯音频' } else { '提取纯音频' }
+            $script:App.StartBtn.Content = if ($busyQ) { '加入队列' } else { '下载声音' }
             $script:App.SubEnableCheck.IsChecked = $false
             $script:App.SubEnableCheck.IsEnabled = $false
-            $script:App.SubStatusHint.Text = '（纯音频模式无需压制字幕）'
+            $script:App.SubStatusHint.Text = '纯音频不用字幕'
         } elseif ($noAud) {
             if ($trigger -eq 'combo') { $script:App.ModeVideoOnly.IsChecked = $true }
-            $script:App.StartBtn.Content = if ($busyQ) { '加入队列 · 纯视频' } else { '下载纯视频' }
+            $script:App.StartBtn.Content = if ($busyQ) { '加入队列' } else { '下载画面' }
             $script:App.SubEnableCheck.IsEnabled = ($script:App.SubTracks.Count -gt 0 -or $PreviewMode)
             $script:App.SubStatusHint.Text = $script:App.SubHintBase
         } else {
@@ -2240,7 +2240,7 @@ function Render-QueuePanel {
         $btn.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
         $btn.Tag = $t.Id
         if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
-            $btn.Style = $res['MiniDangerBtn']; $btn.Content = '急停'
+            $btn.Style = $res['MiniDangerBtn']; $btn.Content = '停止'
             $btn.Add_Click({ param($s,$e); Stop-TaskById ([int]$s.Tag) })
         } elseif ($t.Status -eq 'waiting') {
             $btn.Style = $res['MiniActionBtn']; $btn.Content = '移除'
@@ -2257,15 +2257,15 @@ function Render-QueuePanel {
         [void]$sp.Children.Add($topGrid)
 
         $subText = switch ($t.Status) {
-            'waiting'     { "排队等待中 · $($t.ModeSummary)" }
+            'waiting'     { "排队中 · $($t.ModeSummary)" }
             'downloading' { "$($t.Stage) · $($t.Pct.ToString('N1'))% · $($t.Detail)" }
             'sub_pri'     { "$($t.Stage) · $($t.Detail)" }
             'sub_sec'     { "$($t.Stage) · $($t.Detail)" }
             'sub_src'     { "$($t.Stage) · $($t.Detail)" }
             'sub_trans'   { "$($t.Stage) · $($t.Pct.ToString('N1'))% · $($t.Detail)" }
             'burning'     { "$($t.Stage) · $($t.Pct.ToString('N1'))% · $($t.Detail)" }
-            'done'        { if ($t.SubWarning) { "已完成（$($t.SubWarning)）" } else { "已完成 ✓ · $($t.ModeSummary)" } }
-            'cancelled'   { '已急停取消' }
+            'done'        { if ($t.SubWarning) { "已完成（$($t.SubWarning)）" } else { "已完成 · $($t.ModeSummary)" } }
+            'cancelled'   { '已停止' }
             default       { "失败：$($t.ErrorMsg)" }
         }
         $subTb = [System.Windows.Controls.TextBlock]::new()
@@ -2367,22 +2367,22 @@ function Show-CompletionSummary {
             $t = $doneList[0]
             $leaf = if ($t.LastSavedFile) { Split-Path -Leaf $t.LastSavedFile } else { $t.EffDir }
             $burnedSub = ($t.LastSavedFile -match '\[.*字幕\]')
-            $script:App.ResultTitleText.Text = if ($t.SubWarning -and $burnedSub) { '下载与字幕压制完成（单语提示）' } elseif ($t.SubWarning) { '视频已下载（字幕未压制）' } elseif ($t.Plan.WantSub) { '下载与字幕压制完成' } else { '下载完成' }
+            $script:App.ResultTitleText.Text = if ($t.SubWarning -and $burnedSub) { '已完成（仅单语字幕）' } elseif ($t.SubWarning) { '视频已下完（未压字幕）' } else { '下载完成' }
             $script:App.ResultDetailText.Text = if ($t.SubWarning) {
-                "已保存：$leaf`n提示：$($t.SubWarning)"
+                "文件：$leaf`n说明：$($t.SubWarning)"
             } elseif ($t.PriAutoTranslated) {
-                "已保存：$leaf`n说明：已自动突破 YouTube 429 频控并同步译制主字幕"
+                "文件：$leaf`n主字幕已自动翻译"
             } else {
-                "已保存：$leaf"
+                "文件：$leaf"
             }
         } else {
-            $script:App.ResultTitleText.Text = "队列全部完成（共 $($doneList.Count) 项）"
-            $script:App.ResultDetailText.Text = if ($warnTasks.Count -gt 0) { "已完成 $($doneList.Count) 个任务（其中 $($warnTasks.Count) 项字幕未拉取到）" } else { "所有视频均已保存至对应平台子目录。" }
+            $script:App.ResultTitleText.Text = "全部完成（共 $($doneList.Count) 项）"
+            $script:App.ResultDetailText.Text = if ($warnTasks.Count -gt 0) { "完成 $($doneList.Count) 项（$($warnTasks.Count) 项未拉到字幕）" } else { "已保存到下载目录" }
         }
     } else {
         $lastErr = $errList[$errList.Count - 1]
-        $script:App.ResultTitleText.Text = if ($lastErr.Status -eq 'cancelled') { '已急停取消' } else { '下载未完成' }
-        $script:App.ResultDetailText.Text = if ($lastErr.ErrorMsg) { $lastErr.ErrorMsg } else { '任务未完成，可点击重试。' }
+        $script:App.ResultTitleText.Text = if ($lastErr.Status -eq 'cancelled') { '已停止' } else { '下载失败' }
+        $script:App.ResultDetailText.Text = if ($lastErr.ErrorMsg) { $lastErr.ErrorMsg } else { '可点击重试' }
     }
 
     if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop() }
@@ -2427,7 +2427,7 @@ function Load-DraftJob($j) {
     $script:App.Parsed          = $null
     $script:App.SubTracks       = @()
     $script:App.MultiPCount     = 1
-    $script:App.SubHintBase     = '（正在探测字幕轨...）'
+    $script:App.SubHintBase     = '解析中...'
 
     $dDir = Join-Path $script:App.RootWorkDir ("draft_{0}" -f [Guid]::NewGuid().ToString('N').Substring(0, 6))
     [void](New-Item -ItemType Directory -Path $dDir -Force)
@@ -2440,7 +2440,7 @@ function Load-DraftJob($j) {
     $effDir = Get-EffectiveDownloadDir -site $j.site -cfg $script:App.Cfg -u $j.url
     $script:App.SiteChipText.Text   = $j.site
     $script:App.VideoTitleText.Text = $j.title
-    $script:App.VideoMetaText.Text  = '正在后台解析可用清晰度与字幕轨，您也可以直接点下方按钮'
+    $script:App.VideoMetaText.Text  = '解析中，可直接点开始'
     $script:App.DestDirText.Text    = $effDir
     $script:App.ProbeBar.Visibility = 'Visible'
     $script:App.MultiPChip.Visibility  = 'Collapsed'
@@ -2453,20 +2453,20 @@ function Load-DraftJob($j) {
     $script:App.SyncingUi = $true
     try {
         $script:App.VideoCombo.Items.Clear()
-        [void]$script:App.VideoCombo.Items.Add('自动匹配最佳视频')
-        [void]$script:App.VideoCombo.Items.Add('不要视频（仅下载音频）')
+        [void]$script:App.VideoCombo.Items.Add('自动最高')
+        [void]$script:App.VideoCombo.Items.Add('不要画面')
         $script:App.VideoCombo.SelectedIndex = 0
 
         $script:App.AudioCombo.Items.Clear()
-        [void]$script:App.AudioCombo.Items.Add('自动匹配最佳音轨')
-        [void]$script:App.AudioCombo.Items.Add('不要音频（仅下载纯视频）')
+        [void]$script:App.AudioCombo.Items.Add('自动最高')
+        [void]$script:App.AudioCombo.Items.Add('不要声音')
         $script:App.AudioCombo.SelectedIndex = 0
 
         $script:App.SubPriCombo.Items.Clear()
-        [void]$script:App.SubPriCombo.Items.Add('（暂无可用字幕）')
+        [void]$script:App.SubPriCombo.Items.Add('无字幕')
         $script:App.SubPriCombo.SelectedIndex = 0
         $script:App.SubSecCombo.Items.Clear()
-        [void]$script:App.SubSecCombo.Items.Add('不叠加副字幕（仅单语）')
+        [void]$script:App.SubSecCombo.Items.Add('不加副字幕')
         $script:App.SubSecCombo.SelectedIndex = 0
         $script:App.SubEnableCheck.IsChecked = $false
         $script:App.SubOptionsPanel.Visibility = 'Collapsed'
@@ -2490,34 +2490,34 @@ function Start-DraftProbe {
     if (-not $j) { return }
     if ($PreviewMode) {
         $script:App.ProbeBar.Visibility = 'Collapsed'
-        $script:App.VideoMetaText.Text = 'UP主: 示例频道 · 时长 12:34 · 最高 4K 60fps · 3 条字幕'
+        $script:App.VideoMetaText.Text = '示例频道 · 12:34 · 最高 4K · 3 条字幕'
         $script:App.SyncingUi = $true
         $script:App.VideoCombo.Items.Clear()
-        [void]$script:App.VideoCombo.Items.Add('自动匹配最佳视频')
-        [void]$script:App.VideoCombo.Items.Add('不要视频（仅下载音频）')
+        [void]$script:App.VideoCombo.Items.Add('自动最高')
+        [void]$script:App.VideoCombo.Items.Add('不要画面')
         [void]$script:App.VideoCombo.Items.Add('4K 60fps · H.265 · 184.2 MB')
         [void]$script:App.VideoCombo.Items.Add('1080P 60fps · H.264 · 72.5 MB')
         $script:App.VideoCombo.SelectedIndex = 0
         $script:App.AudioCombo.Items.Clear()
-        [void]$script:App.AudioCombo.Items.Add('自动匹配最佳音轨')
-        [void]$script:App.AudioCombo.Items.Add('不要音频（仅下载纯视频）')
+        [void]$script:App.AudioCombo.Items.Add('自动最高')
+        [void]$script:App.AudioCombo.Items.Add('不要声音')
         [void]$script:App.AudioCombo.Items.Add('FLAC 无损 920kbps (42.1 MB)')
         $script:App.AudioCombo.SelectedIndex = 0
         $script:App.SyncingUi = $false
 
         $script:App.MultiPCount = 5
         $script:App.MultiPChip.Visibility = 'Visible'
-        $script:App.MultiPChipText.Text = '检测到多P（共 5 集）'
+        $script:App.MultiPChipText.Text = '多P · 共 5 集'
         $script:App.MultiPPanel.Visibility = 'Visible'
-        $script:App.MultiPLabel.Text = '多P / 合集范围（共 5 集）'
-        $script:App.SubHintBase = '（已发现 3 条字幕轨）'
+        $script:App.MultiPLabel.Text = '选集（共 5 集）'
+        $script:App.SubHintBase = '共 3 条'
         $script:App.SubStatusHint.Text = $script:App.SubHintBase
         $script:App.SubPriCombo.Items.Clear()
         [void]$script:App.SubPriCombo.Items.Add('简体中文 [官方] (zh-Hans)')
         [void]$script:App.SubPriCombo.Items.Add('英语 [官方] (en)')
         $script:App.SubPriCombo.SelectedIndex = 0
         $script:App.SubSecCombo.Items.Clear()
-        [void]$script:App.SubSecCombo.Items.Add('不叠加副字幕（仅单语）')
+        [void]$script:App.SubSecCombo.Items.Add('不加副字幕')
         [void]$script:App.SubSecCombo.Items.Add('英语 [官方] (en)')
         $script:App.SubSecCombo.SelectedIndex = 1
         Sync-SelectionState 'combo'
@@ -2525,7 +2525,7 @@ function Start-DraftProbe {
     }
     if (-not (Test-Path -LiteralPath $YtDlpExe)) {
         $script:App.ProbeBar.Visibility = 'Collapsed'
-        $script:App.VideoMetaText.Text = '未检测到 yt-dlp.exe，请先打开主启动器完成首次部署'
+        $script:App.VideoMetaText.Text = '缺少 yt-dlp.exe，请先打开主程序'
         return
     }
 
@@ -2569,8 +2569,8 @@ function Start-DraftProbe {
 function Apply-DraftProbeResults {
     $script:App.ProbeBar.Visibility = 'Collapsed'
     if (-not (Test-Path -LiteralPath $script:App.ProbeOut)) {
-        $script:App.VideoMetaText.Text = '已完成基本识别，可直接点击下载'
-        $script:App.SubHintBase = '（未解析到字幕列表）'
+        $script:App.VideoMetaText.Text = '可直接点开始下载'
+        $script:App.SubHintBase = '无字幕'
         $script:App.SubStatusHint.Text = $script:App.SubHintBase
         return
     }
@@ -2589,7 +2589,7 @@ function Apply-DraftProbeResults {
         }
         $metaParts = [System.Collections.Generic.List[string]]::new()
         if ($parsed.Uploader) { $metaParts.Add($parsed.Uploader) }
-        if ($parsed.Duration) { $metaParts.Add("时长 $($parsed.Duration)") }
+        if ($parsed.Duration) { $metaParts.Add($parsed.Duration) }
         if ($parsed.Videos.Count -gt 0) { $metaParts.Add("最高 $($parsed.Videos[0].Label.Split('·')[0].Trim())") }
         if ($tracks.Count -gt 0) { $metaParts.Add("$($tracks.Count) 条字幕") }
         if ($metaParts.Count -gt 0) { $script:App.VideoMetaText.Text = ($metaParts -join ' · ') }
@@ -2599,14 +2599,14 @@ function Apply-DraftProbeResults {
         $script:App.SyncingUi = $true
         try {
             $script:App.VideoCombo.Items.Clear()
-            [void]$script:App.VideoCombo.Items.Add('自动匹配最佳视频')
-            [void]$script:App.VideoCombo.Items.Add('不要视频（仅下载音频）')
+            [void]$script:App.VideoCombo.Items.Add('自动最高')
+            [void]$script:App.VideoCombo.Items.Add('不要画面')
             foreach ($v in $parsed.Videos) { [void]$script:App.VideoCombo.Items.Add($v.Label) }
             $script:App.VideoCombo.SelectedIndex = if ($prevVidIdx -eq 1) { 1 } else { 0 }
 
             $script:App.AudioCombo.Items.Clear()
-            [void]$script:App.AudioCombo.Items.Add('自动匹配最佳音轨')
-            [void]$script:App.AudioCombo.Items.Add('不要音频（仅下载纯视频）')
+            [void]$script:App.AudioCombo.Items.Add('自动最高')
+            [void]$script:App.AudioCombo.Items.Add('不要声音')
             foreach ($a in $parsed.Audios) { [void]$script:App.AudioCombo.Items.Add($a.Label) }
             $script:App.AudioCombo.SelectedIndex = if ($prevAudIdx -eq 1) { 1 } else { 0 }
         } finally {
@@ -2614,23 +2614,23 @@ function Apply-DraftProbeResults {
         }
 
         if ($tracks.Count -gt 0) {
-            $script:App.SubHintBase = "（已发现 $($tracks.Count) 条字幕轨）"
+            $script:App.SubHintBase = "共 $($tracks.Count) 条"
             $subSel = Select-DefaultBilingualIndices $tracks
             $script:App.SubPriCombo.Items.Clear()
             foreach ($t in $tracks) { [void]$script:App.SubPriCombo.Items.Add($t.DisplayText) }
             $script:App.SubPriCombo.SelectedIndex = $subSel.PriIdx
 
             $script:App.SubSecCombo.Items.Clear()
-            [void]$script:App.SubSecCombo.Items.Add('不叠加副字幕（仅单语）')
+            [void]$script:App.SubSecCombo.Items.Add('不加副字幕')
             foreach ($t in $tracks) { [void]$script:App.SubSecCombo.Items.Add($t.DisplayText) }
             $script:App.SubSecCombo.SelectedIndex = $subSel.SecComboIdx
         } else {
-            $script:App.SubHintBase = '（当前视频未检测到字幕轨）'
+            $script:App.SubHintBase = '无字幕'
             $script:App.SubEnableCheck.IsChecked = $false
         }
         Sync-SelectionState 'combo'
     } catch {
-        $script:App.VideoMetaText.Text = '已完成基本识别，可直接点击下载'
+        $script:App.VideoMetaText.Text = '可直接点开始下载'
     }
 }
 
@@ -2644,9 +2644,9 @@ function Apply-DraftFlatResult {
         if ($entries.Count -gt 1) {
             $script:App.MultiPCount = $entries.Count
             $script:App.MultiPChip.Visibility = 'Visible'
-            $script:App.MultiPChipText.Text = "检测到多P（共 $($entries.Count) 集）"
+            $script:App.MultiPChipText.Text = "多P · 共 $($entries.Count) 集"
             $script:App.MultiPPanel.Visibility = 'Visible'
-            $script:App.MultiPLabel.Text = "多P / 合集范围（共 $($entries.Count) 集）"
+            $script:App.MultiPLabel.Text = "选集（共 $($entries.Count) 集）"
             $script:App.MultiPRangeBox.Text = "1-$($entries.Count)"
         }
     } catch {}
@@ -2677,10 +2677,10 @@ function New-DownloadTask($jobObj, $planObj) {
         Copy-Item -LiteralPath $jobObj.tempCookieFile -Destination $taskCk -Force
     }
 
-    $modeLabel = if ($planObj.IsAudioOnly) { '纯音频 MP3' }
-                 elseif ($planObj.IsVideoOnly) { '纯视频(无声)' }
+    $modeLabel = if ($planObj.IsAudioOnly) { '只要声音 MP3' }
+                 elseif ($planObj.IsVideoOnly) { '只要画面' }
                  elseif ($planObj.SelMode -eq 'best_1080') { '最高 1080P' }
-                 else { '最佳 MP4' }
+                 else { '最高画质 MP4' }
     if ($planObj.WantSub) {
         $modeLabel += if ($planObj.SecTrack) { ' + 双语字幕' } else { ' + 字幕' }
     }
@@ -2751,8 +2751,8 @@ function Enqueue-CurrentDraft {
         $script:App.HasPendingDraft = $false
         $script:App.LastResultOk = $true
         $script:App.ResultCard.Visibility = 'Visible'
-        $script:App.ResultTitleText.Text = '预览模式：界面与队列均已就绪'
-        $script:App.ResultDetailText.Text = '实际从 Chrome / Edge 插件点击时，新任务会自动排队执行，绝不打断正在下载中的视频。'
+        $script:App.ResultTitleText.Text = '预览模式'
+        $script:App.ResultDetailText.Text = '界面正常，未实际下载。'
         $script:App.AutoCloseRow.Visibility = 'Collapsed'
         $script:App.IdleActions.Visibility = 'Collapsed'
         $script:App.DoneActions.Visibility = 'Visible'
@@ -2816,7 +2816,7 @@ function Enqueue-CurrentDraft {
                 }
             }
             if (-not $rangeOk) {
-                $script:App.VideoMetaText.Text = "自定义选P范围无效（示例：1-3,5，且应在 1..$($script:App.MultiPCount) 范围内）"
+                $script:App.VideoMetaText.Text = "集数格式不对（示例：1-3,5，范围 1..$($script:App.MultiPCount)）"
                 $script:App.MultiPRangeBox.Focus() | Out-Null
                 return
             }
@@ -2855,7 +2855,7 @@ function Enqueue-CurrentDraft {
     if ($script:App.AdvExpanded) {
         $script:App.AdvExpanded = $false
         $script:App.AdvDrawer.Visibility = 'Collapsed'
-        $script:App.AdvToggleBtn.Content = '高级选项 · 挑画质 / 多P选集 / 零重叠双语字幕 ▾'
+        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）▾'
     }
     $script:App.QueueUiDirty = $true
     Pump-TaskQueue
@@ -3013,8 +3013,8 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
 
     $task.Status = 'downloading'
     $task.Pct    = 0.0
-    $task.Stage  = if ($plan.DirectBurn) { "直压拉流 · $($ctx.EngineNote)（免中间封装）" } else { "正在下载 · $($ctx.EngineNote)" }
-    $task.Detail = '正在建立高速连接...'
+    $task.Stage  = "下载中 · $($ctx.EngineNote)"
+    $task.Detail = '连接中...'
     $script:App.ActiveTask = $task
 
     try {
@@ -3069,9 +3069,9 @@ function Parse-DownloadTailProgress([string]$tail, [string]$priorStreamLabel = '
     for ($i = $frames.Count - 1; $i -ge 0; $i--) {
         $ln = $frames[$i].Trim()
         if ($ln -eq '') { continue }
-        if ($ln -match '^\[Merger\]')         { $res.HasPct = $true; $res.Pct = 99.0; $res.Stage = '正在无损封装音视频...'; $res.Detail = '即将完成'; return $res }
-        if ($ln -match '^\[ExtractAudio\]')   { $res.HasPct = $true; $res.Pct = 97.0; $res.Stage = '正在提取高音质 MP3...'; $res.Detail = 'FFmpeg 音频转码中'; return $res }
-        if ($ln -match '^\[EmbedThumbnail\]') { $res.HasPct = $true; $res.Pct = 99.5; $res.Stage = '正在写入封面与元数据...'; $res.Detail = '即将完成'; return $res }
+        if ($ln -match '^\[Merger\]')         { $res.HasPct = $true; $res.Pct = 99.0; $res.Stage = '合并音视频...'; $res.Detail = '即将完成'; return $res }
+        if ($ln -match '^\[ExtractAudio\]')   { $res.HasPct = $true; $res.Pct = 97.0; $res.Stage = '转 MP3...'; $res.Detail = '转换中'; return $res }
+        if ($ln -match '^\[EmbedThumbnail\]') { $res.HasPct = $true; $res.Pct = 99.5; $res.Stage = '写入封面...'; $res.Detail = '即将完成'; return $res }
         if ($ln -match '^\[download\]\s+100%\s+of\s+(\S+)\s+in\s+(\S+)(?:\s+at\s+(\S+))?') {
             $res.HasPct = $true; $res.Pct = 100.0
             $res.Detail = "已完成 · 总计 $($Matches[1]) · 耗时 $($Matches[2])"
@@ -3274,8 +3274,8 @@ function Start-AsyncSubtitleTranslate($task, [string]$sourceSrt, [string]$target
     $task.SubTransErrFile  = $errLog
     $task.Status           = 'sub_trans'
     $task.Pct              = 18.0
-    $task.Stage            = "YouTube 429 自动破壁 · 正在上下文连句翻译 ($targetCode)"
-    $task.Detail           = '合并碎片断句并并发译制，锁定双语对齐时间轴...'
+    $task.Stage            = "翻译字幕 ($targetCode)"
+    $task.Detail           = '正在翻译...'
     $script:App.ActiveProc = Start-HiddenProcess -exePath $exe -argList $tArgs.ToArray() `
         -workDir $task.SubDir -stdoutFile $outLog -stderrFile $errLog
     Sync-ActiveProgressUi -task $task -flushQueueNow $true
@@ -3296,7 +3296,7 @@ function Start-AsyncSubtitleFetch($task, [object]$track, [string]$prefix, [strin
     if (-not $forceYtDlp -and $task.Plan.UseNoPlaylist -and -not [string]::IsNullOrWhiteSpace($track.InlineData)) {
         $dstInline = Join-Path $task.SubDir "$prefix.$($track.Code).srt"
         [System.IO.File]::WriteAllText($dstInline, $track.InlineData, $utf8NoBom)
-        $task.Stage = "已从探测缓存直取$roleLbl · $($track.Code)"
+        $task.Stage = "读取$roleLbl · $($track.Code)"
         Sync-ActiveProgressUi -task $task -flushQueueNow $true
         $script:App.ActiveProc = $null
         Complete-SubtitleFetchStep -task $task -track $track -stepStatus $nextStatus
@@ -3320,7 +3320,7 @@ function Start-AsyncSubtitleFetch($task, [object]$track, [string]$prefix, [strin
         $cArgs.Add($track.DirectUrl)
 
         $task.SubUsedCurl = $true
-        $task.Stage = "直连拉取$roleLbl · $($track.Code)"
+        $task.Stage = "下载$roleLbl · $($track.Code)"
         $script:App.ActiveProc = Start-HiddenProcess -exePath $curlExe -argList $cArgs.ToArray() `
             -workDir $task.SubDir -stdoutFile $task.SubOutLog -stderrFile $task.SubErrLog
         Sync-ActiveProgressUi -task $task -flushQueueNow $true
@@ -3344,7 +3344,7 @@ function Start-AsyncSubtitleFetch($task, [object]$track, [string]$prefix, [strin
     $subArgs.Add('-o'); $subArgs.Add("$prefix.%(ext)s")
     $subArgs.Add($task.BurnCurrent.SourceUrl)
 
-    $task.Stage = "正在异步拉取$roleLbl · $($track.Code)"
+    $task.Stage = "下载$roleLbl · $($track.Code)"
     $script:App.ActiveProc = Start-HiddenProcess -exePath $YtDlpExe -argList $subArgs.ToArray() `
         -workDir $BaseDir -stdoutFile $task.SubOutLog -stderrFile $task.SubErrLog
     Sync-ActiveProgressUi -task $task -flushQueueNow $true
@@ -3495,8 +3495,8 @@ function Start-TaskFfmpegBurn($task) {
     $task.Status        = 'burning'
     $task.Pct           = 1.0
     $task.BurnStartTime = [DateTime]::UtcNow
-    $task.Stage         = if ($plan.HardBurn) { '正在准备字幕压制与硬件编码器...' } else { '正在准备无损封装 MKV 字幕...' }
-    $task.Detail        = '解析视频参数并合成零重叠字幕轨...'
+    $task.Stage         = if ($plan.HardBurn) { '准备压制字幕...' } else { '准备封装字幕...' }
+    $task.Detail        = '准备中...'
     Sync-ActiveProgressUi -task $task -flushQueueNow $true
 
     $dimR = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','csv=p=0:s=x',$rawFile)
@@ -3591,9 +3591,9 @@ function Start-TaskFfmpegBurn($task) {
         $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$srcUrl")
         $ffArgs.Add('-movflags'); $ffArgs.Add('+faststart')
         $ffArgs.Add($tmpBurnPath)
-        $task.Stage = if ($hasSeparateAud) { "一步直压（音画+字幕）· $($enc.Label)" } else { "正在压制零重叠字幕 · $($enc.Label)" }
+        $task.Stage = "压制字幕 · $($enc.Label)"
     } else {
-        $task.BurnEncLabel = 'MKV 无损软封'
+        $task.BurnEncLabel = 'MKV 软封'
         $ffArgs.Add('-i'); $ffArgs.Add($rawFile)
         $ffArgs.Add('-i'); $ffArgs.Add($assPath)
         $ffArgs.Add('-map'); $ffArgs.Add('0'); $ffArgs.Add('-map'); $ffArgs.Add('1')
@@ -3602,13 +3602,13 @@ function Start-TaskFfmpegBurn($task) {
         $ffArgs.Add('-map_metadata'); $ffArgs.Add('0')
         $ffArgs.Add('-metadata'); $ffArgs.Add("comment=$srcUrl")
         $ffArgs.Add($tmpBurnPath)
-        $task.Stage = '正在无损封装 MKV 字幕...'
+        $task.Stage = '封装 MKV 字幕...'
     }
 
     $task.Status        = 'burning'
     $task.Pct           = 1.5
     $task.BurnStartTime = [DateTime]::UtcNow
-    $task.Detail        = "$($task.BurnEncLabel) · 正在初始化字幕渲染与编码器..."
+    $task.Detail        = "$($task.BurnEncLabel) · 启动中..."
     $script:App.ActiveProc = Start-HiddenProcess -exePath $FfmpegExe -argList $ffArgs.ToArray() `
         -workDir $task.SubDir -stdoutFile (Join-Path $task.SubDir "ffout_$tag.txt") -stderrFile $task.BurnErrFile
     Sync-ActiveProgressUi -task $task -flushQueueNow $true
@@ -3628,7 +3628,7 @@ function Stop-TaskById([int]$tid) {
     }
     if ($t.Status -ne 'error') {
         $t.Status   = 'cancelled'
-        $t.ErrorMsg = '已急停，下载目录中的分片已保留，可用于续传。'
+        $t.ErrorMsg = '已停止，未下完的文件已保留，可重试续传。'
     }
     $script:App.ActiveTask   = $null
     $script:App.QueueUiDirty = $true
@@ -3825,7 +3825,7 @@ $script:App.PollTimer.Add_Tick({
                     return
                 }
                 if ($plan.IsVideoOnly) {
-                    $t.Stage = '正在校验纯视频流（无损剥离音轨）...'
+                    $t.Stage = '去除音轨...'
                     foreach ($e in $entries) {
                         if (-not (Strip-AudioTrackIfPresent $e.FilePath)) {
                             $t.Status = 'error'
@@ -3901,7 +3901,7 @@ $script:App.PollTimer.Add_Tick({
                 }
                 if ($totCnt -gt 0) {
                     $t.Pct = [Math]::Round([Math]::Min(96.0, 18.0 + ($dCnt / [double]$totCnt) * 78.0), 1)
-                    $t.Detail = "已翻译 $dCnt / $totCnt 句（精确对齐原时间轴）"
+                    $t.Detail = "已翻译 $dCnt / $totCnt 句"
                 }
             }
             Sync-ActiveProgressUi -task $t -flushQueueNow $false
@@ -3951,7 +3951,7 @@ $script:App.PollTimer.Add_Tick({
                 }
             } else {
                 $t.Pct = [Math]::Round([Math]::Min(5.0, [Math]::Max(1.5, 1.5 + ($elapsed * 0.8))), 1)
-                $t.Detail = "$($t.BurnEncLabel) · 正在初始化字幕渲染与编码器（已用 $([int][Math]::Floor($elapsed))s）..."
+                $t.Detail = "$($t.BurnEncLabel) · 启动中（$([int][Math]::Floor($elapsed))s）..."
             }
             Sync-ActiveProgressUi -task $t -flushQueueNow $false
 
@@ -4075,10 +4075,10 @@ $script:App.AdvToggleBtn.Add_Click({
     $script:App.AdvExpanded = -not $script:App.AdvExpanded
     if ($script:App.AdvExpanded) {
         $script:App.AdvDrawer.Visibility = 'Visible'
-        $script:App.AdvToggleBtn.Content = '收起高级选项 ▴'
+        $script:App.AdvToggleBtn.Content = '收起选项 ▴'
     } else {
         $script:App.AdvDrawer.Visibility = 'Collapsed'
-        $script:App.AdvToggleBtn.Content = '高级选项 · 挑画质 / 多P选集 / 零重叠双语字幕 ▾'
+        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）▾'
     }
 })
 
@@ -4086,7 +4086,7 @@ $script:App.MultiPChip.Add_MouseLeftButtonUp({
     if (-not $script:App.AdvExpanded) {
         $script:App.AdvExpanded = $true
         $script:App.AdvDrawer.Visibility = 'Visible'
-        $script:App.AdvToggleBtn.Content = '收起高级选项 ▴'
+        $script:App.AdvToggleBtn.Content = '收起选项 ▴'
     }
 })
 
@@ -4154,8 +4154,8 @@ $window.Add_ContentRendered({
 
     if ($PreviewMode -and $PreviewQueue) {
         # Populate realistic running + waiting queue items for visual inspection
-        $fake1 = [PSCustomObject]@{ Id=101; Site='YouTube'; Title='Hell''s Kitchen Season 10 Ep.1 (Full Episode)'; ModeSummary='最佳 MP4 + 双语字幕'; Status='downloading'; Pct=46.8; Stage='正在下载 · 原生 10M 分块'; Detail='视频轨 · 14.2MiB/s · 总计 286MiB · 剩余 00:11'; ErrorMsg=''; SubWarning='' }
-        $fake2 = [PSCustomObject]@{ Id=102; Site='Bilibili'; Title='【官方 MV】Never Gonna Give You Up - Rick Astley'; ModeSummary='纯视频(无声) + 字幕'; Status='waiting'; Pct=0.0; Stage='排队等待中'; Detail=''; ErrorMsg=''; SubWarning='' }
+        $fake1 = [PSCustomObject]@{ Id=101; Site='YouTube'; Title='Hell''s Kitchen Season 10 Ep.1 (Full Episode)'; ModeSummary='最高画质 MP4 + 双语字幕'; Status='downloading'; Pct=46.8; Stage='下载中 · 普通下载'; Detail='视频轨 · 14.2MiB/s · 总计 286MiB · 剩余 00:11'; ErrorMsg=''; SubWarning='' }
+        $fake2 = [PSCustomObject]@{ Id=102; Site='Bilibili'; Title='【官方 MV】Never Gonna Give You Up - Rick Astley'; ModeSummary='只要画面 + 字幕'; Status='waiting'; Pct=0.0; Stage='排队中'; Detail=''; ErrorMsg=''; SubWarning='' }
         $script:App.Tasks.Add($fake1)
         $script:App.Tasks.Add($fake2)
         Refresh-LayoutVisibility
@@ -4165,7 +4165,7 @@ $window.Add_ContentRendered({
         if ($ExpandForScreenshot) {
             $script:App.AdvExpanded = $true
             $script:App.AdvDrawer.Visibility = 'Visible'
-            $script:App.AdvToggleBtn.Content = '收起高级选项 ▴'
+            $script:App.AdvToggleBtn.Content = '收起选项 ▴'
             $script:App.SubEnableCheck.IsChecked = $true
             $script:App.SubOptionsPanel.Visibility = 'Visible'
             $script:App.Win.UpdateLayout()

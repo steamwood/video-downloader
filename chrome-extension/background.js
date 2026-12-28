@@ -107,12 +107,12 @@ function sendNative(payload) {
         if (lastErr) {
           resolve({
             ok: false,
-            error: lastErr.message || "无法连接到本地下载器宿主",
+            error: lastErr.message || "连不上本地下载器",
             notRegistered: /not found|not installed|specified native messaging host/i.test(lastErr.message || "")
           });
           return;
         }
-        resolve(response || { ok: false, error: "本地宿主未返回结果" });
+        resolve(response || { ok: false, error: "本地下载器无响应" });
       });
     } catch (e) {
       resolve({ ok: false, error: String(e), notRegistered: true });
@@ -122,7 +122,7 @@ function sendNative(payload) {
 
 async function launchDownload(url, title, mode = "window", theme = "system", storeId) {
   if (!webHost(url)) {
-    return { ok: false, error: "当前页面不是可下载的网页链接" };
+    return { ok: false, error: "当前页面不能下载" };
   }
   const site = detectSite(url);
   const ck = await collectSiteCookies(url, site, storeId);
@@ -157,25 +157,25 @@ function registerContextMenus() {
     chrome.contextMenus.create({
       id: "vd-window",
       parentId: "vd-root",
-      title: "打开极简下载窗口（选画质 / 多P / 双语字幕）",
+      title: "打开下载窗口",
       contexts: ["page", "link", "video"]
     }, ignoreErr);
     chrome.contextMenus.create({
       id: "vd-best",
       parentId: "vd-root",
-      title: "极速下载：最佳画质 MP4",
+      title: "最高画质 MP4",
       contexts: ["page", "link", "video"]
     }, ignoreErr);
     chrome.contextMenus.create({
       id: "vd-video-only",
       parentId: "vd-root",
-      title: "仅下载纯视频（无音频）",
+      title: "只要画面（无声）",
       contexts: ["page", "link", "video"]
     }, ignoreErr);
     chrome.contextMenus.create({
       id: "vd-audio-mp3",
       parentId: "vd-root",
-      title: "仅提取音频（MP3 最高音质）",
+      title: "只要声音（MP3）",
       contexts: ["page", "link", "video"]
     }, ignoreErr);
   });
@@ -196,30 +196,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const mode = modeMap[info.menuItemId];
   if (!mode) return;
 
-  const res = await launchDownload(targetUrl, title, mode, "system", tab && tab.cookieStoreId);
-  if (tab && tab.id) {
-    let okText = res.cookieSynced ? "已唤起视频下载器 · 已同步登录态 Cookie" : "已唤起视频下载器";
-    if (res.actionTaken === "focused") {
-      okText = "该视频已在下载窗口中，已为您置顶";
-    } else if (res.actionTaken === "queued") {
-      okText = res.cookieSynced ? "原任务继续后台运行 · 已载入新视频并同步 Cookie" : "原任务继续后台运行 · 已将新视频载入当前窗口";
-    } else if (res.actionTaken === "replaced") {
-      okText = res.cookieSynced ? "已切换至当前视频 · 已同步登录态 Cookie" : "已切换至当前视频";
-    }
-    try {
-      chrome.tabs.sendMessage(
-        tab.id,
-        {
-          type: "VD_TOAST",
-          ok: !!res.ok,
-          text: res.ok
-            ? okText
-            : (res.notRegistered ? "请先在本地启动器按 [B] 一键关联浏览器" : `唤起失败：${res.error || "未知错误"}`)
-        },
-        () => { void chrome.runtime.lastError; }
-      );
-    } catch {}
-  }
+  await launchDownload(targetUrl, title, mode, "system", tab && tab.cookieStoreId);
 });
 
 // ---- Message Router (from Popup & Content Script) ----

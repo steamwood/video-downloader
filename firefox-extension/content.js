@@ -26,7 +26,7 @@
     '<path d="M12 3.5a1 1 0 0 1 1 1v9.09l2.8-2.8a1 1 0 1 1 1.4 1.42l-4.5 4.5a1 1 0 0 1-1.4 0l-4.5-4.5a1 1 0 1 1 1.4-1.42l2.8 2.8V4.5a1 1 0 0 1 1-1ZM5.5 18.5a1 1 0 0 1 1-1h11a1 1 0 1 1 0 2h-11a1 1 0 0 1-1-1Z"/>' +
     "</svg>";
 
-  let toastTimer = null;
+  let debounceId = null;
 
   function isExtensionAlive() {
     try {
@@ -137,41 +137,12 @@
         }
       }
     }
-    const toast = document.getElementById("vd-snackbar-el");
-    if (toast) {
-      toast.classList.toggle("vd-dark", isDark);
-      toast.classList.toggle("vd-light", !isDark);
-    }
     return theme;
-  }
-
-  function showSnackbar(text, isError = false) {
-    let el = document.getElementById("vd-snackbar-el");
-    if (!el) {
-      el = document.createElement("div");
-      el.id = "vd-snackbar-el";
-      el.className = "vd-snackbar";
-      el.innerHTML = '<span class="vd-snackbar-dot"></span><span class="vd-snackbar-msg"></span>';
-      document.body.appendChild(el);
-    }
-    const isDark = detectPageTheme() === "dark";
-    el.classList.toggle("vd-dark", isDark);
-    el.classList.toggle("vd-light", !isDark);
-    el.classList.toggle("vd-err", !!isError);
-    el.querySelector(".vd-snackbar-msg").textContent = text;
-    requestAnimationFrame(() => el.classList.add("vd-show"));
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      el.classList.remove("vd-show");
-    }, isError ? 4200 : 2600);
   }
 
   function triggerDownload(btn, mode = "window") {
     if (btn && btn.dataset.busy === "1") return;
-    if (!isExtensionAlive()) {
-      showSnackbar("插件刚刚更新，请按 F5 刷新当前页面后再点击下载", true);
-      return;
-    }
+    if (!isExtensionAlive()) return;
     if (btn) btn.dataset.busy = "1";
     const theme = detectPageTheme();
 
@@ -184,43 +155,13 @@
           mode,
           theme
         },
-        (res) => {
-          try {
-            if (btn) btn.dataset.busy = "0";
-            if (!isExtensionAlive() || chrome.runtime.lastError) {
-              showSnackbar("插件刚刚更新，请按 F5 刷新当前页面后再点击下载", true);
-              return;
-            }
-            if (res && res.ok) {
-              let msg = res.cookieSynced
-                ? "已唤起极简下载窗口 · 已同步当前站登录态 Cookie"
-                : "已唤起极简下载窗口";
-              if (res.actionTaken === "focused") {
-                msg = "该视频已在下载窗口中，已为您置顶";
-              } else if (res.actionTaken === "queued") {
-                msg = res.cookieSynced
-                  ? "原任务继续后台运行 · 已载入新视频并同步 Cookie"
-                  : "原任务继续后台运行 · 已将新视频载入当前窗口";
-              } else if (res.actionTaken === "replaced") {
-                msg = res.cookieSynced
-                  ? "已切换至当前视频 · 已同步登录态 Cookie"
-                  : "已切换至当前视频";
-              }
-              showSnackbar(msg, false);
-            } else if (res && res.notRegistered) {
-              showSnackbar("尚未关联本地下载器：请打开启动器按 [B] 一键关联浏览器", true);
-            } else {
-              showSnackbar(`唤起失败：${(res && res.error) || "请检查本地下载器配置"}`, true);
-            }
-          } catch {
-            if (btn) btn.dataset.busy = "0";
-            showSnackbar("插件刚刚更新，请按 F5 刷新当前页面后再点击下载", true);
-          }
+        () => {
+          void (isExtensionAlive() && chrome.runtime.lastError);
+          if (btn) btn.dataset.busy = "0";
         }
       );
     } catch {
       if (btn) btn.dataset.busy = "0";
-      showSnackbar("插件刚刚更新，请按 F5 刷新当前页面后再点击下载", true);
     }
   }
 
@@ -241,8 +182,8 @@
           ? SVG_BILIBILI
           : SVG_GENERIC;
     btn.className = cls;
-    btn.title = "视频下载器（点击下载当前视频）";
-    btn.setAttribute("aria-label", "视频下载器");
+    btn.title = "下载视频";
+    btn.setAttribute("aria-label", "下载视频");
     btn.innerHTML = svg;
     btn.addEventListener("click", (e) => {
       if (!e.isTrusted) return;
@@ -365,7 +306,6 @@
     applyThemeToElements();
   }
 
-  let debounceId = null;
   let hrefTimer = null;
   let domObserver = null;
   let themeObserver = null;
@@ -375,7 +315,6 @@
     if (disposed) return;
     disposed = true;
     clearTimeout(debounceId);
-    clearTimeout(toastTimer);
     if (hrefTimer) clearInterval(hrefTimer);
     try { if (domObserver) domObserver.disconnect(); } catch {}
     try { if (themeObserver) themeObserver.disconnect(); } catch {}
@@ -402,19 +341,6 @@
         cleanupDeadContext();
       }
     }, 200);
-  }
-
-  // Receive toast notifications from right-click context menu
-  if (isExtensionAlive()) {
-    try {
-      chrome.runtime.onMessage.addListener((msg) => {
-        try {
-          if (msg && msg.type === "VD_TOAST") {
-            showSnackbar(msg.text || "", !msg.ok);
-          }
-        } catch {}
-      });
-    } catch {}
   }
 
   // Initial attach + staggered hydration retries (covers Next.js/Vue late hydration on Bangumi/YouTube)

@@ -2240,7 +2240,7 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
             encs = get_available_encoders()
             res_box: Dict[str, Any] = {}
             root = tk.Tk()
-            root.title(f"可视化下载工作台 ({APP_VERSION}) - {title[:45]}")
+            root.title(f"下载工作台 ({APP_VERSION}) - {title[:45]}")
             root.geometry("920x640")
 
             nb = ttk.Notebook(root)
@@ -2248,21 +2248,21 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
 
             tab1 = ttk.Frame(nb, padding=8)
             tab2 = ttk.Frame(nb, padding=10)
-            nb.add(tab1, text=f"1. 画质与格式 ({len(videos)}视频 / {len(audios)}音轨)")
-            nb.add(tab2, text=f"2. 字幕压制 ({len(tracks)}条) & 分P ({ep_count}集)")
+            nb.add(tab1, text=f"1. 画质 ({len(videos)} 视频 / {len(audios)} 音频)")
+            nb.add(tab2, text=f"2. 字幕 ({len(tracks)}) & 选集 ({ep_count} 集)")
 
             # Tab 1: Video & Audio selection + Pure Video / Pure Audio mode
-            ttk.Label(tab1, text="视频轨选择（不选可切换纯音频）:").pack(anchor="w")
+            ttk.Label(tab1, text="视频:").pack(anchor="w")
             lb_v = tk.Listbox(tab1, height=9, exportselection=False)
-            lb_v.insert("end", "（不下载视频 — 仅纯音频）")
+            lb_v.insert("end", "不要画面")
             for v in videos:
                 lb_v.insert("end", v["label"])
             lb_v.select_set(1 if videos else 0)
             lb_v.pack(fill="x", pady=(2, 8))
 
-            ttk.Label(tab1, text="音频轨选择（选「不要音频」即为纯视频无声模式）:").pack(anchor="w")
+            ttk.Label(tab1, text="音频:").pack(anchor="w")
             lb_a = tk.Listbox(tab1, height=6, exportselection=False)
-            lb_a.insert("end", "（不要音频 — 仅纯视频无声模式）")
+            lb_a.insert("end", "不要声音")
             for a in audios:
                 lb_a.insert("end", a["label"])
             lb_a.select_set(1 if audios else 0)
@@ -2271,13 +2271,13 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
             var_mp3 = tk.BooleanVar(value=False)
             bar1 = ttk.Frame(tab1)
             bar1.pack(fill="x", pady=4)
-            ttk.Button(bar1, text="一键纯视频(无声)", command=lambda: (lb_v.selection_clear(0, "end"), lb_v.select_set(1 if videos else 0), lb_a.selection_clear(0, "end"), lb_a.select_set(0))).pack(side="left", padx=4)
-            ttk.Button(bar1, text="一键纯音频(MP3)", command=lambda: (lb_v.selection_clear(0, "end"), lb_v.select_set(0), lb_a.selection_clear(0, "end"), lb_a.select_set(1 if audios else 0), var_mp3.set(True))).pack(side="left", padx=4)
-            ttk.Checkbutton(bar1, text="纯音频模式转为 MP3", variable=var_mp3).pack(side="left", padx=12)
+            ttk.Button(bar1, text="只要画面", command=lambda: (lb_v.selection_clear(0, "end"), lb_v.select_set(1 if videos else 0), lb_a.selection_clear(0, "end"), lb_a.select_set(0))).pack(side="left", padx=4)
+            ttk.Button(bar1, text="只要声音 MP3", command=lambda: (lb_v.selection_clear(0, "end"), lb_v.select_set(0), lb_a.selection_clear(0, "end"), lb_a.select_set(1 if audios else 0), var_mp3.set(True))).pack(side="left", padx=4)
+            ttk.Checkbutton(bar1, text="只要声音时转 MP3", variable=var_mp3).pack(side="left", padx=12)
 
             # Tab 2: Subtitles + Multi-P
             var_sub = tk.BooleanVar(value=False)
-            ttk.Checkbutton(tab2, text=f"启用单语/双语字幕压制（共 {len(tracks)} 条可用，统一时间轴零重叠）", variable=var_sub, state=("normal" if tracks else "disabled")).pack(anchor="w", pady=4)
+            ttk.Checkbutton(tab2, text=f"加字幕（共 {len(tracks)} 条）", variable=var_sub, state=("normal" if tracks else "disabled")).pack(anchor="w", pady=4)
 
             sub_names = [t["label"] for t in tracks]
             # Default bilingual selection: Primary = Chinese, Secondary = English (or Japanese)
@@ -2326,37 +2326,37 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
             def_pri_i, def_sec_i = _pick_bilingual_defaults(tracks)
             f_sub = ttk.Frame(tab2)
             f_sub.pack(fill="x", pady=4)
-            ttk.Label(f_sub, text="主字幕 (白字):").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+            ttk.Label(f_sub, text="主字幕:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
             cmb_pri = ttk.Combobox(f_sub, values=sub_names, state="readonly", width=42)
             if sub_names:
                 cmb_pri.current(def_pri_i)
             cmb_pri.grid(row=0, column=1, sticky="w", padx=4)
 
-            ttk.Label(f_sub, text="副字幕 (黄字):").grid(row=1, column=0, sticky="w", padx=4, pady=4)
-            cmb_sec = ttk.Combobox(f_sub, values=["（不选 — 单语）"] + sub_names, state="readonly", width=42)
+            ttk.Label(f_sub, text="副字幕:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+            cmb_sec = ttk.Combobox(f_sub, values=["不加副字幕"] + sub_names, state="readonly", width=42)
             cmb_sec.current(def_sec_i)
             cmb_sec.grid(row=1, column=1, sticky="w", padx=4)
 
-            ttk.Label(f_sub, text="压制方式:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
-            cmb_mode = ttk.Combobox(f_sub, values=["硬压入 MP4（手机/全设备可见）", "软封装 MKV（无损秒完）"], state="readonly", width=42)
+            ttk.Label(f_sub, text="方式:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+            cmb_mode = ttk.Combobox(f_sub, values=["压进画面 MP4", "封装进 MKV（可开关）"], state="readonly", width=42)
             cmb_mode.current(0)
             cmb_mode.grid(row=2, column=1, sticky="w", padx=4)
 
-            ttk.Label(f_sub, text="编码加速:").grid(row=3, column=0, sticky="w", padx=4, pady=4)
+            ttk.Label(f_sub, text="编码器:").grid(row=3, column=0, sticky="w", padx=4, pady=4)
             cmb_enc = ttk.Combobox(f_sub, values=[e["label"] for e in encs], state="readonly", width=42)
             cmb_enc.current(0)
             cmb_enc.grid(row=3, column=1, sticky="w", padx=4)
 
             var_del = tk.BooleanVar(value=True)
             var_keep = tk.BooleanVar(value=False)
-            ttk.Checkbutton(tab2, text="压制成功后自动删除无字幕原片", variable=var_del).pack(anchor="w", pady=2)
-            ttk.Checkbutton(tab2, text="同时保留合并后的标准双语 .ass 字幕文件", variable=var_keep).pack(anchor="w", pady=2)
+            ttk.Checkbutton(tab2, text="压完删原片", variable=var_del).pack(anchor="w", pady=2)
+            ttk.Checkbutton(tab2, text="保留 .ass", variable=var_keep).pack(anchor="w", pady=2)
 
             ep_var = tk.StringVar(value=f"1-{ep_count}" if ep_count > 1 else "1")
             if ep_count > 1:
                 f_ep = ttk.Frame(tab2)
                 f_ep.pack(fill="x", pady=10)
-                ttk.Label(f_ep, text=f"多 P 选集范围 (1~{ep_count}，如 1-3,5):").pack(side="left", padx=4)
+                ttk.Label(f_ep, text=f"集数 (1~{ep_count}，如 1-3,5):").pack(side="left", padx=4)
                 ttk.Entry(f_ep, textvariable=ep_var, width=28).pack(side="left", padx=4)
 
             def on_ok() -> None:
@@ -3021,7 +3021,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
     tk.Label(hdr, text="视频下载器", font=("Sans", 13, "bold"), fg=pal["fg"], bg=pal["bg"]).pack(side="left")
     tk.Label(hdr, text=f" {APP_VERSION} ", font=("Sans", 9, "bold"), fg=pal["chip_fg"], bg=pal["chip_bg"]).pack(side="left", padx=(8, 0))
     if cookie_synced:
-        tk.Label(hdr, text=" ● 已同步登录态 ", font=("Sans", 9), fg=pal["ok_fg"], bg=pal["ok_bg"]).pack(side="right")
+        tk.Label(hdr, text=" ● 已登录 ", font=("Sans", 9), fg=pal["ok_fg"], bg=pal["ok_bg"]).pack(side="right")
     tk.Label(hdr, text=f" {site} ", font=("Sans", 9), fg=pal["neu_fg"], bg=pal["neu_bg"]).pack(side="right", padx=(0, 6))
 
     # Info card
@@ -3034,7 +3034,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
     mode_var = tk.StringVar(value=init_mode if init_mode in ("best_mp4", "best_1080", "video_only", "audio_mp3") else "best_mp4")
     mode_frame = tk.Frame(root, bg=pal["bg"], padx=18)
     mode_frame.pack(fill="x", pady=(0, 10))
-    mode_opts = [("最佳 MP4", "best_mp4"), ("最高 1080P", "best_1080"), ("纯视频(无声)", "video_only"), ("纯音频 MP3", "audio_mp3")]
+    mode_opts = [("最高画质", "best_mp4"), ("最高 1080P", "best_1080"), ("只要画面", "video_only"), ("只要声音 MP3", "audio_mp3")]
     radios = []
     for txt, val in mode_opts:
         rb = tk.Radiobutton(
@@ -3047,7 +3047,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
 
     # Progress / Status area
     prog_frame = tk.Frame(root, bg=pal["prog_bg"], padx=14, pady=10)
-    status_var = tk.StringVar(value="就绪，点击下方按钮开始下载")
+    status_var = tk.StringVar(value="就绪")
     detail_var = tk.StringVar(value="")
     tk.Label(prog_frame, textvariable=status_var, font=("Sans", 10, "bold"), fg=pal["fg"], bg=pal["prog_bg"], anchor="w").pack(fill="x")
     pbar = ttk.Progressbar(prog_frame, style="M3.Horizontal.TProgressbar", maximum=100, mode="determinate")
@@ -3059,7 +3059,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
     auto_close_var = tk.BooleanVar(value=True)
     foot = tk.Frame(root, bg=pal["bg"], padx=18, pady=6)
     foot.pack(fill="x", side="bottom")
-    tk.Checkbutton(foot, text="完成后自动关闭", variable=auto_close_var, bg=pal["bg"], fg=pal["fg"], selectcolor=pal["surface"], activebackground=pal["bg"], font=("Sans", 9)).pack(side="left")
+    tk.Checkbutton(foot, text="下完自动关闭", variable=auto_close_var, bg=pal["bg"], fg=pal["fg"], selectcolor=pal["surface"], activebackground=pal["bg"], font=("Sans", 9)).pack(side="left")
 
     run_state: Dict[str, Any] = {"proc": None, "cancelled": False, "last_file": "", "countdown": 3, "timer_id": None}
 
@@ -3115,11 +3115,11 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
             return
         for rb in radios:
             rb.configure(state="disabled")
-        btn_primary.configure(text="急停取消", bg=pal["danger_bg"], fg=pal["danger_fg"], command=stop_download)
+        btn_primary.configure(text="停止", bg=pal["danger_bg"], fg=pal["danger_fg"], command=stop_download)
         run_state["cancelled"] = False
         run_state["running"] = True
         sel = mode_var.get()
-        status_var.set("正在准备独立 yt-dlp 内核..." if need_gui_bootstrap else "正在建立高速连接...")
+        status_var.set("准备 yt-dlp..." if need_gui_bootstrap else "连接中...")
         detail_var.set(url[:70])
         pbar["value"] = 0
 

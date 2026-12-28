@@ -2086,7 +2086,7 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     $offCnt    = @($tracks | Where-Object { $_.Source -eq 'official' }).Count
     $autoCnt   = @($tracks | Where-Object { $_.Source -eq 'auto' }).Count
 
-    $form = New-StyledForm "可视化下载工作台 - $site" 1180 820 960 680
+    $form = New-StyledForm "下载工作台 - $site" 1180 820 960 680
 
     $root = New-Object System.Windows.Forms.TableLayoutPanel
     $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
@@ -2118,10 +2118,10 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $lblAuth.AutoSize = $true; $lblAuth.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
         $extraNote = ''
         if ($parsed.MaxQualityRank -gt 0 -and $parsed.MaxQualityRank -le 720) {
-            $extraNote = if ($script:BiliAccount.IsLogin -eq $true) { '  |  提示：账号登录有效，本视频原片最高仅提供 720P' }
-                         else { '  |  警告：当前未登录/Cookie失效，B站限制在 480P/720P，请返回按 K 修复' }
+            $extraNote = if ($script:BiliAccount.IsLogin -eq $true) { '  |  原片最高 720P' }
+                         else { '  |  未登录（最高 720P，返回按 K 登录）' }
         }
-        $lblAuth.Text = "账号状态：$($script:BiliAccount.ShortTag)$extraNote"
+        $lblAuth.Text = "B站账号：$($script:BiliAccount.ShortTag)$extraNote"
         $lblAuth.ForeColor = if ($script:BiliAccount.IsLogin -eq $false) { [System.Drawing.Color]::FromArgb(190, 40, 40) } else { [System.Drawing.Color]::FromArgb(30, 120, 60) }
         $hdr.Controls.Add($lblAuth)
     }
@@ -2134,15 +2134,15 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     $tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
     $tabFmt = New-Object System.Windows.Forms.TabPage
-    $tabFmt.Text = "1. 画质与格式 ($($parsed.Videos.Count)视频 / $($parsed.Audios.Count)音频)"
+    $tabFmt.Text = "1. 画质 ($($parsed.Videos.Count) 视频 / $($parsed.Audios.Count) 音频)"
     $tabFmt.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
 
     $tabSub = New-Object System.Windows.Forms.TabPage
-    $tabSub.Text = if ($hasSubs) { "2. 字幕与双语压制 ($($tracks.Count)条可用)" } else { "2. 字幕与双语压制 (无内置字幕)" }
+    $tabSub.Text = if ($hasSubs) { "2. 字幕 ($($tracks.Count))" } else { "2. 字幕 (无)" }
     $tabSub.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
 
     $tabEp = New-Object System.Windows.Forms.TabPage
-    $tabEp.Text = if ($isMultiP) { "3. 分 P / 合集选集 (共 $epTotal 集)" } else { "3. 分 P / 合集选集 (单 P)" }
+    $tabEp.Text = if ($isMultiP) { "3. 选集 ($epTotal 集)" } else { "3. 选集" }
     $tabEp.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
 
     [void]$tabs.TabPages.Add($tabFmt)
@@ -2153,24 +2153,24 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     # ================= TAB 1: 画质与格式 =================
     $fmtLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $fmtLayout.Dock = 'Fill'; $fmtLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 8), (Scale-Px 10), (Scale-Px 8))
-    $fmtLayout.ColumnCount = 1; $fmtLayout.RowCount = 4
+    $fmtLayout.ColumnCount = 1; $fmtLayout.RowCount = 3
     [void]$fmtLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    foreach ($rs in @(@('Percent', 57), @('Percent', 43), @('AutoSize', 0), @('AutoSize', 0))) {
+    foreach ($rs in @(@('Percent', 57), @('Percent', 43), @('AutoSize', 0))) {
         [void]$fmtLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::$($rs[0]), $rs[1])))
     }
     $tabFmt.Controls.Add($fmtLayout)
 
     $grpVideo = New-Object System.Windows.Forms.GroupBox
-    $grpVideo.Text = "视频轨（可单选或多选；已按清晰度从高到低排列，点击行即可勾选）"
+    $grpVideo.Text = "视频"
     $grpVideo.Dock = 'Fill'; $grpVideo.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8))
     $grpVideo.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $gridVideo = New-StyledGrid @(
-        @{ Name = 'Quality'; Header = '画质与帧率'; Weight = 48 },
-        @{ Name = 'Codec';   Header = '视频编码说明（悬停看原始编码）'; Weight = 52 },
-        @{ Name = 'Size';    Header = '预估体积'; Fit = $true; MinW = 86 },
-        @{ Name = 'Bitrate'; Header = '码率';     Fit = $true; MinW = 72 },
-        @{ Name = 'Id';      Header = 'ID';       Fit = $true; MinW = 72 }
+        @{ Name = 'Quality'; Header = '画质'; Weight = 48 },
+        @{ Name = 'Codec';   Header = '编码'; Weight = 52 },
+        @{ Name = 'Size';    Header = '大小'; Fit = $true; MinW = 86 },
+        @{ Name = 'Bitrate'; Header = '码率'; Fit = $true; MinW = 72 },
+        @{ Name = 'Id';      Header = 'ID';   Fit = $true; MinW = 72 }
     )
     $defV = 0
     for ($i = 0; $i -lt $parsed.Videos.Count; $i++) { if ($parsed.Videos[$i].CodecFamily -eq 'H264') { $defV = $i; break } }
@@ -2179,59 +2179,52 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $br = if ($v.BitrateKbps -gt 0) { "$($v.BitrateKbps)k" } else { '-' }
         $ri = $gridVideo.Rows.Add(($i -eq $defV), $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $br, $v.FormatId)
         $gridVideo.Rows[$ri].Tag = $v
-        $gridVideo.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($v.CodecRaw) | 容器: $($v.Ext)"
+        $gridVideo.Rows[$ri].Cells['Codec'].ToolTipText = "编码: $($v.CodecRaw) | 格式: $($v.Ext)"
     }
     $grpVideo.Controls.Add($gridVideo)
     $fmtLayout.Controls.Add($grpVideo, 0, 0)
 
     $grpAudio = New-Object System.Windows.Forms.GroupBox
-    $grpAudio.Text = "音频轨（下载视频时自动合并所选最高音轨；不选视频仅勾音频则只下纯音频）"
+    $grpAudio.Text = "音频"
     $grpAudio.Dock = 'Fill'; $grpAudio.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 8)
     $grpAudio.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $gridAudio = New-StyledGrid @(
-        @{ Name = 'Codec';   Header = '音轨编码与说明'; Weight = 100 },
-        @{ Name = 'Ext';     Header = '封装';     Fit = $true; MinW = 64 },
-        @{ Name = 'Size';    Header = '预估体积'; Fit = $true; MinW = 86 },
-        @{ Name = 'Bitrate'; Header = '码率';     Fit = $true; MinW = 72 },
-        @{ Name = 'Id';      Header = 'ID';       Fit = $true; MinW = 72 }
+        @{ Name = 'Codec';   Header = '音轨'; Weight = 100 },
+        @{ Name = 'Ext';     Header = '格式'; Fit = $true; MinW = 64 },
+        @{ Name = 'Size';    Header = '大小'; Fit = $true; MinW = 86 },
+        @{ Name = 'Bitrate'; Header = '码率'; Fit = $true; MinW = 72 },
+        @{ Name = 'Id';      Header = 'ID';   Fit = $true; MinW = 72 }
     )
     for ($i = 0; $i -lt $parsed.Audios.Count; $i++) {
         $a = $parsed.Audios[$i]
-        $lbl = "$(if ($i -eq 0) { '[推荐最高音质] ' })$($a.CodecDesc)$(if ($a.Lang) { " (语言: $($a.Lang))" })"
+        $lbl = "$(if ($i -eq 0) { '[最高] ' })$($a.CodecDesc)$(if ($a.Lang) { " ($($a.Lang))" })"
         $br = if ($a.BitrateKbps -gt 0) { "$($a.BitrateKbps)k" } else { '-' }
         $ri = $gridAudio.Rows.Add(($i -eq 0), $lbl, $a.Ext, $a.SizeText, $br, $a.FormatId)
         $gridAudio.Rows[$ri].Tag = $a
-        $gridAudio.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($a.CodecRaw) | 容器: $($a.Ext)"
+        $gridAudio.Rows[$ri].Cells['Codec'].ToolTipText = "编码: $($a.CodecRaw) | 格式: $($a.Ext)"
     }
     $grpAudio.Controls.Add($gridAudio)
     $fmtLayout.Controls.Add($grpAudio, 0, 1)
 
     $fmtTools = New-Object System.Windows.Forms.FlowLayoutPanel; $fmtTools.Dock = 'Fill'; $fmtTools.AutoSize = $true; $fmtTools.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, (Scale-Px 2))
     $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
-    $btnH264  = New-Object System.Windows.Forms.Button; $btnH264.Text = '一键选最佳 H.264'; $btnH264.AutoSize = $true; $btnH264.Padding = $bPad
-    $btnH265  = New-Object System.Windows.Forms.Button; $btnH265.Text = '一键选最佳 H.265/AV1'; $btnH265.AutoSize = $true; $btnH265.Padding = $bPad
-    $btnVidOnly = New-Object System.Windows.Forms.Button; $btnVidOnly.Text = '仅选纯视频(无声)'; $btnVidOnly.AutoSize = $true; $btnVidOnly.Padding = $bPad
-    $btnAudio = New-Object System.Windows.Forms.Button; $btnAudio.Text = '仅选最高音轨'; $btnAudio.AutoSize = $true; $btnAudio.Padding = $bPad
-    $btnClear = New-Object System.Windows.Forms.Button; $btnClear.Text = '清空勾选'; $btnClear.AutoSize = $true; $btnClear.Padding = $bPad
-    $chkAudioMp3 = New-Object System.Windows.Forms.CheckBox; $chkAudioMp3.Text = '纯音频模式转为 MP3'; $chkAudioMp3.AutoSize = $true; $chkAudioMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 6), 0, 0)
+    $btnH264  = New-Object System.Windows.Forms.Button; $btnH264.Text = '最佳 H.264'; $btnH264.AutoSize = $true; $btnH264.Padding = $bPad
+    $btnH265  = New-Object System.Windows.Forms.Button; $btnH265.Text = '最佳 H.265/AV1'; $btnH265.AutoSize = $true; $btnH265.Padding = $bPad
+    $btnVidOnly = New-Object System.Windows.Forms.Button; $btnVidOnly.Text = '只要画面'; $btnVidOnly.AutoSize = $true; $btnVidOnly.Padding = $bPad
+    $btnAudio = New-Object System.Windows.Forms.Button; $btnAudio.Text = '只要声音'; $btnAudio.AutoSize = $true; $btnAudio.Padding = $bPad
+    $btnClear = New-Object System.Windows.Forms.Button; $btnClear.Text = '清空'; $btnClear.AutoSize = $true; $btnClear.Padding = $bPad
+    $chkAudioMp3 = New-Object System.Windows.Forms.CheckBox; $chkAudioMp3.Text = '只要声音时转 MP3'; $chkAudioMp3.AutoSize = $true; $chkAudioMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 6), 0, 0)
     $fmtTools.Controls.AddRange(@($btnH264, $btnH265, $btnVidOnly, $btnAudio, $btnClear, $chkAudioMp3))
     $fmtLayout.Controls.Add($fmtTools, 0, 2)
 
-    $lblGuide = New-Object System.Windows.Forms.Label
-    $lblGuide.AutoSize = $true; $lblGuide.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 80)), 0)
-    $lblGuide.ForeColor = [System.Drawing.Color]::FromArgb(90, 100, 115)
-    $lblGuide.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5); $lblGuide.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 4), (Scale-Px 4), (Scale-Px 2))
-    $lblGuide.Text = "编码速查：H.264 = 兼容性最强（剪辑/老设备首选，体积大）  |  H.265 = 画质相当体积省一半  |  AV1 = 压缩率最高（新硬件推荐）"
-    $fmtLayout.Controls.Add($lblGuide, 0, 3)
-
-    # ================= TAB 2: 字幕与双语压制 =================
+    # ================= TAB 2: 字幕 =================
     $tabSub.AutoScroll = $true
     $subLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $subLayout.Dock = 'Top'; $subLayout.AutoSize = $true; $subLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 14), (Scale-Px 16), (Scale-Px 14))
-    $subLayout.ColumnCount = 1; $subLayout.RowCount = 5
+    $subLayout.ColumnCount = 1; $subLayout.RowCount = 4
     [void]$subLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    for ($i = 0; $i -lt 5; $i++) {
+    for ($i = 0; $i -lt 4; $i++) {
         [void]$subLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
     }
     $tabSub.Controls.Add($subLayout)
@@ -2240,22 +2233,22 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     $chkSubEnable.AutoSize = $true
     $chkSubEnable.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
     $chkSubEnable.ForeColor = if ($hasSubs) { [System.Drawing.Color]::FromArgb(20, 95, 180) } else { [System.Drawing.Color]::Gray }
-    $chkSubEnable.Text = if ($hasSubs) { "启用字幕压制 / 封装（共检测到 $($tracks.Count) 条字幕：官方/AI $offCnt 条，自动/机翻 $autoCnt 条）" } else { "当前视频未检测到内置或自动字幕（无法启用压制）" }
+    $chkSubEnable.Text = if ($hasSubs) { "加字幕（共 $($tracks.Count) 条：官方 $offCnt，自动 $autoCnt）" } else { "没有可用字幕" }
     $chkSubEnable.Enabled = $hasSubs
     $chkSubEnable.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
     $subLayout.Controls.Add($chkSubEnable, 0, 0)
 
     $subQuickBar = New-Object System.Windows.Forms.FlowLayoutPanel; $subQuickBar.Dock = 'Fill'; $subQuickBar.AutoSize = $true; $subQuickBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 12))
-    $lblSubQ = New-Object System.Windows.Forms.Label; $lblSubQ.Text = '快捷组合:'; $lblSubQ.AutoSize = $true; $lblSubQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
-    $btnZhEn   = New-Object System.Windows.Forms.Button; $btnZhEn.Text = '一键中英双语'; $btnZhEn.AutoSize = $true; $btnZhEn.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhEn.Enabled = $hasSubs
-    $btnZhJa   = New-Object System.Windows.Forms.Button; $btnZhJa.Text = '一键中日双语'; $btnZhJa.AutoSize = $true; $btnZhJa.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhJa.Enabled = $hasSubs
-    $btnZhOnly = New-Object System.Windows.Forms.Button; $btnZhOnly.Text = '仅简体中文'; $btnZhOnly.AutoSize = $true; $btnZhOnly.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhOnly.Enabled = $hasSubs
-    $btnSubOff = New-Object System.Windows.Forms.Button; $btnSubOff.Text = '关闭压制'; $btnSubOff.AutoSize = $true; $btnSubOff.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnSubOff.Enabled = $hasSubs
+    $lblSubQ = New-Object System.Windows.Forms.Label; $lblSubQ.Text = '快捷:'; $lblSubQ.AutoSize = $true; $lblSubQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
+    $btnZhEn   = New-Object System.Windows.Forms.Button; $btnZhEn.Text = '中英双语'; $btnZhEn.AutoSize = $true; $btnZhEn.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhEn.Enabled = $hasSubs
+    $btnZhJa   = New-Object System.Windows.Forms.Button; $btnZhJa.Text = '中日双语'; $btnZhJa.AutoSize = $true; $btnZhJa.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhJa.Enabled = $hasSubs
+    $btnZhOnly = New-Object System.Windows.Forms.Button; $btnZhOnly.Text = '只加中文'; $btnZhOnly.AutoSize = $true; $btnZhOnly.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhOnly.Enabled = $hasSubs
+    $btnSubOff = New-Object System.Windows.Forms.Button; $btnSubOff.Text = '关闭'; $btnSubOff.AutoSize = $true; $btnSubOff.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnSubOff.Enabled = $hasSubs
     $subQuickBar.Controls.AddRange(@($lblSubQ, $btnZhEn, $btnZhJa, $btnZhOnly, $btnSubOff))
     $subLayout.Controls.Add($subQuickBar, 0, 1)
 
     $grpSub = New-Object System.Windows.Forms.GroupBox
-    $grpSub.Text = '单语 / 双语字幕压制参数（勾选上方「启用字幕压制」或点快捷组合后生效）'
+    $grpSub.Text = '字幕设置'
     $grpSub.Dock = 'Fill'; $grpSub.AutoSize = $true; $grpSub.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 10), (Scale-Px 14), (Scale-Px 12))
     $grpSub.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
@@ -2276,7 +2269,7 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
 
     $cmbPri = New-Object System.Windows.Forms.ComboBox; $cmbPri.DropDownStyle = 'DropDownList'
     $cmbSec = New-Object System.Windows.Forms.ComboBox; $cmbSec.DropDownStyle = 'DropDownList'
-    [void]$cmbSec.Items.Add('（无 — 仅压制单语字幕）')
+    [void]$cmbSec.Items.Add('不加副字幕')
     if ($hasSubs) {
         foreach ($t in $tracks) { [void]$cmbPri.Items.Add($t.DisplayText); [void]$cmbSec.Items.Add($t.DisplayText) }
         # Default bilingual selection: Primary = Chinese, Secondary = English (or Japanese)
@@ -2314,24 +2307,24 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         }
         $cmbSec.SelectedIndex = $defSecCombo
     } else {
-        [void]$cmbPri.Items.Add('（无可用字幕）')
+        [void]$cmbPri.Items.Add('无字幕')
         $cmbPri.SelectedIndex = 0
         $cmbSec.SelectedIndex = 0
     }
 
     $cmbBurnMode = New-Object System.Windows.Forms.ComboBox; $cmbBurnMode.DropDownStyle = 'DropDownList'
     $cmbBurnMode.Items.AddRange(@(
-        '硬压入画面 MP4（推荐 — 手机/微信/剪辑软件直接可见）',
-        '软封装为 MKV（不重编码秒完成，PotPlayer/VLC 可自由开关）'
+        '压进画面 MP4（直接显示）',
+        '封装进 MKV（可开关）'
     ))
     $cmbBurnMode.SelectedIndex = 0
 
     $cmbFontSize = New-Object System.Windows.Forms.ComboBox; $cmbFontSize.DropDownStyle = 'DropDownList'
-    $cmbFontSize.Items.AddRange(@('小 (0.85x)', '标准（推荐 1.0x）', '大 (1.2x)'))
+    $cmbFontSize.Items.AddRange(@('小', '标准', '大'))
     $cmbFontSize.SelectedIndex = 1
 
     $cmbCrf = New-Object System.Windows.Forms.ComboBox; $cmbCrf.DropDownStyle = 'DropDownList'
-    $cmbCrf.Items.AddRange(@('均衡快速（推荐）', '极高画质（码率更高）', '省体积（高压缩）'))
+    $cmbCrf.Items.AddRange(@('均衡', '高画质', '省空间'))
     $cmbCrf.SelectedIndex = 0
 
     $cmbHwAccel = New-Object System.Windows.Forms.ComboBox; $cmbHwAccel.DropDownStyle = 'DropDownList'
@@ -2342,33 +2335,26 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     }
     $cmbHwAccel.SelectedIndex = $defEncIdx
 
-    Add-SubRow 0 '主字幕（上行 · 白色粗体）:' $cmbPri
-    Add-SubRow 1 '副字幕（下行 · 淡黄小字）:' $cmbSec
-    Add-SubRow 2 '字幕写入方式:' $cmbBurnMode
-    Add-SubRow 3 '字幕字号:' $cmbFontSize
-    Add-SubRow 4 '硬压画质档位:' $cmbCrf
-    Add-SubRow 5 '硬件加速引擎:' $cmbHwAccel
+    Add-SubRow 0 '主字幕:' $cmbPri
+    Add-SubRow 1 '副字幕:' $cmbSec
+    Add-SubRow 2 '方式:' $cmbBurnMode
+    Add-SubRow 3 '字号:' $cmbFontSize
+    Add-SubRow 4 '画质:' $cmbCrf
+    Add-SubRow 5 '编码器:' $cmbHwAccel
     $grpSub.Controls.Add($subTbl)
     $subLayout.Controls.Add($grpSub, 0, 2)
 
     $subChkPanel = New-Object System.Windows.Forms.FlowLayoutPanel; $subChkPanel.Dock = 'Fill'; $subChkPanel.AutoSize = $true; $subChkPanel.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 10), 0, (Scale-Px 6))
-    $chkDelRaw   = New-Object System.Windows.Forms.CheckBox; $chkDelRaw.Text = '压制成功后删除无字幕原视频（仅保留成片）'; $chkDelRaw.AutoSize = $true; $chkDelRaw.Checked = $true; $chkDelRaw.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
-    $chkKeepAss  = New-Object System.Windows.Forms.CheckBox; $chkKeepAss.Text = '同时保留合并后的 .ass 字幕文件'; $chkKeepAss.AutoSize = $true; $chkKeepAss.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
-    $chkExtraSub = New-Object System.Windows.Forms.CheckBox; $chkExtraSub.Text = '额外下载外挂全部字幕 / B站弹幕 (.xml)'; $chkExtraSub.AutoSize = $true; $chkExtraSub.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
+    $chkDelRaw   = New-Object System.Windows.Forms.CheckBox; $chkDelRaw.Text = '压完删原片'; $chkDelRaw.AutoSize = $true; $chkDelRaw.Checked = $true; $chkDelRaw.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkKeepAss  = New-Object System.Windows.Forms.CheckBox; $chkKeepAss.Text = '保留 .ass'; $chkKeepAss.AutoSize = $true; $chkKeepAss.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkExtraSub = New-Object System.Windows.Forms.CheckBox; $chkExtraSub.Text = '同时下弹幕/全部字幕'; $chkExtraSub.AutoSize = $true; $chkExtraSub.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
     $subChkPanel.Controls.AddRange(@($chkDelRaw, $chkKeepAss, $chkExtraSub))
     $subLayout.Controls.Add($subChkPanel, 0, 3)
 
-    $lblSubTip = New-Object System.Windows.Forms.Label
-    $lblSubTip.AutoSize = $true; $lblSubTip.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 90)), 0)
-    $lblSubTip.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120)
-    $lblSubTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8); $lblSubTip.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 8))
-    $lblSubTip.Text = "提示：若在「3. 分 P 选集」里勾选了多集且启用字幕压制，脚本会自动为每一集分别匹配并压制对应的字幕；若只勾选纯音频，将自动跳过视频压制。"
-    $subLayout.Controls.Add($lblSubTip, 0, 4)
-
-    # ================= TAB 3: 分 P / 合集选集 =================
+    # ================= TAB 3: 选集 =================
     $gridEp = $null
     $chkSubfolder = New-Object System.Windows.Forms.CheckBox
-    $chkSubfolder.Text = '按合集/多 P 标题新建子文件夹并加 P 号前缀（推荐）'
+    $chkSubfolder.Text = '按合集建文件夹'
     $chkSubfolder.AutoSize = $true; $chkSubfolder.Checked = $true
 
     if ($isMultiP) {
@@ -2382,21 +2368,21 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $tabEp.Controls.Add($epLayout)
 
         $epBar = New-Object System.Windows.Forms.FlowLayoutPanel; $epBar.Dock = 'Fill'; $epBar.AutoSize = $true; $epBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
-        $lblR = New-Object System.Windows.Forms.Label; $lblR.Text = '按范围勾选:'; $lblR.AutoSize = $true; $lblR.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 4), 0)
+        $lblR = New-Object System.Windows.Forms.Label; $lblR.Text = '范围:'; $lblR.AutoSize = $true; $lblR.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 4), 0)
         $txtRange = New-Object System.Windows.Forms.TextBox; $txtRange.Width = Scale-Px 155; $txtRange.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 4), 0)
-        $btnRange = New-Object System.Windows.Forms.Button; $btnRange.Text = '应用 (如 1-5,8)'; $btnRange.AutoSize = $true; $btnRange.Padding = $bPad
+        $btnRange = New-Object System.Windows.Forms.Button; $btnRange.Text = '应用 (1-5,8)'; $btnRange.AutoSize = $true; $btnRange.Padding = $bPad
         $btnEpAll  = New-Object System.Windows.Forms.Button; $btnEpAll.Text = '全选'; $btnEpAll.AutoSize = $true; $btnEpAll.Padding = $bPad
         $btnEpNone = New-Object System.Windows.Forms.Button; $btnEpNone.Text = '全不选'; $btnEpNone.AutoSize = $true; $btnEpNone.Padding = $bPad
         $btnEpInv  = New-Object System.Windows.Forms.Button; $btnEpInv.Text = '反选'; $btnEpInv.AutoSize = $true; $btnEpInv.Padding = $bPad
-        $lblFind = New-Object System.Windows.Forms.Label; $lblFind.Text = '  标题筛选:'; $lblFind.AutoSize = $true; $lblFind.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 6), (Scale-Px 6), (Scale-Px 4), 0)
+        $lblFind = New-Object System.Windows.Forms.Label; $lblFind.Text = '  搜索:'; $lblFind.AutoSize = $true; $lblFind.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 6), (Scale-Px 6), (Scale-Px 4), 0)
         $txtFind = New-Object System.Windows.Forms.TextBox; $txtFind.Width = Scale-Px 170; $txtFind.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, 0)
         $epBar.Controls.AddRange(@($lblR, $txtRange, $btnRange, $btnEpAll, $btnEpNone, $btnEpInv, $lblFind, $txtFind))
         $epLayout.Controls.Add($epBar, 0, 0)
 
         $gridEp = New-StyledGrid @(
-            @{ Name = 'PNum';     Header = 'P 号';           Fit = $true; MinW = 66 },
-            @{ Name = 'EpTitle';  Header = '分 P / 单集标题'; Weight = 100 },
-            @{ Name = 'Duration'; Header = '时长';           Fit = $true; MinW = 76 }
+            @{ Name = 'PNum';     Header = '集数'; Fit = $true; MinW = 66 },
+            @{ Name = 'EpTitle';  Header = '标题'; Weight = 100 },
+            @{ Name = 'Duration'; Header = '时长'; Fit = $true; MinW = 76 }
         )
         for ($i = 0; $i -lt $epTotal; $i++) {
             $ep = $entries[$i]
@@ -2416,7 +2402,7 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $lblSingle.Dock = 'Fill'; $lblSingle.TextAlign = 'MiddleCenter'
         $lblSingle.ForeColor = [System.Drawing.Color]::FromArgb(100, 110, 125)
         $lblSingle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
-        $lblSingle.Text = "当前链接为单 P 视频（共 1 集），无需选集。`r`n若粘贴 B 站多 P / 合集或 YouTube 播放列表链接，此处会自动列出全部剧集供点选。"
+        $lblSingle.Text = "单集视频，无需选集。"
         $tabEp.Controls.Add($lblSingle)
     }
 
@@ -2469,29 +2455,28 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $cmbHwAccel.Enabled = ($subOn -and $cmbBurnMode.SelectedIndex -eq 0)
 
         $fmtPart = if ($vc -gt 0 -and $ac -gt 0) { "$vc 视频 + $ac 音频" }
-            elseif ($vc -gt 0) { "$vc 个纯视频(无音频)" }
-            elseif ($ac -gt 0) { "$ac 个纯音频" }
-            else { "未选格式" }
+            elseif ($vc -gt 0) { "$vc 个画面(无声)" }
+            elseif ($ac -gt 0) { "$ac 个声音" }
+            else { "未选" }
 
-        $subPart = '不压制字幕'
+        $subPart = '不加字幕'
         if ($subOn -and $vc -gt 0) {
             $pTr = $tracks[$cmbPri.SelectedIndex]
             $sTr = if ($cmbSec.SelectedIndex -gt 0) { $tracks[$cmbSec.SelectedIndex - 1] } else { $null }
             if ($sTr -and $sTr.Code -eq $pTr.Code -and $sTr.Source -eq $pTr.Source) { $sTr = $null }
             $selEnc   = $encoders[$cmbHwAccel.SelectedIndex]
-            $modeWord = if ($cmbBurnMode.SelectedIndex -eq 0) { "硬压MP4·$($selEnc.Short)" } else { '软封MKV' }
-            $subPart = if ($sTr) { "双语$modeWord ($($pTr.LangLabel)+$($sTr.LangLabel))" } else { "单语$modeWord ($($pTr.LangLabel))" }
+            $modeWord = if ($cmbBurnMode.SelectedIndex -eq 0) { "MP4·$($selEnc.Short)" } else { 'MKV' }
+            $subPart = if ($sTr) { "双语($($pTr.LangLabel)+$($sTr.LangLabel)) $modeWord" } else { "字幕($($pTr.LangLabel)) $modeWord" }
         } elseif ($subOn -and $vc -eq 0) {
-            $subPart = '纯音频模式跳过字幕压制'
+            $subPart = '纯音频不加字幕'
         }
 
-        $epPart = if ($isMultiP) { "已选 $epCnt/$epTotal 集" } else { '单 P' }
-        $lblSummary.Text = "任务预览：$epPart  |  $fmtPart  |  $subPart"
+        $epPart = if ($isMultiP) { "$epCnt/$epTotal 集" } else { '单集' }
+        $lblSummary.Text = "$epPart  |  $fmtPart  |  $subPart"
 
         $canRun = (($vc -gt 0 -or $ac -gt 0) -and $epCnt -gt 0)
         $btnOk.Enabled = $canRun
-        $btnOk.Text = if (-not $canRun) { '请先勾选格式和分 P' }
-            elseif ($subOn -and $vc -gt 0) { '开始下载并压制字幕' }
+        $btnOk.Text = if (-not $canRun) { '请先勾选' }
             elseif ($isMultiP) { "开始下载 ($epCnt 集)" }
             else { '开始下载' }
     }.GetNewClosure()
@@ -4713,7 +4698,7 @@ function Build-BatchFormatSpec([int]$resIdx, [int]$vCodecIdx, [int]$aCodecIdx) {
 
 function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     Initialize-WinForms
-    $form = New-StyledForm "精准挑选视频源与音频源 - $site" 1100 720 880 580
+    $form = New-StyledForm "选视频和音频 - $site" 1100 720 880 580
 
     $root = New-Object System.Windows.Forms.TableLayoutPanel
     $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
@@ -4743,41 +4728,41 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     [void]$split.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 42)))
 
     $grpV = New-Object System.Windows.Forms.GroupBox
-    $grpV.Text = "视频源（共 $($parsed.Videos.Count) 条；单选 1 条，全部不勾则仅下载纯音频）"
+    $grpV.Text = "视频 ($($parsed.Videos.Count))"
     $grpV.Dock = 'Fill'; $grpV.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8)); $grpV.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $gridV = New-StyledGrid @(
-        @{ Name = 'Qual';  Header = '画质与帧率'; Weight = 32 },
-        @{ Name = 'Codec'; Header = '视频编码说明（悬停看原始编码）'; Weight = 36 },
-        @{ Name = 'Size';  Header = '预估体积'; Fit = $true; MinW = 86 },
-        @{ Name = 'Rate';  Header = '码率';     Fit = $true; MinW = 68 },
-        @{ Name = 'Fid';   Header = 'ID';       Fit = $true; MinW = 64 }
+        @{ Name = 'Qual';  Header = '画质'; Weight = 32 },
+        @{ Name = 'Codec'; Header = '编码'; Weight = 36 },
+        @{ Name = 'Size';  Header = '大小'; Fit = $true; MinW = 86 },
+        @{ Name = 'Rate';  Header = '码率'; Fit = $true; MinW = 68 },
+        @{ Name = 'Fid';   Header = 'ID';   Fit = $true; MinW = 64 }
     )
     for ($i = 0; $i -lt $parsed.Videos.Count; $i++) {
         $v = $parsed.Videos[$i]
         $ri = $gridV.Rows.Add(($i -eq 0), $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $v.BitrateText, $v.FormatId)
         $gridV.Rows[$ri].Tag = $v
-        $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "原始编码: $($v.CodecRaw) | 协议: $($v.Protocol) | 封装: $($v.Ext)"
+        $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "编码: $($v.CodecRaw) | 协议: $($v.Protocol) | 格式: $($v.Ext)"
     }
     $grpV.Controls.Add($gridV)
 
     $grpA = New-Object System.Windows.Forms.GroupBox
-    $grpA.Text = "音频源（共 $($parsed.Audios.Count) 条；单选 1 条，全部不勾则仅下载纯视频）"
+    $grpA.Text = "音频 ($($parsed.Audios.Count))"
     $grpA.Dock = 'Fill'; $grpA.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8)); $grpA.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $gridA = New-StyledGrid @(
-        @{ Name = 'Desc'; Header = '音轨编码与说明'; Weight = 60 },
-        @{ Name = 'Ext';  Header = '封装';     Fit = $true; MinW = 58 },
-        @{ Name = 'Size'; Header = '预估体积'; Fit = $true; MinW = 86 },
-        @{ Name = 'Rate'; Header = '码率';     Fit = $true; MinW = 68 },
-        @{ Name = 'Fid';  Header = 'ID';       Fit = $true; MinW = 64 }
+        @{ Name = 'Desc'; Header = '音轨'; Weight = 60 },
+        @{ Name = 'Ext';  Header = '格式'; Fit = $true; MinW = 58 },
+        @{ Name = 'Size'; Header = '大小'; Fit = $true; MinW = 86 },
+        @{ Name = 'Rate'; Header = '码率'; Fit = $true; MinW = 68 },
+        @{ Name = 'Fid';  Header = 'ID';   Fit = $true; MinW = 64 }
     )
     for ($i = 0; $i -lt $parsed.Audios.Count; $i++) {
         $a = $parsed.Audios[$i]
-        $tagA = if ($i -eq 0) { "[最高音质] $($a.CodecDesc)" } else { $a.CodecDesc }
+        $tagA = if ($i -eq 0) { "[最高] $($a.CodecDesc)" } else { $a.CodecDesc }
         $ri = $gridA.Rows.Add(($i -eq 0), $tagA, $a.Ext, $a.SizeText, $a.BitrateText, $a.FormatId)
         $gridA.Rows[$ri].Tag = $a
-        $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "原始编码: $($a.CodecRaw) | 协议: $($a.Protocol)"
+        $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "编码: $($a.CodecRaw) | 协议: $($a.Protocol)"
     }
     $grpA.Controls.Add($gridA)
 
@@ -4787,11 +4772,11 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     # Quick Buttons Bar
     $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
     $qBar = New-Object System.Windows.Forms.FlowLayoutPanel; $qBar.Dock = 'Fill'; $qBar.AutoSize = $true; $qBar.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, (Scale-Px 4))
-    $btnBestH264 = New-Object System.Windows.Forms.Button; $btnBestH264.Text = '选最佳 H.264'; $btnBestH264.AutoSize = $true; $btnBestH264.Padding = $bPad
-    $btnBestH265 = New-Object System.Windows.Forms.Button; $btnBestH265.Text = '选最佳 H.265/AV1'; $btnBestH265.AutoSize = $true; $btnBestH265.Padding = $bPad
-    $btnOnlyVid  = New-Object System.Windows.Forms.Button; $btnOnlyVid.Text  = '仅下纯视频(无声)'; $btnOnlyVid.AutoSize = $true; $btnOnlyVid.Padding = $bPad
-    $btnOnlyAud  = New-Object System.Windows.Forms.Button; $btnOnlyAud.Text  = '仅下纯音频'; $btnOnlyAud.AutoSize = $true; $btnOnlyAud.Padding = $bPad
-    $chkMp3      = New-Object System.Windows.Forms.CheckBox; $chkMp3.Text = '纯音频模式转为 MP3'; $chkMp3.AutoSize = $true; $chkMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 6), 0, 0)
+    $btnBestH264 = New-Object System.Windows.Forms.Button; $btnBestH264.Text = '最佳 H.264'; $btnBestH264.AutoSize = $true; $btnBestH264.Padding = $bPad
+    $btnBestH265 = New-Object System.Windows.Forms.Button; $btnBestH265.Text = '最佳 H.265/AV1'; $btnBestH265.AutoSize = $true; $btnBestH265.Padding = $bPad
+    $btnOnlyVid  = New-Object System.Windows.Forms.Button; $btnOnlyVid.Text  = '只要画面'; $btnOnlyVid.AutoSize = $true; $btnOnlyVid.Padding = $bPad
+    $btnOnlyAud  = New-Object System.Windows.Forms.Button; $btnOnlyAud.Text  = '只要声音'; $btnOnlyAud.AutoSize = $true; $btnOnlyAud.Padding = $bPad
+    $chkMp3      = New-Object System.Windows.Forms.CheckBox; $chkMp3.Text = '转 MP3'; $chkMp3.AutoSize = $true; $chkMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 6), 0, 0)
     $qBar.Controls.AddRange(@($btnBestH264, $btnBestH265, $btnOnlyVid, $btnOnlyAud, $chkMp3))
     $root.Controls.Add($qBar, 0, 2)
 
@@ -4802,7 +4787,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     $lblPick = New-Object System.Windows.Forms.Label; $lblPick.Dock = 'Fill'; $lblPick.TextAlign = 'MiddleLeft'; $lblPick.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110); $lblPick.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.2, [System.Drawing.FontStyle]::Bold)
     $rBtns = New-Object System.Windows.Forms.FlowLayoutPanel; $rBtns.Dock = 'Fill'; $rBtns.FlowDirection = 'RightToLeft'; $rBtns.WrapContents = $false; $rBtns.AutoSize = $true
     $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = '取消'; $btnCan.Size = New-Object System.Drawing.Size((Scale-Px 88), (Scale-Px 38)); $btnCan.DialogResult = 'Cancel'
-    $btnApp = New-Object System.Windows.Forms.Button; $btnApp.Text = '应用此轨道组合'; $btnApp.Size = New-Object System.Drawing.Size((Scale-Px 190), (Scale-Px 38))
+    $btnApp = New-Object System.Windows.Forms.Button; $btnApp.Text = '确定'; $btnApp.Size = New-Object System.Drawing.Size((Scale-Px 140), (Scale-Px 38))
     $btnApp.BackColor = [System.Drawing.Color]::FromArgb(25, 118, 210); $btnApp.ForeColor = [System.Drawing.Color]::White; $btnApp.FlatStyle = 'Flat'; $btnApp.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [System.Drawing.FontStyle]::Bold)
     $rBtns.Controls.AddRange(@($btnCan, $btnApp))
     $bot.Controls.Add($lblPick, 0, 0); $bot.Controls.Add($rBtns, 1, 0)
@@ -4931,7 +4916,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $encoders = @(Get-AvailableEncoders)
     $total    = $urls.Count
 
-    $form = New-StyledForm "批量可视化下载工作台（共 $total 个链接）" 1180 820 960 680
+    $form = New-StyledForm "批量下载 ($total 个链接)" 1180 820 960 680
 
     $root = New-Object System.Windows.Forms.TableLayoutPanel
     $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
@@ -4948,10 +4933,10 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $lblTitle = New-Object System.Windows.Forms.Label; $lblTitle.AutoSize = $true
     $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
     $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
-    $lblTitle.Text = "批量下载工作台 — 共识别 $total 个独立链接（支持统一规则 + 逐条手动挑选具体视频源/音频源）"
+    $lblTitle.Text = "批量下载 · 共 $total 个链接"
     $lblSubHdr = New-Object System.Windows.Forms.Label; $lblSubHdr.AutoSize = $true; $lblSubHdr.ForeColor = [System.Drawing.Color]::FromArgb(30, 120, 60)
     $lblSubHdr.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
-    $lblSubHdr.Text = "下载目录：$($state.DownloadDir)   |   B站账号：$(if ($script:BiliAccount) { $script:BiliAccount.ShortTag } else { '未核验' })"
+    $lblSubHdr.Text = "保存到：$($state.DownloadDir)   |   B站：$(if ($script:BiliAccount) { $script:BiliAccount.ShortTag } else { '未核验' })"
     $hdr.Controls.AddRange(@($lblTitle, $lblSubHdr))
     $root.Controls.Add($hdr, 0, 0)
 
@@ -4960,15 +4945,15 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point((Scale-Px 14), (Scale-Px 6))
     $tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
-    $tabUrls = New-Object System.Windows.Forms.TabPage; $tabUrls.Text = "1. 批量链接与逐条选轨 (共 $total 项)"; $tabUrls.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
-    $tabQual = New-Object System.Windows.Forms.TabPage; $tabQual.Text = "2. 统一视频与音频策略";                $tabQual.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabQual.AutoScroll = $true
-    $tabSub  = New-Object System.Windows.Forms.TabPage; $tabSub.Text  = "3. 统一字幕与双语压制";                $tabSub.BackColor  = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabSub.AutoScroll  = $true
+    $tabUrls = New-Object System.Windows.Forms.TabPage; $tabUrls.Text = "1. 链接列表 ($total)"; $tabUrls.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $tabQual = New-Object System.Windows.Forms.TabPage; $tabQual.Text = "2. 画质规则";           $tabQual.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabQual.AutoScroll = $true
+    $tabSub  = New-Object System.Windows.Forms.TabPage; $tabSub.Text  = "3. 字幕";               $tabSub.BackColor  = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabSub.AutoScroll  = $true
     [void]$tabs.TabPages.AddRange(@($tabUrls, $tabQual, $tabSub))
     $root.Controls.Add($tabs, 0, 1)
 
     $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
 
-    # ================= TAB 1: 批量链接清单 + 逐条精准选轨 =================
+    # ================= TAB 1: 链接列表 =================
     $uLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $uLayout.Dock = 'Fill'; $uLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 8), (Scale-Px 10), (Scale-Px 8))
     $uLayout.ColumnCount = 1; $uLayout.RowCount = 3
@@ -4982,56 +4967,54 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $btnUAll  = New-Object System.Windows.Forms.Button; $btnUAll.Text = '全选'; $btnUAll.AutoSize = $true; $btnUAll.Padding = $bPad
     $btnUNone = New-Object System.Windows.Forms.Button; $btnUNone.Text = '全不选'; $btnUNone.AutoSize = $true; $btnUNone.Padding = $bPad
     $btnUInv  = New-Object System.Windows.Forms.Button; $btnUInv.Text = '反选'; $btnUInv.AutoSize = $true; $btnUInv.Padding = $bPad
-    $btnPickTrack = New-Object System.Windows.Forms.Button; $btnPickTrack.Text = '精准挑选选中行的视频/音轨...'; $btnPickTrack.AutoSize = $true; $btnPickTrack.Padding = $bPad
+    $btnPickTrack = New-Object System.Windows.Forms.Button; $btnPickTrack.Text = '单独选轨...'; $btnPickTrack.AutoSize = $true; $btnPickTrack.Padding = $bPad
     $btnPickTrack.BackColor = [System.Drawing.Color]::FromArgb(230, 242, 255); $btnPickTrack.ForeColor = [System.Drawing.Color]::FromArgb(15, 75, 160); $btnPickTrack.FlatStyle = 'Flat'
-    $btnResetTrack = New-Object System.Windows.Forms.Button; $btnResetTrack.Text = '重置为统一策略'; $btnResetTrack.AutoSize = $true; $btnResetTrack.Padding = $bPad
-    $btnProbeTitles = New-Object System.Windows.Forms.Button; $btnProbeTitles.Text = '解析全部标题'; $btnProbeTitles.AutoSize = $true; $btnProbeTitles.Padding = $bPad
+    $btnResetTrack = New-Object System.Windows.Forms.Button; $btnResetTrack.Text = '恢复默认'; $btnResetTrack.AutoSize = $true; $btnResetTrack.Padding = $bPad
+    $btnProbeTitles = New-Object System.Windows.Forms.Button; $btnProbeTitles.Text = '获取标题'; $btnProbeTitles.AutoSize = $true; $btnProbeTitles.Padding = $bPad
     $uBar.Controls.AddRange(@($btnUAll, $btnUNone, $btnUInv, $btnPickTrack, $btnResetTrack, $btnProbeTitles))
     $uLayout.Controls.Add($uBar, 0, 0)
 
     $gridUrls = New-StyledGrid @(
-        @{ Name = 'Idx';   Header = '序号';            Fit = $true; MinW = 54 },
-        @{ Name = 'Site';  Header = '站点';            Fit = $true; MinW = 78 },
-        @{ Name = 'Url';   Header = '视频链接地址';    Weight = 42 },
-        @{ Name = 'Title'; Header = '标题 / 状态';     Weight = 28 },
-        @{ Name = 'Track'; Header = '已选视频/音频源'; Weight = 30 }
+        @{ Name = 'Idx';   Header = '#';    Fit = $true; MinW = 54 },
+        @{ Name = 'Site';  Header = '平台'; Fit = $true; MinW = 78 },
+        @{ Name = 'Url';   Header = '链接'; Weight = 42 },
+        @{ Name = 'Title'; Header = '标题'; Weight = 28 },
+        @{ Name = 'Track'; Header = '轨道'; Weight = 30 }
     )
     for ($i = 0; $i -lt $total; $i++) {
         $u = $urls[$i]
         $s = Detect-Site $u
-        $ri = $gridUrls.Rows.Add($true, "#$($i + 1)", $s, $u, '待解析', '跟随统一策略（双击可手动选轨）')
+        $ri = $gridUrls.Rows.Add($true, "#$($i + 1)", $s, $u, '未获取', '默认规则（双击可单选）')
         $gridUrls.Rows[$ri].Tag = [PSCustomObject]@{ Url = $u; Site = $s; Parsed = $null; CustomTrack = $null }
     }
     $uLayout.Controls.Add($gridUrls, 0, 1)
 
     $uOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $uOpt.Dock = 'Fill'; $uOpt.AutoSize = $true; $uOpt.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, 0)
-    $chkNoPlaylist = New-Object System.Windows.Forms.CheckBox; $chkNoPlaylist.Text = '多 P / 列表链接仅下载当前单 P（推荐，避免误下几十集列表）'; $chkNoPlaylist.AutoSize = $true; $chkNoPlaylist.Checked = $true
-    $lblRowHint = New-Object System.Windows.Forms.Label; $lblRowHint.AutoSize = $true; $lblRowHint.ForeColor = [System.Drawing.Color]::FromArgb(80, 100, 125); $lblRowHint.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 4), 0, 0)
-    $lblRowHint.Text = '提示：点最左侧勾选框开关下载；双击任意一行即可精准挑选该视频的具体视频轨和音轨'
-    $uOpt.Controls.AddRange(@($chkNoPlaylist, $lblRowHint))
+    $chkNoPlaylist = New-Object System.Windows.Forms.CheckBox; $chkNoPlaylist.Text = '多P链接只下当前集'; $chkNoPlaylist.AutoSize = $true; $chkNoPlaylist.Checked = $true
+    $uOpt.Controls.Add($chkNoPlaylist)
     $uLayout.Controls.Add($uOpt, 0, 2)
 
-    # ================= TAB 2: 统一视频与音频策略 =================
+    # ================= TAB 2: 画质规则 =================
     $qLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $qLayout.Dock = 'Top'; $qLayout.AutoSize = $true; $qLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 12), (Scale-Px 16), (Scale-Px 12))
-    $qLayout.ColumnCount = 1; $qLayout.RowCount = 4
+    $qLayout.ColumnCount = 1; $qLayout.RowCount = 3
     [void]$qLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    for ($i = 0; $i -lt 4; $i++) { [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
+    for ($i = 0; $i -lt 3; $i++) { [void]$qLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
     $tabQual.Controls.Add($qLayout)
 
     $qQuick = New-Object System.Windows.Forms.FlowLayoutPanel; $qQuick.Dock = 'Fill'; $qQuick.AutoSize = $true; $qQuick.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
-    $lblQQ = New-Object System.Windows.Forms.Label; $lblQQ.Text = '快捷预设:'; $lblQQ.AutoSize = $true; $lblQQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
-    $btnPreBest  = New-Object System.Windows.Forms.Button; $btnPreBest.Text  = '最佳原画 MP4'; $btnPreBest.AutoSize = $true; $btnPreBest.Padding = $bPad
-    $btnPreH264  = New-Object System.Windows.Forms.Button; $btnPreH264.Text  = '最兼容 H.264 + AAC'; $btnPreH264.AutoSize = $true; $btnPreH264.Padding = $bPad
-    $btnPreH265  = New-Object System.Windows.Forms.Button; $btnPreH265.Text  = '省空间 H.265'; $btnPreH265.AutoSize = $true; $btnPreH265.Padding = $bPad
+    $lblQQ = New-Object System.Windows.Forms.Label; $lblQQ.Text = '快捷:'; $lblQQ.AutoSize = $true; $lblQQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
+    $btnPreBest  = New-Object System.Windows.Forms.Button; $btnPreBest.Text  = '最高 MP4'; $btnPreBest.AutoSize = $true; $btnPreBest.Padding = $bPad
+    $btnPreH264  = New-Object System.Windows.Forms.Button; $btnPreH264.Text  = 'H.264 + AAC'; $btnPreH264.AutoSize = $true; $btnPreH264.Padding = $bPad
+    $btnPreH265  = New-Object System.Windows.Forms.Button; $btnPreH265.Text  = 'H.265'; $btnPreH265.AutoSize = $true; $btnPreH265.Padding = $bPad
     $btnPre1080  = New-Object System.Windows.Forms.Button; $btnPre1080.Text  = '最高 1080P'; $btnPre1080.AutoSize = $true; $btnPre1080.Padding = $bPad
-    $btnPreVid   = New-Object System.Windows.Forms.Button; $btnPreVid.Text   = '仅下纯视频(无声)'; $btnPreVid.AutoSize = $true; $btnPreVid.Padding = $bPad
-    $btnPreAudio = New-Object System.Windows.Forms.Button; $btnPreAudio.Text = '仅提取纯音频 MP3'; $btnPreAudio.AutoSize = $true; $btnPreAudio.Padding = $bPad
+    $btnPreVid   = New-Object System.Windows.Forms.Button; $btnPreVid.Text   = '只要画面'; $btnPreVid.AutoSize = $true; $btnPreVid.Padding = $bPad
+    $btnPreAudio = New-Object System.Windows.Forms.Button; $btnPreAudio.Text = '只要声音 MP3'; $btnPreAudio.AutoSize = $true; $btnPreAudio.Padding = $bPad
     $qQuick.Controls.AddRange(@($lblQQ, $btnPreBest, $btnPreH264, $btnPreH265, $btnPre1080, $btnPreVid, $btnPreAudio))
     $qLayout.Controls.Add($qQuick, 0, 0)
 
     $grpQual = New-Object System.Windows.Forms.GroupBox
-    $grpQual.Text = '统一视频源与音频源策略（应用于所有“跟随统一策略”的已勾选链接）'
+    $grpQual.Text = '统一规则'
     $grpQual.Dock = 'Fill'; $grpQual.AutoSize = $true; $grpQual.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 10), (Scale-Px 14), (Scale-Px 12))
     $grpQual.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
@@ -5049,71 +5032,66 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     }
 
     $cmbRes = New-Object System.Windows.Forms.ComboBox; $cmbRes.DropDownStyle = 'DropDownList'
-    $cmbRes.Items.AddRange(@('不限最高（8K / 4K 原画优先）', '最高 4K (2160P)', '最高 2K (1440P)', '最高 1080P 全高清', '最高 720P 高清', '不要视频（仅下载纯音频）'))
+    $cmbRes.Items.AddRange(@('不限最高', '最高 4K', '最高 2K', '最高 1080P', '最高 720P', '不要画面（只要声音）'))
     $cmbRes.SelectedIndex = 0
 
     $cmbVCodec = New-Object System.Windows.Forms.ComboBox; $cmbVCodec.DropDownStyle = 'DropDownList'
-    $cmbVCodec.Items.AddRange(@('自动最佳（按清晰度与码率优先）', '优先 H.264 / AVC1（剪辑/老设备全兼容）', '优先 H.265 / HEVC（高画质省空间）', '优先 AV1（最新高压缩率编码）', '优先 VP9（YouTube 常用高清编码）'))
+    $cmbVCodec.Items.AddRange(@('自动', '优先 H.264', '优先 H.265', '优先 AV1', '优先 VP9'))
     $cmbVCodec.SelectedIndex = 0
 
     $cmbACodec = New-Object System.Windows.Forms.ComboBox; $cmbACodec.DropDownStyle = 'DropDownList'
-    $cmbACodec.Items.AddRange(@('自动最高音质（推荐）', '优先 AAC / M4A（MP4 原生最兼容）', '优先 Opus（YouTube 高效高音质）', '优先 FLAC / 无损音轨（B站 Hi-Res 收藏）', '不要音频（仅下载纯视频流）'))
+    $cmbACodec.Items.AddRange(@('自动最高', '优先 AAC', '优先 Opus', '优先 FLAC', '不要声音（只要画面）'))
     $cmbACodec.SelectedIndex = 0
 
     $cmbContainer = New-Object System.Windows.Forms.ComboBox; $cmbContainer.DropDownStyle = 'DropDownList'
-    $cmbContainer.Items.AddRange(@('自动封装为 MP4（推荐，手机/剪辑最兼容）', '封装为 MKV（无损保留原生 Opus / VP9 / AV1）', '保留原站默认封装'))
+    $cmbContainer.Items.AddRange(@('MP4', 'MKV', '原格式'))
     $cmbContainer.SelectedIndex = 0
 
-    $chkCustomFmt = New-Object System.Windows.Forms.CheckBox; $chkCustomFmt.Text = '手动编辑高级 yt-dlp 格式表达式 (-f)'; $chkCustomFmt.AutoSize = $true; $chkCustomFmt.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
+    $chkCustomFmt = New-Object System.Windows.Forms.CheckBox; $chkCustomFmt.Text = '手写 yt-dlp -f 规则'; $chkCustomFmt.AutoSize = $true; $chkCustomFmt.ForeColor = [System.Drawing.Color]::FromArgb(35, 45, 60)
     $txtCustomFmt = New-Object System.Windows.Forms.TextBox; $txtCustomFmt.Font = New-Object System.Drawing.Font('Consolas', 9.5); $txtCustomFmt.ReadOnly = $true
 
-    Add-BatchQualRow 0 '视频分辨率上限:' $cmbRes
-    Add-BatchQualRow 1 '视频源编码偏好:' $cmbVCodec
-    Add-BatchQualRow 2 '音频源编码偏好:' $cmbACodec
-    Add-BatchQualRow 3 '合并封装格式:'   $cmbContainer
-    Add-BatchQualRow 4 '自定义表达式:'   $chkCustomFmt
-    Add-BatchQualRow 5 '实际 -f 规则:'   $txtCustomFmt
+    Add-BatchQualRow 0 '分辨率上限:' $cmbRes
+    Add-BatchQualRow 1 '视频编码:'   $cmbVCodec
+    Add-BatchQualRow 2 '音频编码:'   $cmbACodec
+    Add-BatchQualRow 3 '输出格式:'   $cmbContainer
+    Add-BatchQualRow 4 '自定义:'     $chkCustomFmt
+    Add-BatchQualRow 5 '-f 规则:'    $txtCustomFmt
     $grpQual.Controls.Add($qTbl)
     $qLayout.Controls.Add($grpQual, 0, 1)
 
     $qOpt = New-Object System.Windows.Forms.FlowLayoutPanel; $qOpt.Dock = 'Fill'; $qOpt.FlowDirection = 'TopDown'; $qOpt.AutoSize = $true; $qOpt.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 10), 0, 0)
-    $chkBatchMp3   = New-Object System.Windows.Forms.CheckBox; $chkBatchMp3.Text   = '纯音频模式自动转为 MP3（最高音质 320k）'; $chkBatchMp3.AutoSize = $true; $chkBatchMp3.Checked = $true; $chkBatchMp3.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
-    $chkSkipErr    = New-Object System.Windows.Forms.CheckBox; $chkSkipErr.Text    = '单个链接下载出错时自动跳过并继续下一个（推荐）'; $chkSkipErr.AutoSize = $true; $chkSkipErr.Checked = $true; $chkSkipErr.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
-    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按来源平台自动分子文件夹保存（Bilibili / YouTube / Douyin / ...）'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Checked = [bool]$state.SiteSubfolder; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $chkBatchMp3   = New-Object System.Windows.Forms.CheckBox; $chkBatchMp3.Text   = '只要声音时转 MP3'; $chkBatchMp3.AutoSize = $true; $chkBatchMp3.Checked = $true; $chkBatchMp3.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $chkSkipErr    = New-Object System.Windows.Forms.CheckBox; $chkSkipErr.Text    = '出错跳过继续'; $chkSkipErr.AutoSize = $true; $chkSkipErr.Checked = $true; $chkSkipErr.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
+    $chkSiteFolder = New-Object System.Windows.Forms.CheckBox; $chkSiteFolder.Text = '按平台建文件夹'; $chkSiteFolder.AutoSize = $true; $chkSiteFolder.Checked = [bool]$state.SiteSubfolder; $chkSiteFolder.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 5))
     $qOpt.Controls.AddRange(@($chkBatchMp3, $chkSkipErr, $chkSiteFolder))
     $qLayout.Controls.Add($qOpt, 0, 2)
 
-    $lblQTip = New-Object System.Windows.Forms.Label; $lblQTip.AutoSize = $true; $lblQTip.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 90)), 0)
-    $lblQTip.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblQTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8); $lblQTip.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 8), (Scale-Px 4), (Scale-Px 4))
-    $lblQTip.Text = '提示：如果想查看某个链接具体的视频轨/音轨（真实分辨率、60帧、码率与体积）并精确点选，请切回「1. 批量链接与逐条选轨」双击该行或点「精准挑选选中行的视频/音轨」。'
-    $qLayout.Controls.Add($lblQTip, 0, 3)
-
-    # ================= TAB 3: 统一字幕与双语压制 =================
+    # ================= TAB 3: 字幕 =================
     $sLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $sLayout.Dock = 'Top'; $sLayout.AutoSize = $true; $sLayout.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 14), (Scale-Px 16), (Scale-Px 14))
-    $sLayout.ColumnCount = 1; $sLayout.RowCount = 5
+    $sLayout.ColumnCount = 1; $sLayout.RowCount = 4
     [void]$sLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    for ($i = 0; $i -lt 5; $i++) { [void]$sLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
+    for ($i = 0; $i -lt 4; $i++) { [void]$sLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
     $tabSub.Controls.Add($sLayout)
 
     $chkSubEnable = New-Object System.Windows.Forms.CheckBox; $chkSubEnable.AutoSize = $true
     $chkSubEnable.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
     $chkSubEnable.ForeColor = [System.Drawing.Color]::FromArgb(20, 95, 180)
-    $chkSubEnable.Text = '启用批量字幕压制 / 封装（自动按语言偏好匹配每个视频的可用字幕）'
+    $chkSubEnable.Text = '批量加字幕'
     $chkSubEnable.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
     $sLayout.Controls.Add($chkSubEnable, 0, 0)
 
     $sQuick = New-Object System.Windows.Forms.FlowLayoutPanel; $sQuick.Dock = 'Fill'; $sQuick.AutoSize = $true; $sQuick.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 12))
-    $lblSQ = New-Object System.Windows.Forms.Label; $lblSQ.Text = '快捷组合:'; $lblSQ.AutoSize = $true; $lblSQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
-    $btnBZhEn   = New-Object System.Windows.Forms.Button; $btnBZhEn.Text = '一键中英双语'; $btnBZhEn.AutoSize = $true; $btnBZhEn.Padding = $bPad
-    $btnBZhJa   = New-Object System.Windows.Forms.Button; $btnBZhJa.Text = '一键中日双语'; $btnBZhJa.AutoSize = $true; $btnBZhJa.Padding = $bPad
-    $btnBZhOnly = New-Object System.Windows.Forms.Button; $btnBZhOnly.Text = '仅简体中文'; $btnBZhOnly.AutoSize = $true; $btnBZhOnly.Padding = $bPad
-    $btnBSubOff = New-Object System.Windows.Forms.Button; $btnBSubOff.Text = '关闭压制'; $btnBSubOff.AutoSize = $true; $btnBSubOff.Padding = $bPad
+    $lblSQ = New-Object System.Windows.Forms.Label; $lblSQ.Text = '快捷:'; $lblSQ.AutoSize = $true; $lblSQ.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), 0)
+    $btnBZhEn   = New-Object System.Windows.Forms.Button; $btnBZhEn.Text = '中英双语'; $btnBZhEn.AutoSize = $true; $btnBZhEn.Padding = $bPad
+    $btnBZhJa   = New-Object System.Windows.Forms.Button; $btnBZhJa.Text = '中日双语'; $btnBZhJa.AutoSize = $true; $btnBZhJa.Padding = $bPad
+    $btnBZhOnly = New-Object System.Windows.Forms.Button; $btnBZhOnly.Text = '只加中文'; $btnBZhOnly.AutoSize = $true; $btnBZhOnly.Padding = $bPad
+    $btnBSubOff = New-Object System.Windows.Forms.Button; $btnBSubOff.Text = '关闭'; $btnBSubOff.AutoSize = $true; $btnBSubOff.Padding = $bPad
     $sQuick.Controls.AddRange(@($lblSQ, $btnBZhEn, $btnBZhJa, $btnBZhOnly, $btnBSubOff))
     $sLayout.Controls.Add($sQuick, 0, 1)
 
     $grpBSub = New-Object System.Windows.Forms.GroupBox
-    $grpBSub.Text = '批量字幕语言偏好与硬件压制设置（优先匹配官方/人工，其次 AI / 自动字幕）'
+    $grpBSub.Text = '字幕设置'
     $grpBSub.Dock = 'Fill'; $grpBSub.AutoSize = $true; $grpBSub.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 10), (Scale-Px 14), (Scale-Px 12))
     $grpBSub.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
@@ -5131,17 +5109,17 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     }
 
     $langCodes  = @('zh-hans', 'en', 'ja', 'ko', 'zh-hant')
-    $langLabels = @('简体中文（优先人工，其次 AI/自动）', '英语（优先人工，其次 AI/自动）', '日语（优先人工，其次 AI/自动）', '韩语（优先人工，其次 AI/自动）', '繁体中文')
+    $langLabels = @('简体中文', '英语', '日语', '韩语', '繁体中文')
 
     $cmbBPri = New-Object System.Windows.Forms.ComboBox; $cmbBPri.DropDownStyle = 'DropDownList'; $cmbBPri.Items.AddRange($langLabels); $cmbBPri.SelectedIndex = 0
-    $cmbBSec = New-Object System.Windows.Forms.ComboBox; $cmbBSec.DropDownStyle = 'DropDownList'; [void]$cmbBSec.Items.Add('（无 — 仅压制单语字幕）'); $cmbBSec.Items.AddRange($langLabels); $cmbBSec.SelectedIndex = 0
+    $cmbBSec = New-Object System.Windows.Forms.ComboBox; $cmbBSec.DropDownStyle = 'DropDownList'; [void]$cmbBSec.Items.Add('不加副字幕'); $cmbBSec.Items.AddRange($langLabels); $cmbBSec.SelectedIndex = 0
 
     $cmbBBurn = New-Object System.Windows.Forms.ComboBox; $cmbBBurn.DropDownStyle = 'DropDownList'
-    $cmbBBurn.Items.AddRange(@('硬压入画面 MP4（推荐 — 手机/微信/剪辑软件直接可见）', '软封装为 MKV（不重编码秒完成，PotPlayer/VLC 可开关）'))
+    $cmbBBurn.Items.AddRange(@('压进画面 MP4（直接显示）', '封装进 MKV（可开关）'))
     $cmbBBurn.SelectedIndex = 0
 
-    $cmbBFont = New-Object System.Windows.Forms.ComboBox; $cmbBFont.DropDownStyle = 'DropDownList'; $cmbBFont.Items.AddRange(@('小 (0.85x)', '标准（推荐 1.0x）', '大 (1.2x)')); $cmbBFont.SelectedIndex = 1
-    $cmbBCrf  = New-Object System.Windows.Forms.ComboBox; $cmbBCrf.DropDownStyle  = 'DropDownList'; $cmbBCrf.Items.AddRange(@('均衡快速（推荐）', '极高画质（码率更高）', '省体积（高压缩）')); $cmbBCrf.SelectedIndex = 0
+    $cmbBFont = New-Object System.Windows.Forms.ComboBox; $cmbBFont.DropDownStyle = 'DropDownList'; $cmbBFont.Items.AddRange(@('小', '标准', '大')); $cmbBFont.SelectedIndex = 1
+    $cmbBCrf  = New-Object System.Windows.Forms.ComboBox; $cmbBCrf.DropDownStyle  = 'DropDownList'; $cmbBCrf.Items.AddRange(@('均衡', '高画质', '省空间')); $cmbBCrf.SelectedIndex = 0
 
     $cmbBHw = New-Object System.Windows.Forms.ComboBox; $cmbBHw.DropDownStyle = 'DropDownList'
     $defEncIdx = 0
@@ -5151,26 +5129,21 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     }
     $cmbBHw.SelectedIndex = $defEncIdx
 
-    Add-BatchSubRow 0 '主字幕偏好（上行 · 白色粗体）:' $cmbBPri
-    Add-BatchSubRow 1 '副字幕偏好（下行 · 淡黄小字）:' $cmbBSec
-    Add-BatchSubRow 2 '字幕写入方式:' $cmbBBurn
-    Add-BatchSubRow 3 '字幕字号:' $cmbBFont
-    Add-BatchSubRow 4 '硬压画质档位:' $cmbBCrf
-    Add-BatchSubRow 5 '硬件加速引擎:' $cmbBHw
+    Add-BatchSubRow 0 '主字幕:' $cmbBPri
+    Add-BatchSubRow 1 '副字幕:' $cmbBSec
+    Add-BatchSubRow 2 '方式:'   $cmbBBurn
+    Add-BatchSubRow 3 '字号:'   $cmbBFont
+    Add-BatchSubRow 4 '画质:'   $cmbBCrf
+    Add-BatchSubRow 5 '编码器:' $cmbBHw
     $grpBSub.Controls.Add($bSubTbl)
     $sLayout.Controls.Add($grpBSub, 0, 2)
 
     $bChkPanel = New-Object System.Windows.Forms.FlowLayoutPanel; $bChkPanel.Dock = 'Fill'; $bChkPanel.AutoSize = $true; $bChkPanel.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 10), 0, (Scale-Px 6))
-    $chkBDelRaw   = New-Object System.Windows.Forms.CheckBox; $chkBDelRaw.Text = '压制成功后删除无字幕原视频（仅保留成片）'; $chkBDelRaw.AutoSize = $true; $chkBDelRaw.Checked = $true; $chkBDelRaw.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
-    $chkBKeepAss  = New-Object System.Windows.Forms.CheckBox; $chkBKeepAss.Text = '同时保留合并后的 .ass 字幕文件'; $chkBKeepAss.AutoSize = $true; $chkBKeepAss.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
-    $chkBExtraSub = New-Object System.Windows.Forms.CheckBox; $chkBExtraSub.Text = '额外下载外挂全部字幕 / B站弹幕 (.xml)'; $chkBExtraSub.AutoSize = $true; $chkBExtraSub.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
+    $chkBDelRaw   = New-Object System.Windows.Forms.CheckBox; $chkBDelRaw.Text = '压完删原片'; $chkBDelRaw.AutoSize = $true; $chkBDelRaw.Checked = $true; $chkBDelRaw.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkBKeepAss  = New-Object System.Windows.Forms.CheckBox; $chkBKeepAss.Text = '保留 .ass'; $chkBKeepAss.AutoSize = $true; $chkBKeepAss.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 18), (Scale-Px 3))
+    $chkBExtraSub = New-Object System.Windows.Forms.CheckBox; $chkBExtraSub.Text = '同时下弹幕/全部字幕'; $chkBExtraSub.AutoSize = $true; $chkBExtraSub.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
     $bChkPanel.Controls.AddRange(@($chkBDelRaw, $chkBKeepAss, $chkBExtraSub))
     $sLayout.Controls.Add($bChkPanel, 0, 3)
-
-    $lblBTip = New-Object System.Windows.Forms.Label; $lblBTip.AutoSize = $true; $lblBTip.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 90)), 0)
-    $lblBTip.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblBTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8); $lblBTip.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 4), (Scale-Px 6), (Scale-Px 4), (Scale-Px 8))
-    $lblBTip.Text = "提示：批量模式下若某个视频不含对应语言的字幕，会自动保留无字幕原片并继续下一个任务，不会中断整批下载。"
-    $sLayout.Controls.Add($lblBTip, 0, 4)
 
     # ---- Bottom Shared Action Bar ----
     $bottomBar = New-Object System.Windows.Forms.TableLayoutPanel
@@ -5237,20 +5210,20 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
                  else                       { "$($resShortNames[$cmbRes.SelectedIndex])/$($vcShortNames[$cmbVCodec.SelectedIndex])+$($acShortNames[$cmbACodec.SelectedIndex])" }
         if ($customCnt -gt 0) { $qWord = "$qWord (含 $customCnt 项手动选轨)" }
 
-        $subWord = '不压制字幕'
+        $subWord = '不加字幕'
         if ($subOn) {
             $pName = $shortLangNames[$cmbBPri.SelectedIndex]
             $sName = if ($cmbBSec.SelectedIndex -gt 0 -and ($cmbBSec.SelectedIndex - 1) -ne $cmbBPri.SelectedIndex) { $shortLangNames[$cmbBSec.SelectedIndex - 1] } else { '' }
             $enc   = $encoders[$cmbBHw.SelectedIndex]
-            $mw    = if ($cmbBBurn.SelectedIndex -eq 0) { "硬压·$($enc.Short)" } else { '软封MKV' }
-            $subWord = if ($sName) { "双语$mw ($pName+$sName)" } else { "单语$mw ($pName)" }
+            $mw    = if ($cmbBBurn.SelectedIndex -eq 0) { "MP4·$($enc.Short)" } else { 'MKV' }
+            $subWord = if ($sName) { "双语($pName+$sName) $mw" } else { "字幕($pName) $mw" }
         } elseif ($chkSubEnable.Checked -and $isAudioOnly) {
-            $subWord = '纯音频模式跳过字幕'
+            $subWord = '纯音频不加字幕'
         }
 
-        $lblSummary.Text = "批量任务：已选 $cnt/$total 项  |  $qWord  |  $subWord"
+        $lblSummary.Text = "已选 $cnt/$total 项  |  $qWord  |  $subWord"
         $btnOk.Enabled = ($cnt -gt 0)
-        $btnOk.Text = if ($cnt -gt 0) { "开始批量下载 ($cnt 项)" } else { '请至少勾选 1 个链接' }
+        $btnOk.Text = if ($cnt -gt 0) { "开始下载 ($cnt 项)" } else { '请至少选 1 个' }
     }.GetNewClosure()
 
     $openTrackPickerForRow = {
@@ -5313,7 +5286,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
         $r = if ($gridUrls.SelectedRows.Count -gt 0) { $gridUrls.SelectedRows[0] } elseif ($gridUrls.CurrentRow) { $gridUrls.CurrentRow } else { $null }
         if ($null -ne $r) {
             $r.Tag.CustomTrack = $null
-            $r.Cells['Track'].Value = '跟随统一策略（双击可手动选轨）'
+            $r.Cells['Track'].Value = '默认规则（双击可单选）'
             & $refreshBatch
         }
     })
