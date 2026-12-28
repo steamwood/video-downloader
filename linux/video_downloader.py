@@ -33,7 +33,22 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from vd_common import CONFIG_DIR, RUNTIME_DIR, SITES, detect_site, managed_file, web_host, write_private
+import hashlib
+from vd_common import (
+    BIN_DIR,
+    CONFIG_DIR,
+    DATA_DIR,
+    RUNTIME_DIR,
+    SITES,
+    detect_site,
+    get_apt_ytdlp_status,
+    is_apt_managed_ytdlp,
+    managed_file,
+    resolve_ytdlp,
+    web_host,
+    write_private,
+    ytdlp_runtime_info,
+)
 
 try:
     import termios
@@ -42,14 +57,13 @@ try:
 except ImportError:
     HAS_TERMIOS = False
 
-APP_VERSION = "v1.6.1"
+APP_VERSION = "v1.6.2"
 # Separate the default title-based filename before yt-dlp checks for an existing download.
 VIDEO_ONLY_TITLE = ["--replace-in-metadata", "title", r"\Z", " [VideoOnly]"]
 OUTPUT_RECORD = "after_move:[%(filepath|null)j,%(webpage_url|null)j]"
 APP_REPO = "steamwood/video-downloader"
+YTDLP_RELEASE_BASE = "https://github.com/yt-dlp/yt-dlp/releases"
 
-DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "video-downloader"
-BIN_DIR = DATA_DIR / "bin"
 STATE_FILE = CONFIG_DIR / "launcher.json"
 SYSTEM_CONF = Path("/usr/share/video-downloader/yt-dlp.conf")
 LOCAL_CONF = CONFIG_DIR / "yt-dlp.conf"
@@ -451,6 +465,11 @@ def read_yes_no(prompt: str, default_yes: bool = True) -> bool:
 class RuntimeEnv:
     def __init__(self) -> None:
         self.ytdlp_ver: str = ""
+        self.ytdlp_path: str = ""
+        self.ytdlp_managed: bool = False
+        self.ytdlp_is_apt: bool = False
+        self.apt_ytdlp_installed: bool = False
+        self.apt_ytdlp_ver: str = ""
         self.deno_ver: str = ""
         self.ffmpeg_ver: str = ""
         self.aria2_ver: str = ""
@@ -469,12 +488,7 @@ ENV = RuntimeEnv()
 
 
 def find_ytdlp(prefer_managed_only: bool = False) -> Optional[str]:
-    local_bin = BIN_DIR / "yt-dlp"
-    if local_bin.exists() and os.access(local_bin, os.X_OK):
-        return str(local_bin)
-    if prefer_managed_only:
-        return None
-    return shutil.which("yt-dlp")
+    return resolve_ytdlp(prefer_managed_only=prefer_managed_only, bin_dir=BIN_DIR)
 
 
 def is_ytdlp_version_outdated(ver: str, max_age_days: int = 90) -> bool:
@@ -505,7 +519,14 @@ def run_capture(cmd: List[str], timeout: int = 8) -> Tuple[int, str]:
 
 
 def detect_local_versions() -> None:
-    yt = find_ytdlp()
+    info = ytdlp_runtime_info(bin_dir=BIN_DIR)
+    yt = info["active_path"]
+    ENV.ytdlp_path = yt
+    ENV.ytdlp_managed = bool(info["is_managed"])
+    ENV.ytdlp_is_apt = bool(info["is_apt_active"])
+    ENV.apt_ytdlp_installed = bool(info["apt_installed"])
+    ENV.apt_ytdlp_ver = str(info["apt_version"])
+    ENV.ytdlp_ver = ""
     if yt:
         rc, out = run_capture([yt, "--version"], 5)
         ENV.ytdlp_ver = out.splitlines()[0].strip() if rc == 0 and out else ""
@@ -537,6 +558,15 @@ def curl_effective_url(url: str, proxy: str = "", timeout: int = 6) -> str:
     return out if rc == 0 else ""
 
 
+def curl_fetch_text(url: str, proxy: str = "", timeout: int = 15) -> Optional[str]:
+    cmd = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "2", "--connect-timeout", "10", "--max-time", str(timeout)]
+    if proxy:
+        cmd += ["-x", proxy]
+    cmd.append(url)
+    rc, out = run_capture(cmd, timeout + 4)
+    return out if rc == 0 and out else None
+
+
 def download_file_curl(url: str, dest: Path, proxy: str = "") -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fL", "--retry", "2", "--connect-timeout", "10", "-#", "-o", str(dest)]
@@ -550,39 +580,241 @@ def download_file_curl(url: str, dest: Path, proxy: str = "") -> bool:
         return False
 
 
-def install_or_update_ytdlp(state: Dict[str, Any], label: str = "更新") -> bool:
+def parse_sha256sums(text: str) -> Dict[str, str]:
+    sums: Dict[str, str] = {}
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(\S+)$", s)
+        if m:
+            sums[m.group(2)] = m.group(1).lower()
+    return sums
+
+
+def verify_file_sha256(path: Path, expected_hex: str) -> bool:
+    if not expected_hex or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hex):
+        return False
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest().lower() == expected_hex.lower()
+    except OSError:
+        return False
+
+
+def ytdlp_candidate_assets(machine: Optional[str] = None) -> List[str]:
     import platform
 
-    arch = platform.machine().lower()
+    arch = (machine or platform.machine()).lower()
     if arch in ("x86_64", "amd64"):
-        asset = "yt-dlp_linux"
-    elif arch in ("aarch64", "arm64"):
-        asset = "yt-dlp_linux_aarch64"
-    else:
-        asset = "yt-dlp"
-    cprint(f"\n[{label}] 正在从 GitHub 官方源下载最新独立版 yt-dlp ({asset})...", C.YELLOW)
-    with tempfile.NamedTemporaryFile(dir=BIN_DIR, prefix="yt-dlp.", delete=False) as f:
-        tmp = Path(f.name)
+        return ["yt-dlp_linux", "yt-dlp"]
+    if arch in ("aarch64", "arm64"):
+        return ["yt-dlp_linux_aarch64", "yt-dlp"]
+    return ["yt-dlp"]
+
+
+def install_or_update_ytdlp(state: Dict[str, Any], label: str = "更新") -> bool:
+    """Download, SHA-256 verify, smoke-test, and atomically install independent yt-dlp into BIN_DIR.
+
+    Never invokes `yt-dlp -U` and never touches /usr/bin/yt-dlp. Any download, checksum, or
+    smoke-test failure cleans up the temp file and leaves any existing managed binary intact.
+    """
+    proxy = state.get("Proxy", "").strip()
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
     target = BIN_DIR / "yt-dlp"
-    url = f"https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"
-    if not download_file_curl(url, tmp, state.get("Proxy", "")):
-        tmp.unlink(missing_ok=True)
-        cprint("[失败] yt-dlp 下载失败，请检查网络或按 [P] 设置代理。", C.RED)
+
+    cprint(f"\n[{label}] 正在查询 GitHub 官方 yt-dlp 最新版本与 SHA2-256SUMS 校验清单...", C.YELLOW)
+    eff_url = curl_effective_url(f"{YTDLP_RELEASE_BASE}/latest", proxy, timeout=10)
+    m_tag = re.search(r"/releases/tag/([^/\s]+)$", eff_url)
+    if not m_tag:
+        cprint("[失败] 无法连接 GitHub 获取 yt-dlp 最新版本号，现有内核未改动。请检查网络或按 [P] 设置代理。", C.RED)
         return False
-    tmp.chmod(tmp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    rc, out = run_capture([str(tmp), "--version"], 10)
-    if rc == 0 and out:
-        ver = out.splitlines()[0].strip()
-        tmp.replace(target)
-        ENV.ytdlp_ver = ver
-        ENV.version_status = f"{ver} (已{label})"
-        state["YtDlpAvailableVersion"] = ""
-        save_state(state)
-        cprint(f"[完成] yt-dlp {ver} 已就绪 ({target})！", C.GREEN)
-        return True
-    tmp.unlink(missing_ok=True)
-    cprint("[失败] 下载的 yt-dlp 校验未通过。", C.RED)
+    tag = m_tag.group(1)
+
+    sums_raw = curl_fetch_text(f"{YTDLP_RELEASE_BASE}/download/{tag}/SHA2-256SUMS", proxy, timeout=15)
+    sums = parse_sha256sums(sums_raw or "")
+    if not sums:
+        cprint(f"[失败] 无法获取官方 {tag} 的 SHA2-256SUMS 校验清单，已取消{label}（现有内核未改动）。", C.RED)
+        return False
+
+    candidates = ytdlp_candidate_assets()
+    for idx, asset in enumerate(candidates):
+        expected_sha = sums.get(asset)
+        if not expected_sha:
+            cprint(f"[提示] 官方校验清单中未包含 {asset}，跳过。", C.YELLOW)
+            continue
+
+        cprint(f"[{label}] 正在下载官方独立版 yt-dlp {tag} ({asset})...", C.YELLOW)
+        tmp: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=BIN_DIR, prefix=".yt-dlp.tmp.", delete=False) as f:
+                tmp = Path(f.name)
+            url = f"{YTDLP_RELEASE_BASE}/download/{tag}/{asset}"
+            if not download_file_curl(url, tmp, proxy):
+                cprint(f"[失败] {asset} 下载失败，现有内核未改动。请检查网络或按 [P] 设置代理。", C.RED)
+                return False
+
+            if not verify_file_sha256(tmp, expected_sha):
+                cprint(f"[失败] {asset} SHA-256 校验不匹配，已自动回滚并保留原内核！", C.RED)
+                return False
+
+            tmp.chmod(0o755)
+            rc, out = run_capture([str(tmp), "--version"], 15)
+            if rc == 0 and out:
+                ver = out.splitlines()[0].strip()
+                os.replace(tmp, target)
+                tmp = None
+                ENV.ytdlp_ver = ver
+                ENV.ytdlp_path = str(target)
+                ENV.ytdlp_managed = True
+                ENV.ytdlp_is_apt = False
+                apt_st = get_apt_ytdlp_status()
+                ENV.apt_ytdlp_installed = bool(apt_st["installed"])
+                ENV.apt_ytdlp_ver = str(apt_st["version"])
+                ENV.version_status = f"{ver} [独立内核·已{label}]"
+                state["YtDlpAvailableVersion"] = ""
+                save_state(state)
+                cprint(f"[完成] 独立版 yt-dlp {ver} 已通过 SHA-256 校验并就绪 ({target})！", C.GREEN)
+                if ENV.apt_ytdlp_installed:
+                    cprint("       提示：本程序固定优先调用独立内核，系统 apt 版 yt-dlp 不会抢占，也无需卸载。", C.GRAY)
+                return True
+
+            if idx + 1 < len(candidates):
+                cprint(f"[提示] {asset} 在当前系统试运行未通过（可能因 glibc 或 /tmp noexec 限制），自动切换官方通用独立脚本 {candidates[idx + 1]}...", C.YELLOW)
+                continue
+            cprint("[失败] 下载的 yt-dlp 试运行校验未通过，已自动回滚并保留原内核。", C.RED)
+            return False
+        except OSError as exc:
+            cprint(f"[失败] 写入独立版 yt-dlp 失败: {exc}（现有内核未改动）", C.RED)
+            return False
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+    cprint("[失败] 未找到可用的官方独立版 yt-dlp 资产，现有内核未改动。", C.RED)
     return False
+
+
+def parse_apt_simulate_remove(output: str) -> List[str]:
+    """Parse package names listed under 'The following packages will be REMOVED:' from `apt-get -s remove`."""
+    removed: List[str] = []
+    in_removed = False
+    for raw_line in (output or "").splitlines():
+        if re.match(r"^The following packages will be REMOVED:\s*$", raw_line.strip()):
+            in_removed = True
+            continue
+        if in_removed:
+            if not raw_line.startswith((" ", "\t")) or not raw_line.strip():
+                in_removed = False
+                continue
+            for tok in raw_line.strip().split():
+                pkg = tok.rstrip("*").split(":", 1)[0].strip()
+                if pkg:
+                    removed.append(pkg)
+    return removed
+
+
+def inspect_apt_ytdlp_removal() -> Dict[str, Any]:
+    """Dry-run `apt-get -s remove yt-dlp` (no sudo, no autoremove) to check reverse dependencies."""
+    apt_st = get_apt_ytdlp_status()
+    if not apt_st["installed"]:
+        return {"can_remove": False, "reason": "not_installed", "removed": [], "extra": [], "output": ""}
+    apt_get = shutil.which("apt-get")
+    if not apt_get:
+        return {"can_remove": False, "reason": "no_apt_get", "removed": [], "extra": [], "output": ""}
+    env = dict(os.environ, LC_ALL="C", LANG="C", DEBIAN_FRONTEND="noninteractive")
+    try:
+        r = subprocess.run(
+            [apt_get, "-s", "remove", "yt-dlp"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+    except Exception as exc:
+        return {"can_remove": False, "reason": "sim_error", "removed": [], "extra": [], "output": str(exc)}
+    combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    removed = parse_apt_simulate_remove(combined)
+    extra = [p for p in removed if p != "yt-dlp"]
+    if r.returncode != 0:
+        return {"can_remove": False, "reason": "sim_failed", "removed": removed, "extra": extra, "output": combined}
+    if "yt-dlp" not in removed:
+        return {"can_remove": False, "reason": "not_in_plan", "removed": removed, "extra": extra, "output": combined}
+    if extra:
+        return {"can_remove": False, "reason": "reverse_deps", "removed": removed, "extra": extra, "output": combined}
+    return {"can_remove": True, "reason": "ok", "removed": removed, "extra": [], "output": combined}
+
+
+def offer_safe_apt_ytdlp_removal(state: Dict[str, Any]) -> bool:
+    """Explicit, user-confirmed, non-destructive apt removal helper (never silent sudo, never autoremove)."""
+    cprint("\n================ [可选] 安全检查并移除系统 apt 版 yt-dlp ================", C.CYAN)
+    cprint("说明：通常【无需】移除系统 apt 版 yt-dlp！本程序已固定优先调用用户目录独立内核", C.GRAY)
+    cprint(f"      ({BIN_DIR / 'yt-dlp'})，系统 /usr/bin/yt-dlp 不会被抢占，也不影响更新。", C.GRAY)
+
+    if not find_ytdlp(prefer_managed_only=True):
+        cprint("\n[前置检查] 尚未安装独立内核，移除 apt 版前必须先成功部署独立内核。", C.YELLOW)
+        if not read_yes_no("是否先下载并校验独立版 yt-dlp？", True):
+            return False
+        if not install_or_update_ytdlp(state, "独立部署"):
+            cprint("[中止] 独立内核未就绪，已取消移除 apt 版 yt-dlp。", C.RED)
+            return False
+
+    cprint("\n正在执行只读模拟检查：apt-get -s remove yt-dlp（不使用 autoremove）...", C.CYAN)
+    sim = inspect_apt_ytdlp_removal()
+    reason = sim["reason"]
+    if reason == "not_installed":
+        cprint("[提示] 当前系统未检测到通过 apt 安装的 yt-dlp 包。", C.GREEN)
+        return False
+    if reason == "reverse_deps":
+        cprint("[已阻止] 检测到以下软件包依赖系统 yt-dlp，移除将会连带卸载它们：", C.RED)
+        cprint("  " + ", ".join(sim["extra"]), C.YELLOW)
+        cprint("为保护系统完整，本程序拒绝自动卸载。请直接保留 apt 版（独立内核已优先接管，互不冲突）。", C.CYAN)
+        return False
+    if not sim["can_remove"]:
+        cprint(f"[中止] 模拟检查未通过（{reason}），未执行任何系统改动。", C.RED)
+        if sim["output"]:
+            cprint(sim["output"][:600], C.GRAY)
+        return False
+
+    cprint("[模拟通过] apt-get -s remove yt-dlp 仅会移除 yt-dlp 本身，不涉及其他软件包：", C.GREEN)
+    cprint("  将被移除: yt-dlp（不使用 autoremove，不触碰任何其他依赖或独立内核）", C.WHITE)
+    if not sys.stdin.isatty():
+        cprint("[提示] 当前非交互终端，未执行移除。可手动运行：sudo apt-get remove yt-dlp", C.YELLOW)
+        return False
+    confirm = input("确认执行系统包移除？请输入大写 REMOVE 确认（其他任意键取消）: ").strip()
+    if confirm != "REMOVE":
+        cprint("已取消移除，系统 apt 版 yt-dlp 保持原样。", C.GRAY)
+        return False
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if is_root:
+        cmd = ["apt-get", "remove", "yt-dlp"]
+    else:
+        sudo_bin = shutil.which("sudo")
+        if not sudo_bin:
+            cprint("[提示] 当前账号无 sudo 命令，未执行移除。无需担心，独立内核已优先接管，功能完全正常。", C.YELLOW)
+            cprint("       如需手动移除，请由管理员执行：apt-get remove yt-dlp", C.GRAY)
+            return False
+        cprint("\n即将调用 sudo apt-get remove yt-dlp（需要您亲自输入密码并确认，如无 sudo 权限可按 Ctrl+C 取消）...", C.YELLOW)
+        cmd = [sudo_bin, "apt-get", "remove", "yt-dlp"]
+
+    try:
+        r = subprocess.run(cmd)
+        detect_local_versions()
+        if r.returncode == 0:
+            cprint("[完成] 已通过 apt 安全移除系统 yt-dlp；当前继续使用独立内核。", C.GREEN)
+            return True
+        cprint(f"[未完成] apt-get remove 退出码 {r.returncode}（可能无 sudo 权限或您主动取消）。独立内核不受影响。", C.YELLOW)
+        return False
+    except KeyboardInterrupt:
+        cprint("\n已取消移除，独立内核不受影响。", C.YELLOW)
+        return False
+    except OSError as exc:
+        cprint(f"[失败] 无法调用移除命令: {exc}（独立内核不受影响）", C.RED)
+        return False
 
 
 def install_or_update_deno(state: Dict[str, Any], label: str = "安装") -> bool:
@@ -636,14 +868,18 @@ def ensure_core_dependencies(state: Dict[str, Any]) -> bool:
     if need_fetch:
         sys_yt = shutil.which("yt-dlp")
         sys_ver = ""
+        sys_is_apt = is_apt_managed_ytdlp(sys_yt) if sys_yt else False
         if sys_yt:
             rc, out = run_capture([sys_yt, "--version"], 5)
             sys_ver = out.splitlines()[0].strip() if rc == 0 and out else ""
-        # Respect disabled updates when an existing yt-dlp is available.
-        # (Debian/Ubuntu apt yt-dlp is typically 1-3 years outdated and breaks Bilibili/YouTube!)
-        if not sys_yt or (state.get("AutoUpdate", True) and is_ytdlp_version_outdated(sys_ver, 60)):
+        # Always deploy an independent updatable binary when none exists, or when AutoUpdate is ON
+        # and the only yt-dlp found is apt-managed (blocks -U) or outdated. Respect AutoUpdate=False if sys_yt exists.
+        if not sys_yt or (state.get("AutoUpdate", True) and (sys_is_apt or is_ytdlp_version_outdated(sys_ver, 60))):
             cprint("=" * 64, C.CYAN)
-            if sys_yt:
+            if sys_is_apt:
+                cprint(f"  检测到系统通过 apt 安装了 yt-dlp ({sys_ver or '未知'}，位于 {sys_yt})", C.YELLOW)
+                cprint("  apt 版通常版本滞后且禁止自更新；正在自动部署独立可更新内核到用户目录（不影响系统包）...", C.CYAN)
+            elif sys_yt:
                 cprint(f"  检测到系统自带旧版 yt-dlp ({sys_ver or '未知'})，B站/YouTube 极易解析失败", C.YELLOW)
                 cprint("  正在自动部署官方最新版 yt-dlp 到用户目录（不影响系统包）...", C.CYAN)
             else:
@@ -661,7 +897,7 @@ def ensure_core_dependencies(state: Dict[str, Any]) -> bool:
                 cprint("请检查网络或代理后重新运行 video-downloader。", C.RED)
                 sys.exit(1)
             else:
-                cprint(f"[警告] 官方最新版下载失败，暂回退到系统旧版 ({sys_ver})，稍后请按 [U]->[1] 更新！", C.YELLOW)
+                cprint(f"[警告] 官方独立内核部署失败，暂回退到系统版 ({sys_ver or sys_yt})，稍后请按 [U]->[1] 更新！", C.YELLOW)
     if not find_tool("ffmpeg"):
         cprint("[警告] 未检测到 ffmpeg，请运行: sudo apt install ffmpeg", C.YELLOW)
     return bootstrapped
@@ -2196,7 +2432,11 @@ def show_diagnostics(state: Dict[str, Any]) -> None:
     cprint("\n================ Linux 本机环境与硬件诊断 ================", C.CYAN)
     cprint(f"  系统内核 : {platform.system()} {platform.release()} ({platform.machine()})", C.GREEN)
     cprint(f"  Python   : {platform.python_version()} | 图形桌面: {'可用' if (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')) else '无桌面 (终端 TUI 模式)'}", C.WHITE)
-    cprint(f"  yt-dlp   : {find_ytdlp() or '未安装'} ({ENV.ytdlp_ver})", C.WHITE)
+    yt_tag = "独立可更新内核" if ENV.ytdlp_managed else ("系统 apt 版 · 建议按 U→1 切换独立内核" if ENV.ytdlp_is_apt else "系统 PATH")
+    cprint(f"  yt-dlp   : {ENV.ytdlp_path or find_ytdlp() or '未安装'} ({ENV.ytdlp_ver or '未知'}) [{yt_tag}]", C.GREEN if ENV.ytdlp_managed else C.YELLOW)
+    if ENV.apt_ytdlp_installed:
+        note = "已被独立内核优先接管，互不冲突" if ENV.ytdlp_managed else "当前正在回退使用，建议按 U→1 部署独立内核"
+        cprint(f"  apt 内核 : 已安装 yt-dlp {ENV.apt_ytdlp_ver or ''}（{note}）", C.GRAY)
     cprint(f"  ffmpeg   : {ENV.ffmpeg_ver or '未安装'} | ffprobe: {find_tool('ffprobe') or '未安装'}", C.WHITE)
     cprint(f"  aria2c   : {find_tool('aria2c') or '未安装 (sudo apt install aria2)'} ({ENV.aria2_ver})", C.WHITE)
     cprint(f"  中文字体 : {detect_linux_cjk_font()}", C.WHITE)
@@ -2353,18 +2593,26 @@ def show_update_menu(state: Dict[str, Any]) -> None:
     sync_background_maintenance(state, 1.5)
     while True:
         sync_background_maintenance(state, 0.0)
+        detect_local_versions()
+        yt_src = "独立内核" if ENV.ytdlp_managed else ("系统 apt 版 · 禁止 -U，请选 [1] 切换独立内核" if ENV.ytdlp_is_apt else "系统 PATH")
         cprint("\n================ 更新管理 ================", C.CYAN)
         cprint(f"  启动器 : {APP_VERSION} (GitHub: {APP_REPO})", C.CYAN)
-        cprint(f"  yt-dlp : {ENV.version_status}", C.WHITE)
+        cprint(f"  yt-dlp : {ENV.version_status} [{yt_src}]", C.GREEN if ENV.ytdlp_managed else C.YELLOW)
+        cprint(f"  内核路径: {ENV.ytdlp_path or '未安装'}", C.GRAY)
+        if ENV.apt_ytdlp_installed:
+            cprint(f"  apt 包 : 系统存在 apt yt-dlp ({ENV.apt_ytdlp_ver or '已装'}) — 独立内核优先，通常无需卸载", C.GRAY)
         cprint(f"  Deno   : {ENV.deno_ver or '未安装'} {('[新版 ' + state['DenoAvailableVersion'] + ']') if state.get('DenoAvailableVersion') else ''}")
         cprint(f"  FFmpeg : {ENV.ffmpeg_ver or '未安装'} (由 apt 系统包管理)")
         cprint(f"  aria2c : {ENV.aria2_ver or '未安装'} {('[新版 ' + state['Aria2AvailableVersion'] + ']') if state.get('Aria2AvailableVersion') else '(由 apt 管理)'}")
         cprint("------------------------------------------", C.GRAY)
-        cprint("  [1] 立即更新 yt-dlp 到 GitHub 最新版")
+        cprint("  [1] 立即安装 / 更新独立版 yt-dlp 到 GitHub 最新版（官方 SHA-256 校验，原子替换）")
         cprint("  [2] 立即安装 / 更新 Deno (YouTube JS 解析加速)")
         cprint("  [3] 立即联网检测全部组件是否有新版")
+        if ENV.apt_ytdlp_installed:
+            cprint("  [4] [可选] 安全检查并移除系统 apt 版 yt-dlp（先模拟检查反依赖，不使用 autoremove）", C.YELLOW)
         cprint("  [0] 返回")
-        c = input("请选择 [0-3]: ").strip()
+        max_opt = "4" if ENV.apt_ytdlp_installed else "3"
+        c = input(f"请选择 [0-{max_opt}]: ").strip()
         if c == "1":
             install_or_update_ytdlp(state, "手动更新")
         elif c == "2":
@@ -2373,6 +2621,9 @@ def show_update_menu(state: Dict[str, Any]) -> None:
             start_background_maintenance(state, skip_ytdlp=False, force_all=True)
             sync_background_maintenance(state, 6.0)
             cprint("[完成] 已刷新全部组件远端版本信息。", C.GREEN)
+        elif c == "4" and ENV.apt_ytdlp_installed:
+            offer_safe_apt_ytdlp_removal(state)
+            input("按回车键继续...")
         else:
             return
 
@@ -2556,7 +2807,11 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
 
     def start_job() -> None:
         yt = find_ytdlp()
-        if not yt:
+        need_gui_bootstrap = (
+            find_ytdlp(prefer_managed_only=True) is None
+            and (not yt or (state.get("AutoUpdate", True) and is_apt_managed_ytdlp(yt)))
+        )
+        if not yt and not need_gui_bootstrap:
             status_var.set("缺少 yt-dlp，请先在终端运行 video-downloader 完成初始化")
             return
         for rb in radios:
@@ -2565,7 +2820,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
         run_state["cancelled"] = False
         run_state["running"] = True
         sel = mode_var.get()
-        status_var.set("正在建立高速连接...")
+        status_var.set("正在准备独立 yt-dlp 内核..." if need_gui_bootstrap else "正在建立高速连接...")
         detail_var.set(url[:70])
         pbar["value"] = 0
 
@@ -2574,6 +2829,11 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
             ctx = {}
             rec_file = None
             try:
+                if need_gui_bootstrap:
+                    install_or_update_ytdlp(state, "自动部署")
+                yt_exec = find_ytdlp()
+                if not yt_exec:
+                    raise RuntimeError("缺少 yt-dlp 内核")
                 ctx = build_ytdlp_context(site, state, url)
                 args = list(ctx["args"])
                 if temp_cookie:
@@ -2593,7 +2853,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
 
                 re_pct = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?(\S+)(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?")
                 re_aria = re.compile(r"\[#[0-9a-fA-F]+\s+(\S+?)/(\S+?)\((\d+)%\)\s+CN:(\d+)\s+DL:(\S+?)(?:\s+ETA:([^\]]+))?\]")
-                proc = subprocess.Popen([yt] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, errors="replace")
+                proc = subprocess.Popen([yt_exec] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, text=True, errors="replace")
                 run_state["proc"] = proc
                 if run_state["cancelled"]:
                     kill_process_group(proc)
@@ -2701,7 +2961,8 @@ def main() -> int:
         return run_minimal_gui_job(Path(ns.gui_job), state)
     if ns.version:
         detect_local_versions()
-        print(f"video-downloader {APP_VERSION} (Linux) | yt-dlp {ENV.ytdlp_ver or 'n/a'} | ffmpeg {ENV.ffmpeg_ver or 'n/a'} | aria2c {ENV.aria2_ver or 'n/a'}")
+        src = "managed" if ENV.ytdlp_managed else ("apt" if ENV.ytdlp_is_apt else "system")
+        print(f"video-downloader {APP_VERSION} (Linux) | yt-dlp {ENV.ytdlp_ver or 'n/a'} ({src}: {ENV.ytdlp_path or 'n/a'}) | ffmpeg {ENV.ffmpeg_ver or 'n/a'} | aria2c {ENV.aria2_ver or 'n/a'}")
         return 0
     if ns.check:
         detect_local_versions()

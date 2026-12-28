@@ -2,11 +2,17 @@
 
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "video-downloader"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "video-downloader"
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "video-downloader"
+BIN_DIR = DATA_DIR / "bin"
+MANAGED_YTDLP = BIN_DIR / "yt-dlp"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or CONFIG_DIR) / "video-downloader-ipc"
 SITES = {
     "Bilibili": ("bilibili.com", "b23.tv", "bili2233.cn"),
@@ -74,3 +80,93 @@ def managed_file(path: Path, pattern: str) -> bool:
         return path.is_file() and not path.is_symlink() and st.st_uid == os.getuid() and not st.st_mode & 0o077
     except OSError:
         return False
+
+
+def is_executable_regular_file(path: Path) -> bool:
+    try:
+        return path.exists() and path.is_file() and not path.is_symlink() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def resolve_ytdlp(prefer_managed_only: bool = False, bin_dir: Optional[Path] = None) -> Optional[str]:
+    """Always prefer the app-managed standalone yt-dlp inside BIN_DIR regardless of PATH order."""
+    local_bin = (bin_dir or BIN_DIR) / "yt-dlp"
+    if is_executable_regular_file(local_bin):
+        return str(local_bin)
+    if prefer_managed_only:
+        return None
+    return shutil.which("yt-dlp")
+
+
+def get_apt_ytdlp_status() -> Dict[str, Any]:
+    """Read-only check for Debian/Ubuntu apt-managed yt-dlp package (no sudo required)."""
+    dpkg_q = shutil.which("dpkg-query")
+    if not dpkg_q:
+        return {"installed": False, "version": "", "path": ""}
+    try:
+        env = dict(os.environ, LC_ALL="C", LANG="C")
+        r = subprocess.run(
+            [dpkg_q, "-W", "-f=${Status}\t${Version}\n", "yt-dlp"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            env=env,
+        )
+        if r.returncode == 0 and r.stdout:
+            parts = r.stdout.strip().split("\t", 1)
+            status = parts[0] if parts else ""
+            version = parts[1].strip() if len(parts) > 1 else ""
+            if "install ok installed" in status:
+                sys_path = "/usr/bin/yt-dlp" if os.path.exists("/usr/bin/yt-dlp") else ""
+                return {"installed": True, "version": version, "path": sys_path}
+    except Exception:
+        pass
+    return {"installed": False, "version": "", "path": ""}
+
+
+def is_apt_managed_ytdlp(path: Optional[str]) -> bool:
+    """Return True iff the given yt-dlp executable path is owned by the Debian/Ubuntu yt-dlp apt package."""
+    if not path:
+        return False
+    dpkg_q = shutil.which("dpkg-query")
+    if not dpkg_q:
+        return False
+    candidates = [path]
+    try:
+        real = os.path.realpath(path)
+        if real and real not in candidates:
+            candidates.append(real)
+    except OSError:
+        pass
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    for cand in candidates:
+        try:
+            r = subprocess.run([dpkg_q, "-S", cand], capture_output=True, text=True, timeout=4, env=env)
+            if r.returncode == 0 and r.stdout:
+                for line in r.stdout.splitlines():
+                    pkg_part = line.split(":", 1)[0].strip()
+                    pkgs = [p.strip().split(":")[0] for p in pkg_part.split(",")]
+                    if "yt-dlp" in pkgs:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def ytdlp_runtime_info(bin_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Unified yt-dlp runtime resolution metadata shared by CLI, GUI, and Native Messaging host."""
+    bdir = bin_dir or BIN_DIR
+    managed = bdir / "yt-dlp"
+    active = resolve_ytdlp(prefer_managed_only=False, bin_dir=bdir) or ""
+    is_managed = bool(active and Path(active) == managed)
+    apt_info = get_apt_ytdlp_status()
+    is_apt_active = bool(active and not is_managed and is_apt_managed_ytdlp(active))
+    return {
+        "active_path": active,
+        "managed_path": str(managed),
+        "is_managed": is_managed,
+        "is_apt_active": is_apt_active,
+        "apt_installed": bool(apt_info["installed"]),
+        "apt_version": str(apt_info["version"]),
+    }

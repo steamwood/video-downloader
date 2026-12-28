@@ -19,9 +19,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from vd_common import CONFIG_DIR, RUNTIME_DIR, detect_site, runtime_dir, web_host, write_private
+from vd_common import BIN_DIR, CONFIG_DIR, RUNTIME_DIR, detect_site, runtime_dir, web_host, write_private, ytdlp_runtime_info
 
-APP_VERSION = "v1.6.1"
+APP_VERSION = "v1.6.2"
 INSTANCE_FILE = RUNTIME_DIR / "vd_gui_instance.json"
 LAUNCHER_BIN = Path("/usr/bin/video-downloader")
 FALLBACK_SCRIPT = Path(__file__).resolve().parent / "video_downloader.py"
@@ -131,11 +131,14 @@ def launch_minimal_gui(job_path: Path) -> int:
         cmd = [str(LAUNCHER_BIN), "--gui-job", str(job_path)]
     else:
         cmd = [sys.executable, str(FALLBACK_SCRIPT), "--gui-job", str(job_path)]
+    child_env = os.environ.copy()
+    child_env["PATH"] = f"{BIN_DIR}{os.pathsep}{child_env.get('PATH', '')}"
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=child_env,
         start_new_session=True,
     )
     return proc.pid
@@ -221,7 +224,15 @@ def main() -> int:
             continue
         action = msg.get("action")
         if action == "ping":
-            send_message({"ok": True, "version": APP_VERSION, "host": "linux", "guiReady": gui_ready()})
+            yt_info = ytdlp_runtime_info()
+            send_message({
+                "ok": True,
+                "version": APP_VERSION,
+                "host": "linux",
+                "guiReady": gui_ready(),
+                "ytdlpPath": yt_info["active_path"],
+                "ytdlpManaged": yt_info["is_managed"],
+            })
             continue
 
         if action == "download":
