@@ -3,7 +3,7 @@ set -euxo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl python3 python3-tk xvfb ffmpeg aria2 yt-dlp equivs
+apt-get install -y --no-install-recommends ca-certificates curl python3 python3-tk xvfb xauth ffmpeg aria2 yt-dlp equivs
 
 echo "=== [1] Verify apt yt-dlp is installed ==="
 dpkg-query -W -f='${Status}\t${Version}\n' yt-dlp
