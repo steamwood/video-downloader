@@ -15,6 +15,7 @@ Feature parity with Windows v1.5.0:
 
 import argparse
 import datetime
+import errno
 import fcntl
 import json
 import os
@@ -207,6 +208,36 @@ def default_state() -> Dict[str, Any]:
     }
 
 
+def migrate_legacy_local_conf(conf_path: Path) -> bool:
+    """Replace legacy --restrict-filenames (which turns CJK titles into '_') with --windows-filenames."""
+    if not conf_path.is_file():
+        return False
+    try:
+        raw = conf_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    lines = raw.splitlines()
+    changed = False
+    has_trim = any(ln.strip().startswith("--trim-filenames") for ln in lines)
+    new_lines: List[str] = []
+    for ln in lines:
+        if ln.strip() == "--restrict-filenames":
+            new_lines.append("--windows-filenames")
+            if not has_trim:
+                new_lines.append("--trim-filenames 200")
+                has_trim = True
+            changed = True
+        else:
+            new_lines.append(ln)
+    if changed:
+        try:
+            conf_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def load_state() -> Dict[str, Any]:
     CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     BIN_DIR.mkdir(parents=True, exist_ok=True)
@@ -215,9 +246,11 @@ def load_state() -> Dict[str, Any]:
             shutil.copy2(SYSTEM_CONF, LOCAL_CONF)
         else:
             LOCAL_CONF.write_text(
-                '-o "%(title)s [%(id)s].%(ext)s"\n--restrict-filenames\n--merge-output-format mp4\n--embed-metadata\n--embed-thumbnail\n',
+                '-o "%(title)s [%(id)s].%(ext)s"\n--windows-filenames\n--trim-filenames 200\n--merge-output-format mp4\n--embed-metadata\n--embed-thumbnail\n',
                 encoding="utf-8",
             )
+    else:
+        migrate_legacy_local_conf(LOCAL_CONF)
     st = default_state()
     if STATE_FILE.exists():
         try:
@@ -333,12 +366,275 @@ def get_effective_download_dir(site: str, state: Dict[str, Any], url: str = "", 
     return out
 
 
+def _sanitize_proxy_url(cand: str) -> str:
+    s = (cand or "").strip().strip("'\"")
+    if not s or any(c.isspace() or c in "\"'`" or ord(c) < 32 or ord(c) == 127 for c in s):
+        return ""
+    if not re.match(r"^(?:https?|socks[45]h?)://", s, re.I):
+        return ""
+    return s
+
+
+def _detect_gnome_proxy() -> str:
+    gs = shutil.which("gsettings")
+    if not gs:
+        return ""
+    try:
+        rc, mode = run_capture([gs, "get", "org.gnome.system.proxy", "mode"], 2)
+        if rc != 0 or mode.strip().strip("'\"") != "manual":
+            return ""
+        for sub, scheme in (("https", "http"), ("http", "http"), ("socks", "socks5")):
+            rc_h, host = run_capture([gs, "get", f"org.gnome.system.proxy.{sub}", "host"], 2)
+            rc_p, port = run_capture([gs, "get", f"org.gnome.system.proxy.{sub}", "port"], 2)
+            if rc_h == 0 and rc_p == 0:
+                h = host.strip().strip("'\"")
+                p = port.strip().strip("'\"")
+                if h and p.isdigit() and int(p) > 0:
+                    cand = _sanitize_proxy_url(f"{scheme}://{h}:{p}")
+                    if cand:
+                        return cand
+    except Exception:
+        pass
+    return ""
+
+
+def _detect_kde_proxy() -> str:
+    kread = shutil.which("kreadconfig6") or shutil.which("kreadconfig5")
+    if not kread:
+        return ""
+    try:
+        rc, ptype = run_capture([kread, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"], 2)
+        if rc != 0 or ptype.strip() != "1":
+            return ""
+        for key, default_scheme in (("httpsProxy", "http"), ("httpProxy", "http"), ("socksProxy", "socks5")):
+            rc_v, val = run_capture([kread, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key], 2)
+            if rc_v == 0 and val.strip():
+                parts = val.strip().split()
+                raw = parts[0]
+                if len(parts) >= 2 and parts[1].isdigit() and ":" not in raw.split("://")[-1]:
+                    raw = f"{raw}:{parts[1]}"
+                if "://" not in raw:
+                    raw = f"{default_scheme}://{raw}"
+                cand = _sanitize_proxy_url(raw)
+                if cand:
+                    return cand
+    except Exception:
+        pass
+    return ""
+
+
 def get_system_proxy() -> str:
     for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
         val = os.environ.get(var, "").strip()
         if val:
-            return val
+            if "://" not in val:
+                val = f"http://{val}"
+            safe = _sanitize_proxy_url(val)
+            if safe:
+                return safe
+    gnome_p = _detect_gnome_proxy()
+    if gnome_p:
+        return gnome_p
+    kde_p = _detect_kde_proxy()
+    if kde_p:
+        return kde_p
     return ""
+
+
+def get_effective_proxy(state: Dict[str, Any]) -> str:
+    manual = (state.get("Proxy") or "").strip() if state else ""
+    if manual:
+        return manual
+    return get_system_proxy()
+
+
+def is_youtube_radio_mix_url(url: str) -> bool:
+    return bool(re.search(r"youtube\.com/watch\?(?:[^#]*&)?v=[A-Za-z0-9_-]+", url, re.I) and re.search(r"[?&]list=RD", url, re.I))
+
+
+def _is_protected_migrate_dir(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    protected = {
+        Path("/"),
+        Path.home().resolve(),
+        CONFIG_DIR.resolve(),
+        DATA_DIR.resolve(),
+        BIN_DIR.resolve(),
+        Path("/usr"),
+        Path("/etc"),
+        Path("/tmp"),
+        Path("/var"),
+    }
+    return resolved in protected
+
+
+def _unique_dest_path(dest: Path) -> Tuple[Path, bool]:
+    if not dest.exists():
+        return dest, False
+    stem = dest.stem
+    suffix = dest.suffix
+    parent = dest.parent
+    for idx in range(1, 10000):
+        cand = parent / f"{stem} (migrated_{idx}){suffix}"
+        if not cand.exists():
+            return cand, True
+    raise OSError(f"无法为冲突文件生成新名称: {dest}")
+
+
+def _move_file_safe(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    # Cross-filesystem safe move: copy to same-dir temp -> verify size -> atomic replace -> unlink source
+    expected_size = src.stat().st_size
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".vd_mig_", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        shutil.copy2(src, tmp_path)
+        if tmp_path.stat().st_size != expected_size:
+            raise OSError("跨分区复制后文件大小不一致")
+        os.replace(tmp_path, dst)
+        tmp_path = None
+        src.unlink()
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def scan_migratable_files(old_dir: Path, new_dir: Path) -> Tuple[List[Tuple[Path, Path]], int]:
+    """Collect (src_file, relative_path) pairs under old_dir, safely skipping new_dir if nested."""
+    old_res = old_dir.resolve()
+    new_res = new_dir.resolve()
+    items: List[Tuple[Path, Path]] = []
+    total_bytes = 0
+    for root, dirs, files in os.walk(old_res, topdown=True, followlinks=False):
+        root_p = Path(root)
+        # Never walk into new_dir when new_dir is nested inside old_dir
+        kept_dirs = []
+        for d in dirs:
+            dp = root_p / d
+            if dp.is_symlink():
+                continue
+            try:
+                if dp.resolve() == new_res:
+                    continue
+            except OSError:
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for fn in files:
+            fp = root_p / fn
+            if fp.is_symlink():
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            items.append((fp, fp.relative_to(old_res)))
+            total_bytes += st.st_size
+    return items, total_bytes
+
+
+def migrate_downloaded_files(old_dir: Path, new_dir: Path) -> Dict[str, int]:
+    """Recursively move files from old_dir to new_dir without overwriting existing targets."""
+    new_dir.mkdir(parents=True, exist_ok=True)
+    old_res = old_dir.resolve()
+    new_res = new_dir.resolve()
+    items, _ = scan_migratable_files(old_res, new_res)
+    moved = 0
+    renamed = 0
+    failed = 0
+    for src, rel in items:
+        try:
+            dst, was_renamed = _unique_dest_path(new_res / rel)
+            _move_file_safe(src, dst)
+            moved += 1
+            if was_renamed:
+                renamed += 1
+        except OSError as exc:
+            failed += 1
+            cprint(f"  [跳过] 无法移动 {rel}: {exc}", C.YELLOW)
+    # Remove only newly emptied subdirectories under old_dir (never remove new_dir or non-empty dirs)
+    for root, dirs, files in os.walk(old_res, topdown=False, followlinks=False):
+        rp = Path(root)
+        if rp == old_res or rp == new_res:
+            continue
+        try:
+            if new_res.is_relative_to(rp):
+                continue
+        except AttributeError:
+            if str(new_res).startswith(str(rp) + os.sep):
+                continue
+        try:
+            if not any(rp.iterdir()):
+                rp.rmdir()
+        except OSError:
+            pass
+    return {"moved": moved, "renamed": renamed, "failed": failed}
+
+
+def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bool = True) -> bool:
+    nd = (new_dir_raw or "").strip().strip("'\"")
+    if not nd:
+        return False
+    old_dir = Path(state.get("DownloadDir") or default_download_dir()).expanduser()
+    new_dir = Path(nd).expanduser()
+    try:
+        old_res = old_dir.resolve()
+        new_res = new_dir.resolve()
+    except OSError as exc:
+        cprint(f"[失败] 下载目录路径无效: {exc}", C.RED)
+        return False
+    if old_res == new_res:
+        cprint("[提示] 新目录与当前下载目录相同，无需更改。", C.YELLOW)
+        return False
+
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        cprint(f"[失败] 无法创建目标目录 {new_dir}: {exc}", C.RED)
+        return False
+
+    state["DownloadDir"] = str(new_dir)
+    save_state(state)
+    cprint(f"[完成] 已更新下载目录为: {new_dir}", C.GREEN)
+
+    if not old_dir.is_dir():
+        return True
+    if _is_protected_migrate_dir(old_dir):
+        cprint(f"[安全提示] 原目录 {old_dir} 属于系统/主目录/配置目录，已跳过自动批量迁移文件。", C.YELLOW)
+        return True
+
+    items, total_bytes = scan_migratable_files(old_dir, new_dir)
+    if not items:
+        return True
+
+    do_move = True
+    if interactive:
+        do_move = read_yes_no(
+            f"检测到原目录 ({old_dir}) 中已有 {len(items)} 个文件（共 {format_size(total_bytes)}），是否同步移动到新目录？",
+            default_yes=True,
+        )
+    if not do_move:
+        cprint("已保留原目录文件不移动。", C.GRAY)
+        return True
+
+    cprint(f"正在同步移动 {len(items)} 个文件到 {new_dir}（自动合并平台子目录、绝不覆盖同名文件）...", C.CYAN)
+    res = migrate_downloaded_files(old_dir, new_dir)
+    note = f"（其中 {res['renamed']} 个重名已自动加后缀防覆盖）" if res["renamed"] else ""
+    if res["failed"] == 0:
+        cprint(f"[迁移完成] 已成功移动 {res['moved']} 个文件{note}！", C.GREEN)
+    else:
+        cprint(f"[部分完成] 已移动 {res['moved']} 个文件{note}，{res['failed']} 个失败（未移动文件仍安全保留在原目录）。", C.YELLOW)
+    return True
 
 
 def get_clipboard_text() -> str:
@@ -622,7 +918,7 @@ def install_or_update_ytdlp(state: Dict[str, Any], label: str = "更新") -> boo
     Never invokes `yt-dlp -U` and never touches /usr/bin/yt-dlp. Any download, checksum, or
     smoke-test failure cleans up the temp file and leaves any existing managed binary intact.
     """
-    proxy = state.get("Proxy", "").strip()
+    proxy = get_effective_proxy(state)
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     target = BIN_DIR / "yt-dlp"
 
@@ -827,7 +1123,7 @@ def install_or_update_deno(state: Dict[str, Any], label: str = "安装") -> bool
     with tempfile.NamedTemporaryFile(dir=BIN_DIR, suffix=".zip", delete=False) as f:
         tmp_zip = Path(f.name)
     url = f"https://github.com/denoland/deno/releases/latest/download/{asset}"
-    if not download_file_curl(url, tmp_zip, state.get("Proxy", "")):
+    if not download_file_curl(url, tmp_zip, get_effective_proxy(state)):
         tmp_zip.unlink(missing_ok=True)
         cprint("[提示] Deno 下载失败（稍后可在 [U] 中重试）。", C.YELLOW)
         return False
@@ -910,8 +1206,8 @@ def show_failure_hint(site: str, state: Dict[str, Any]) -> None:
         cprint("提示：B站若报 unable to extract play info / 412，常见原因：", C.YELLOW)
         cprint("  1) 未登录 Cookie 或 Cookie 已失效 -> 按 [K] 导入最新 bilibili_cookies.txt 或开启浏览器直读；", C.GRAY)
         cprint("  2) 开了海外全局代理把 B 站流量代理出去了 -> 建议将 bilibili.com 设为直连，或检查代理设置 [P]。", C.GRAY)
-    elif site == "YouTube" and not state.get("Proxy") and not get_system_proxy():
-        cprint("提示：YouTube 网络超时可按 [P] 配置本地代理（如 http://127.0.0.1:7890）。", C.YELLOW)
+    elif not get_effective_proxy(state) and site != "Bilibili":
+        cprint("提示：访问 YouTube / 海外站若遇连接重置 (Connection reset by peer) 或超时，请按 [P] 配置本地代理（如 Clash http://127.0.0.1:7890 / 7897 或 v2rayN http://127.0.0.1:10809）。", C.YELLOW)
 
 
 # ============================================================================
@@ -1005,7 +1301,7 @@ def yt_cookie_status(state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def start_background_maintenance(state: Dict[str, Any], skip_ytdlp: bool = False, force_all: bool = False) -> None:
-    proxy = state.get("Proxy", "")
+    proxy = get_effective_proxy(state)
     bili_cf = resolve_cookie_file("Bilibili") if state.get("CookieMode") == "file" else None
     updates = force_all or state.get("AutoUpdate", True)
     cfg = {
@@ -1445,8 +1741,10 @@ def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", overrid
         "-P", str(out_dir),
     ]
     manual_proxy = state.get("Proxy", "").strip()
-    if manual_proxy:
-        args += ["--proxy", manual_proxy]
+    sys_proxy = "" if manual_proxy else get_system_proxy()
+    eff_proxy = manual_proxy or sys_proxy
+    if eff_proxy:
+        args += ["--proxy", eff_proxy]
 
     aria2_exe = find_tool("aria2c")
     aria2_active = False
@@ -1454,7 +1752,6 @@ def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", overrid
     if site == "YouTube":
         aria2_note = "yt-dlp 原生 10M 分块（YouTube 自动规避 aria2c 限速）"
     elif state.get("UseAria2", True) and aria2_exe:
-        eff_proxy = manual_proxy or get_system_proxy()
         if eff_proxy.lower().startswith("socks"):
             aria2_note = "yt-dlp 原生 10M 分块（SOCKS 代理自动回退）"
         elif eff_proxy and any(c.isspace() or c in "\"'`" or ord(c) < 32 or ord(c) == 127 for c in eff_proxy):
@@ -1462,8 +1759,8 @@ def build_ytdlp_context(site: str, state: Dict[str, Any], url: str = "", overrid
         else:
             conn = aria2_conn if aria2_conn > 0 else (4 if site == "Bilibili" else 8)
             a_opts = f"-x {conn} -s {conn} -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
-            if not manual_proxy and eff_proxy:
-                a_opts += f" --all-proxy={eff_proxy}"
+            if not manual_proxy and sys_proxy:
+                a_opts += f" --all-proxy={sys_proxy}"
             args += ["--downloader", "http:aria2c", "--downloader", "https:aria2c", "--downloader-args", f"aria2c:{a_opts}"]
             aria2_active = True
             aria2_note = f"aria2c 多线程加速 ({conn} 线程) + 10M 分块"
@@ -2300,6 +2597,9 @@ def invoke_download(url: str, state: Dict[str, Any]) -> int:
             else:
                 rec_file = work_dir / "rec.txt"
                 dl = list(ctx["args"])
+                if mode in ("1", "3", "4", "6") and is_youtube_radio_mix_url(url):
+                    cprint("[提示] 检测到 YouTube 自动混音电台链接 (list=RD...)，已自动仅下载当前单视频（如需整张列表请选 [2] 可视化工作台）。", C.CYAN)
+                    dl += ["--no-playlist"]
                 if mode == "3":
                     dl += ["-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"]
                 elif mode == "4":
@@ -2414,7 +2714,7 @@ def show_header(state: Dict[str, Any]) -> None:
     cprint(f"  B站账号  : {ENV.bili_account.get('summary', '')}", ENV.bili_account.get("color", C.GRAY))
     cprint(f"  YouTube  : {ENV.yt_cookie.get('summary', '')}", ENV.yt_cookie.get("color", C.GRAY))
     sys_p = get_system_proxy()
-    p_line = "手动代理（已设置）" if state.get("Proxy") else ("跟随环境代理" if sys_p else "直连（需要可按 P 设置）")
+    p_line = "手动代理（已设置）" if state.get("Proxy") else ("跟随桌面/环境代理" if sys_p else "直连（访问 YouTube/海外站请按 P 设置代理）")
     cprint(f"  代理设置 : {p_line}", C.YELLOW if state.get("Proxy") else C.GRAY)
     cprint(f"  核心版本 : yt-dlp {ENV.version_status}  |  后台自动更新: {'已开' if state.get('AutoUpdate') else '已关'}", C.GRAY)
     dn_s = f"Deno {ENV.deno_ver}" if ENV.deno_ver else "Deno 未装"
@@ -2467,8 +2767,7 @@ def show_settings_menu(state: Dict[str, Any]) -> None:
         elif c == "4":
             nd = input("输入新下载目录（留空取消）: ").strip()
             if nd:
-                state["DownloadDir"] = str(Path(nd).expanduser())
-                save_state(state)
+                change_download_dir(state, nd, interactive=True)
         else:
             return
 
@@ -3032,8 +3331,8 @@ def main() -> int:
         elif low == "d":
             nd = input(f"当前目录: {state['DownloadDir']}\n输入新目录（留空取消）: ").strip()
             if nd:
-                state["DownloadDir"] = str(Path(nd).expanduser())
-                save_state(state)
+                change_download_dir(state, nd, interactive=True)
+                time.sleep(0.8)
         elif low == "p":
             np = input(f"当前代理: {'已设置' if state.get('Proxy') else '跟随系统'}\n输入代理（如 http://127.0.0.1:7890，clear 清除）: ").strip()
             if np.lower() in ("clear", "off"):

@@ -4582,6 +4582,10 @@ function Invoke-Download([string]$url, $state) {
             try {
                 $dl = [System.Collections.Generic.List[string]]::new()
                 $dl.AddRange($ctx.BaseArgs)
+                if ($mode -in @('1','3','4','6') -and $url -match '(?i)youtube\.com/watch\?(?:[^#]*&)?v=[A-Za-z0-9_-]+' -and $url -match '(?i)[?&]list=RD') {
+                    Write-Host "[提示] 检测到 YouTube 自动混音电台链接 (list=RD...)，已自动仅下载当前单视频（如需整张列表请选 [2] 可视化工作台）。" -ForegroundColor DarkCyan
+                    $dl.Add('--no-playlist')
+                }
                 switch ($mode) {
                     '1' { }
                     '3' { $dl.AddRange([string[]]@('-f', 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b')) }
@@ -6021,6 +6025,197 @@ function Show-BeginnerGuide($state) {
     }
 }
 
+function Test-IsProtectedMigrateDir([string]$dirPath) {
+    try {
+        $full = [System.IO.Path]::GetFullPath($dirPath).TrimEnd('\', '/')
+        $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+        if ($full -ieq $root) { return $true }
+        $protected = @(
+            [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/'),
+            [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/'),
+            [System.IO.Path]::GetFullPath([Environment]::GetFolderPath('Desktop')).TrimEnd('\', '/'),
+            [System.IO.Path]::GetFullPath([Environment]::GetFolderPath('MyDocuments')).TrimEnd('\', '/'),
+            [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\', '/')
+        )
+        foreach ($p in $protected) {
+            if ($p -and $full -ieq $p) { return $true }
+        }
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+function Get-MigratableDownloadFiles([string]$oldDir, [string]$newDir) {
+    $oldFull = [System.IO.Path]::GetFullPath($oldDir).TrimEnd('\')
+    $newFull = [System.IO.Path]::GetFullPath($newDir).TrimEnd('\')
+    $newPrefix = "$newFull\"
+    $items = [System.Collections.Generic.List[object]]::new()
+    [long]$totalBytes = 0
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($oldFull)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        try {
+            $di = [System.IO.DirectoryInfo]::new($cur)
+            if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -and $cur -ine $oldFull) { continue }
+            foreach ($sub in $di.GetDirectories()) {
+                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $sf = [System.IO.Path]::GetFullPath($sub.FullName).TrimEnd('\')
+                if ($sf -ieq $newFull) { continue }
+                $stack.Push($sf)
+            }
+            foreach ($fi in $di.GetFiles()) {
+                if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $ff = [System.IO.Path]::GetFullPath($fi.FullName)
+                if ($ff.StartsWith($newPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                $rel = $ff.Substring($oldFull.Length + 1)
+                $items.Add([PSCustomObject]@{ FullPath = $ff; RelPath = $rel; Length = [long]$fi.Length })
+                $totalBytes += [long]$fi.Length
+            }
+        } catch {}
+    }
+    return [PSCustomObject]@{ Items = $items; TotalBytes = $totalBytes }
+}
+
+function Get-NonCollidingPath([string]$destPath) {
+    if (-not (Test-Path -LiteralPath $destPath)) {
+        return [PSCustomObject]@{ Path = $destPath; Renamed = $false }
+    }
+    $parent = Split-Path -Parent $destPath
+    $stem   = [System.IO.Path]::GetFileNameWithoutExtension($destPath)
+    $ext    = [System.IO.Path]::GetExtension($destPath)
+    for ($i = 1; $i -lt 10000; $i++) {
+        $cand = Join-Path $parent "$stem (migrated_$i)$ext"
+        if (-not (Test-Path -LiteralPath $cand)) {
+            return [PSCustomObject]@{ Path = $cand; Renamed = $true }
+        }
+    }
+    throw "无法为重名文件生成新路径: $destPath"
+}
+
+function Move-FileSafeCrossVolume([string]$srcPath, [string]$dstPath) {
+    $dstParent = Split-Path -Parent $dstPath
+    if (-not (Test-Path -LiteralPath $dstParent)) {
+        [void](New-Item -ItemType Directory -Path $dstParent -Force)
+    }
+    $srcRoot = [System.IO.Path]::GetPathRoot($srcPath)
+    $dstRoot = [System.IO.Path]::GetPathRoot($dstPath)
+    if ($srcRoot -ieq $dstRoot) {
+        [System.IO.File]::Move($srcPath, $dstPath)
+        return
+    }
+    $expectedLen = ([System.IO.FileInfo]::new($srcPath)).Length
+    $tmpPath = Join-Path $dstParent ("_vd_mig_{0}_{1}.tmp" -f $PID, [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        [System.IO.File]::Copy($srcPath, $tmpPath, $true)
+        if (([System.IO.FileInfo]::new($tmpPath)).Length -ne $expectedLen) {
+            throw "跨盘复制后文件大小不一致"
+        }
+        [System.IO.File]::Move($tmpPath, $dstPath)
+        $tmpPath = ''
+        [System.IO.File]::Delete($srcPath)
+    } finally {
+        if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Move-DownloadedFilesToNewDir([string]$oldDir, [string]$newDir) {
+    if (-not (Test-Path -LiteralPath $newDir)) {
+        [void](New-Item -ItemType Directory -Path $newDir -Force)
+    }
+    $oldFull = [System.IO.Path]::GetFullPath($oldDir).TrimEnd('\')
+    $newFull = [System.IO.Path]::GetFullPath($newDir).TrimEnd('\')
+    $scan = Get-MigratableDownloadFiles $oldFull $newFull
+    $moved = 0; $renamed = 0; $failed = 0
+
+    foreach ($it in $scan.Items) {
+        try {
+            $dstInfo = Get-NonCollidingPath (Join-Path $newFull $it.RelPath)
+            Move-FileSafeCrossVolume -srcPath $it.FullPath -dstPath $dstInfo.Path
+            $moved++
+            if ($dstInfo.Renamed) { $renamed++ }
+        } catch {
+            $failed++
+            Write-Host "  [跳过] 无法移动 $($it.RelPath)：$($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
+    # Prune only newly emptied subdirectories under oldDir (never touch newDir or non-empty dirs)
+    try {
+        $subDirs = @(Get-ChildItem -LiteralPath $oldFull -Directory -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object { $_.FullName.Length } -Descending)
+        foreach ($sd in $subDirs) {
+            $sf = [System.IO.Path]::GetFullPath($sd.FullName).TrimEnd('\')
+            if ($sf -ieq $newFull -or $newFull.StartsWith("$sf\", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $rem = @(Get-ChildItem -LiteralPath $sf -Force -ErrorAction SilentlyContinue)
+            if ($rem.Count -eq 0) {
+                Remove-Item -LiteralPath $sf -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+
+    return [PSCustomObject]@{ Moved = $moved; Renamed = $renamed; Failed = $failed }
+}
+
+function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$Interactive = $true) {
+    $nd = ([string]$newDirRaw).Trim().Trim('"')
+    if ([string]::IsNullOrWhiteSpace($nd)) { return $false }
+    $oldDir = [string]$state.DownloadDir
+    try {
+        $oldFull = [System.IO.Path]::GetFullPath($oldDir).TrimEnd('\')
+        $newFull = [System.IO.Path]::GetFullPath($nd).TrimEnd('\')
+    } catch {
+        Write-Host "[失败] 目录路径无效：$($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+    if ($oldFull -ieq $newFull) {
+        Write-Host "[提示] 新目录与当前下载目录相同，无需更改。" -ForegroundColor Yellow
+        return $false
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $newFull)) { [void](New-Item -ItemType Directory -Path $newFull -Force) }
+    } catch {
+        Write-Host "[失败] 无法创建目标目录 $newFull：$($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+
+    $state.DownloadDir = $newFull
+    Save-LauncherState $state
+    Write-Host "[完成] 已更新下载目录为: $newFull" -ForegroundColor Green
+
+    if (-not (Test-Path -LiteralPath $oldFull -PathType Container)) { return $true }
+    if (Test-IsProtectedMigrateDir $oldFull) {
+        Write-Host "[安全提示] 原目录 $oldFull 属于程序目录/系统目录/用户根目录，已跳过自动批量迁移文件。" -ForegroundColor Yellow
+        return $true
+    }
+
+    $scan = Get-MigratableDownloadFiles $oldFull $newFull
+    if ($scan.Items.Count -eq 0) { return $true }
+
+    $doMove = $true
+    if ($Interactive) {
+        $szText = Format-FileSize $scan.TotalBytes
+        $doMove = Read-YesNoPrompt "检测到原目录 ($oldFull) 中已有 $($scan.Items.Count) 个文件（共 $szText），是否同步移动到新目录？" $true
+    }
+    if (-not $doMove) {
+        Write-Host "已保留原目录文件不移动。" -ForegroundColor Gray
+        return $true
+    }
+
+    Write-Host "正在同步移动 $($scan.Items.Count) 个文件到 $newFull（自动合并平台子目录、绝不覆盖同名文件）..." -ForegroundColor Cyan
+    $res = Move-DownloadedFilesToNewDir -oldDir $oldFull -newDir $newFull
+    $rNote = if ($res.Renamed -gt 0) { "（其中 $($res.Renamed) 个重名已自动加后缀防覆盖）" } else { '' }
+    if ($res.Failed -eq 0) {
+        Write-Host "[迁移完成] 已成功移动 $($res.Moved) 个文件$rNote！" -ForegroundColor Green
+    } else {
+        Write-Host "[部分完成] 已移动 $($res.Moved) 个文件$rNote，$($res.Failed) 个失败（未移动文件仍安全保留在原目录）。" -ForegroundColor Yellow
+    }
+    return $true
+}
+
 function Show-StorageSettings($state) {
     while ($true) {
         Write-Host ""
@@ -6058,8 +6253,7 @@ function Show-StorageSettings($state) {
             '4' {
                 $newDir = (Read-Host "输入新的下载根目录（留空取消）").Trim().Trim('"')
                 if (-not [string]::IsNullOrWhiteSpace($newDir)) {
-                    $state.DownloadDir = $newDir; Save-LauncherState $state
-                    Write-Host "已更新下载根目录为: $newDir" -ForegroundColor Green
+                    [void](Set-DownloadDirectoryWithMigration -state $state -newDirRaw $newDir -Interactive $true)
                 }
             }
             '0' { return }
@@ -6457,9 +6651,8 @@ try {
                 Write-Host "`n当前下载目录: $($state.DownloadDir)" -ForegroundColor Cyan
                 $newDir = (Read-Host "输入新的下载目录（留空取消）").Trim().Trim('"')
                 if (-not [string]::IsNullOrWhiteSpace($newDir)) {
-                    $state.DownloadDir = $newDir; Save-LauncherState $state
-                    Write-Host "已更新下载目录为: $newDir" -ForegroundColor Green
-                    Start-Sleep -Milliseconds 700
+                    [void](Set-DownloadDirectoryWithMigration -state $state -newDirRaw $newDir -Interactive $true)
+                    Start-Sleep -Milliseconds 900
                 }
                 continue
             }
