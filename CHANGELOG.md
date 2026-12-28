@@ -6,9 +6,18 @@
 > - **仅主启动器快速回滚**：通过 `[U] -> [6]` 在线升级主启动器时，旧版会自动备份为同目录的 `downloader.ps1.bak`，可在 `[U] -> [7]` 还原（**注意**：`U -> 6 / 7` 仅覆盖或还原 `downloader.ps1`，不会同步更新/回滚宿主、WPF 窗口与浏览器扩展）。
 > - **完整升级或回滚（`v1.6.x` 推荐方式）**：
 >   - **Windows**：先退出当前任务与 WPF 窗口，从 [Releases 页面](https://github.com/steamwood/video-downloader/releases) 下载对应版本的 `yt-dlp-video-downloader-*.zip` 整包覆盖程序目录（保留你的 `launcher.json`、`yt-dlp.conf`、Cookie 与下载目录），按 **`B -> 1`** 重新编译并注册原生宿主，然后在浏览器中重载扩展。
->   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；降级回旧版只需执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.0_all.deb`（个人配置 `~/.config/video-downloader/` 与已下载视频均保留不受影响）。
+>   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；降级回旧版只需执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.1_all.deb`（个人配置 `~/.config/video-downloader/`、用户级独立内核与已下载视频均保留不受影响）。
 
 ---
+
+## [v1.6.2] - 2026-12-28
+- **修复 Debian/Ubuntu 已装 `apt` 版 `yt-dlp` 时内核更新失败问题（无损独立可更新内核架构）**：
+  - **独立内核固定优先，不被 `/usr/bin/yt-dlp` 抢占**：在 `linux/vd_common.py` 中统一 `BIN_DIR`（`~/.local/share/video-downloader/bin/yt-dlp`）固定路径解析，CLI、GUI（`--gui-job`）与 `native_host.py`（含 `ping` 返回 `ytdlpPath`/`ytdlpManaged`）共用同一入口；即便系统已通过 `apt` 安装 `/usr/bin/yt-dlp` 且 `/usr/bin` 在 `PATH` 中排在前面，下载器仍固定优先调用应用专有独立内核，绝不调用 `yt-dlp -U` 触发 apt 禁止自更新错误。
+  - **官方上游资产 + `SHA2-256SUMS` 校验 + 原子替换 + 失败回滚**：`install_or_update_ytdlp` 锁定同一 Release Tag 下载官方 `SHA2-256SUMS` 清单，按架构依次尝试 `yt-dlp_linux`/`yt-dlp_linux_aarch64` 并支持回退官方通用独立脚本 `yt-dlp`（兼容 `/tmp` 挂载 `noexec` 或旧 glibc 环境），强制通过 SHA-256 哈希校验与 `--version` 试运行后才以 `os.replace` 原子替换；网络中断、校验不匹配或试运行失败均自动清理临时文件并完整保留原有独立内核。
+  - **自动识别系统 `apt` 版并部署独立内核**：启动自检（及浏览器伴侣 `--gui-job` 首次任务）检测到当前仅存在通过 `dpkg`/`apt` 管理的 `yt-dlp` 且开启自动更新时，自动无损部署用户目录独立内核（不改动系统包、不需要 `sudo`）；关闭自动更新时尊重用户设置并在主界面/`--check`/`[U]` 菜单清晰标注当前来源。
+  - **可选且受保护的 `apt` 版移除向导（默认无需移除）**：仅当检测到系统已装 `apt` 版 `yt-dlp` 时，在 `[U] 更新管理` 中提供 `[4]` 可选项——强制先部署独立内核，再执行无 `sudo` 只读模拟 `apt-get -s remove yt-dlp` 检查反依赖；若存在任何其他依赖包将直接阻止移除，绝不使用 `autoremove`、绝不绕过 `dpkg` 删除系统文件、绝不静默调用 `sudo`；无 `sudo` 权限用户直接给出温和提示并继续使用独立内核。
+- **Linux / Windows 全套同步打包与降级渠道**：
+  - 同步生成 `yt-dlp-video-downloader-v1.6.2.zip`、`video-downloader_1.6.2_all.deb`、双端扩展（版本号 `1.6.2`，保持正式扩展 ID 不变）与 `SHA256SUMS.txt`；Linux 支持通过 `sudo apt install --allow-downgrades ./video-downloader_1.6.1_all.deb` 无损降级回 `v1.6.1`。
 
 ## [v1.6.1] - 2026-12-27
 - **Windows 字幕压制安全与输出保护**：

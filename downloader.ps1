@@ -6,13 +6,13 @@ $ErrorActionPreference = 'Continue'
 # ============================================================================
 if (-not [Console]::IsOutputRedirected) {
     try { & chcp.com 65001 > $null 2>&1 } catch {}
-    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.6.1 (B站 / YouTube / 全站)' } catch {}
+    try { $Host.UI.RawUI.WindowTitle = 'yt-dlp 视频下载器 v1.6.2 (B站 / YouTube / 全站)' } catch {}
 }
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 
-$AppVersion         = 'v1.6.1'
+$AppVersion         = 'v1.6.2'
 $AppRepo            = 'steamwood/video-downloader'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'

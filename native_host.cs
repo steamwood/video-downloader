@@ -91,7 +91,7 @@ namespace VideoDownloaderNativeHost
 
     internal sealed class Program
     {
-        private const string AppVersion = "v1.6.1";
+        private const string AppVersion = "v1.6.2";
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
 

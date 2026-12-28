@@ -5,7 +5,7 @@
 
 ---
 
-> **最新正式版 `v1.6.1`**　已同步更新 Windows 便携包与 Linux `.deb` 安装包，完整变更与升级/回滚指引见 [CHANGELOG.md](./CHANGELOG.md)（工程复验记录见 [AUDIT.md](./AUDIT.md)）。请仅处理自制或获授权的内容，并遵守站点访问限制。
+> **最新正式版 `v1.6.2`**　已同步更新 Windows 便携包与 Linux `.deb` 安装包（修复 Debian/Ubuntu 已装 `apt` 版 `yt-dlp` 时的独立内核更新与路径优先问题），完整变更与升级/回滚指引见 [CHANGELOG.md](./CHANGELOG.md)（工程复验记录见 [AUDIT.md](./AUDIT.md)）。请仅处理自制或获授权的内容，并遵守站点访问限制。
 
 ## 目录导航
 
@@ -98,7 +98,7 @@
 - 首次部署会下载四组组件。归档与加速菜单 S 中可切换 aria2c，默认通用直链最多 8 路，B 站最多 4 路，YouTube 用原生分块。实际连接数由文件大小、代理和服务器决定。A 只切换 yt-dlp 自动更新，其他组件仍会定期检测。
 - 直链可能缺少编码信息。工作台的「保留视频内嵌音轨（如有）」会保留混合流原声，取消音轨选择仍可下载无声画面。同名字幕成片会停止覆盖，请先改名或移走已有文件。
 - 关闭下载窗口后，在启动器选 B → 6 撤销指向本目录的浏览器关联，再从浏览器移除扩展，退出启动器。先移走要保留的下载、配置和账号文件，再移除快捷方式及便携目录。默认 Downloads 就在程序目录内。移动安装位置后用 B → 1 重新关联。
-- **升级与回滚提醒**：跨版本更新（如 `v1.6.0 → v1.6.1`）请整包替换程序文件（保留你的配置、Cookie 与下载目录），随后按 `B → 1` 重新编译注册宿主并重载浏览器扩展。`U → 6` 和 `U → 7` 仅处理主启动器 `downloader.ps1`，不会同步更新或回滚扩展、宿主与 WPF 窗口。
+- **升级与回滚提醒**：跨版本更新（如 `v1.6.1 → v1.6.2`）请整包替换程序文件（保留你的配置、Cookie 与下载目录），随后按 `B → 1` 重新编译注册宿主并重载浏览器扩展。`U → 6` 和 `U → 7` 仅处理主启动器 `downloader.ps1`，不会同步更新或回滚扩展、宿主与 WPF 窗口。
 
 ## 四、解锁 B 站 1080P60 / 4K / 大会员画质
 
@@ -166,14 +166,14 @@ B 站不登录账号通常会被限制在 480P / 720P。在主界面输入 **`K`
 
 ### Linux（Debian / Ubuntu）一键安装
 
-从 [Releases 页面](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.1_all.deb` 后执行：
+从 [Releases 页面](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.2_all.deb` 后执行：
 
 ```bash
-sudo apt update && sudo apt install ./video-downloader_1.6.1_all.deb
+sudo apt update && sudo apt install ./video-downloader_1.6.2_all.deb
 video-downloader
 ```
 
-> 如需回滚到上一版本，保留或下载旧版 `.deb` 后执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.0_all.deb`（个人配置与已下载视频不受影响）。详细说明见 [linux/README_LINUX.md](./linux/README_LINUX.md)。
+> 即使系统已通过 `apt` 安装旧版 `yt-dlp`，下载器也会自动在 `~/.local/share/video-downloader/bin/yt-dlp` 部署经官方 SHA-256 校验的独立可更新内核并固定优先调用，无需卸载系统包（也不需要 `sudo`）。如需回滚到上一版本，执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.1_all.deb`（个人配置、独立内核与已下载视频不受影响）。详细说明见 [linux/README_LINUX.md](./linux/README_LINUX.md)。
 
 ## 免责声明与开源协议
 

@@ -6,11 +6,11 @@
 
 ## 一、一键安装（Debian 11/12/13 · Ubuntu 20.04/22.04/24.04 · Mint · Kali）
 
-从 [GitHub Releases](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.1_all.deb` 后执行：
+从 [GitHub Releases](https://github.com/steamwood/video-downloader/releases/latest) 下载 `video-downloader_1.6.2_all.deb` 后执行：
 
 ```bash
 sudo apt update
-sudo apt install ./video-downloader_1.6.1_all.deb
+sudo apt install ./video-downloader_1.6.2_all.deb
 ```
 
 > 使用 `sudo apt install ./xxx.deb`（而非裸 `dpkg -i`）会自动安装所需依赖（`python3`、`ffmpeg`、`curl`）以及推荐组件（`aria2` 多线程引擎、`python3-tk` 图形工作台、`fonts-noto-cjk` 中文字体、`xdg-utils`）。
@@ -31,7 +31,10 @@ sudo apt install ./video-downloader_1.6.1_all.deb
   video-downloader --check               # 查看本机 GPU 加速（NVENC/VAAPI）、字体与组件诊断
   video-downloader --version             # 查看版本
   ```
-- **首次运行**：核心缺失或自动更新开启且系统版本过旧时，从 GitHub 官方源下载最新版 `yt-dlp` 到 `~/.local/share/video-downloader/bin/yt-dlp`（彻底避开 Debian/Ubuntu 仓库里陈旧的 `yt-dlp` 导致解析失败的问题）。
+- **首次运行与独立可更新内核（与系统 `apt` 版 `yt-dlp` 无损共存）**：
+  - 即使系统已通过 `apt` 安装 `/usr/bin/yt-dlp`（通常版本滞后且禁止 `-U` 自更新），本程序也会从 GitHub 官方源拉取带 **`SHA2-256SUMS` 校验**的独立最新版 `yt-dlp` 并原子替换到 `~/.local/share/video-downloader/bin/yt-dlp`（支持试运行失败自动回退官方独立脚本、网络或哈希校验失败自动回滚保留旧版，全程无需 `sudo`）。
+  - CLI、GUI（`--gui-job`）与浏览器宿主（`native_host.py`）固定优先调用独立内核，不会被 `PATH` 中的 `/usr/bin/yt-dlp` 抢占。
+  - 一般**无需卸载**系统 `apt` 版 `yt-dlp`；如确有需要，可在主界面 `[U] 更新管理 -> [4]` 先执行只读模拟 `apt-get -s remove yt-dlp` 检查反依赖（存在其他依赖包时自动阻止，不使用 `autoremove`，不静默 `sudo`），确认无影响后再由用户手动授权移除。
 
 ---
 
@@ -69,9 +72,9 @@ sudo apt install ./video-downloader_1.6.1_all.deb
   ```bash
   sudo apt remove video-downloader
   ```
-- **回滚降级到上一版本**（所有历史 `.deb` 均保留在 Releases 页面，个人配置 `~/.config/video-downloader/`、`chmod 600` Cookie 与已下载视频不受影响）：
+- **回滚降级到上一版本**（所有历史 `.deb` 均保留在 Releases 页面，个人配置 `~/.config/video-downloader/`、`chmod 600` Cookie、用户目录独立内核 `~/.local/share/video-downloader/bin/yt-dlp` 与已下载视频均不受影响）：
   ```bash
-  sudo apt install --allow-downgrades ./video-downloader_1.6.0_all.deb
+  sudo apt install --allow-downgrades ./video-downloader_1.6.1_all.deb
   ```
   > 若曾通过源码运行并执行过用户级 `B → 1`，请检查 `~/.config/*/NativeMessagingHosts/com.steamwood.videodownloader.json` 与 `~/.mozilla/native-messaging-hosts/com.steamwood.videodownloader.json` 是否覆盖了系统级清单。
 
