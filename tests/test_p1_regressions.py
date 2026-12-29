@@ -268,6 +268,44 @@ class P1_1_LinuxMigrationCopyKeepTests(unittest.TestCase):
                     self.assertFalse(changed, buf3.getvalue())
                     self.assertEqual(Path(state3["DownloadDir"]), old3)
                     self.assertIn("目标", buf3.getvalue())
+
+                    # Replacing the final name before the first alias removal leaves a one-link
+                    # .part, so cleanup returns early without the final target digest check.
+                    base_swap = home / "menu_replaced"
+                    before_swap = fam_mod.prepare_case(base_swap, windows=False, case="complete")
+                    old_swap, new_swap = base_swap / "old", base_swap / "new"
+                    target = new_swap / "Bilibili" / "合集" / fam_mod.MEDIA
+                    rival = base_swap / "replacement.mp4"
+                    rival.write_bytes(b"unrelated")
+                    state_swap = dict(state3, DownloadDir=str(old_swap))
+                    app.STATE_FILE = base_swap / "launcher.json"
+                    config_before = json.dumps(state_swap).encode()
+                    app.STATE_FILE.write_bytes(config_before)
+                    app.DATA_DIR = base_swap / "data"
+
+                    def replace_before_unlink(*args, **kwargs):
+                        if rival.exists():
+                            os.replace(rival, target)
+                        return orig_unlink(*args, **kwargs)
+
+                    output = io.StringIO()
+                    with patch.object(app, "_unlink_migration_verified", replace_before_unlink), \
+                            patch("builtins.input", side_effect=["2", "y"]), contextlib.redirect_stdout(output):
+                        changed = app.change_download_dir(state_swap, str(new_swap), interactive=True)
+                    self.assertEqual(target.read_bytes(), b"unrelated")
+                    self.assertEqual(fam_mod.snapshot(old_swap), before_swap)
+                    part, = target.parent.glob("*.part")
+                    self.assertEqual(part.read_bytes(), (old_swap / target.relative_to(new_swap)).read_bytes())
+                    logs_swap = app.DATA_DIR / "migration" / "logs"
+                    self.assertEqual(len(list(logs_swap.glob("*.cleanup"))), 1)
+                    self.assertFalse(list(logs_swap.glob("*.copied")) + list(logs_swap.glob("*.cleaned")))
+                    self.assertFalse(changed, output.getvalue())
+                    self.assertEqual(Path(state_swap["DownloadDir"]), old_swap)
+                    self.assertEqual(app.STATE_FILE.read_bytes(), config_before)
+                    self.assertIn("目标文件未完成复核", output.getvalue())
+                    self.assertIn("失败 1 组", output.getvalue())
+                    self.assertNotRegex(output.getvalue(), "已改为|已安全复制|全部 1 组已写入目标")
+
                     # 4. Backward compatibility: legacy .cleaned journal is still authenticated & inspected (and fails closed if target tampered!)
                     base4 = home / "legacy_cleaned"
                     fam_mod.prepare_case(base4, windows=False, case="complete")
@@ -445,6 +483,55 @@ try {
     $joinedLog = $script:logsOut -join "`n"
     if ($joinedLog -notmatch '目标') { throw "Untrusted target error hidden from menu output: $joinedLog" }
 
+    # Same menu path, but replace the final name BEFORE the first .part removal.
+    # Also guard the distinct case where only source cleanup is blocked after verification.
+    foreach ($mode in 'replace_target','source_busy') {
+        $case = New-TestFamily $mode
+        $env:LOCALAPPDATA = $case.Base
+        $state = Load-LauncherState
+        $state.DownloadDir = $case.Old
+        Save-LauncherState $state
+        $configBefore = [IO.File]::ReadAllText($StateFile)
+        $script:target = Join-Path $case.SubNew "$($case.Stem).mp4"
+        $script:original = Join-Path $case.SubOld "$($case.Stem).mp4"
+        $script:rival = Join-Path $case.Base 'replacement.mp4'
+        $script:testMode = $mode
+        $before = @{}
+        foreach ($file in [IO.Directory]::GetFiles($case.SubOld)) {
+            $before[$file] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+        }
+        [IO.File]::WriteAllText($script:rival,'unrelated',$utf8NoBom)
+        function Remove-MigrationVerifiedFile([string]$path, [string]$expectedId, [long]$size, [long]$ticks, [uint32]$links, [string]$expectedDigest = '') {
+            if ($script:testMode -eq 'replace_target' -and [IO.File]::Exists($script:rival)) {
+                [IO.File]::Replace($script:rival,$script:target,[NullString]::Value)
+            }
+            if ($script:testMode -eq 'source_busy' -and $path -eq $script:original) { throw 'simulated busy source' }
+            & $origRemove $path $expectedId $size $ticks $links $expectedDigest
+        }
+        $script:logsOut.Clear()
+        $script:answers.Enqueue('2'); $script:answers.Enqueue('y')
+        $changed = Set-DownloadDirectoryWithMigration $state $case.New $true
+        Set-Item Function:\Remove-MigrationVerifiedFile -Value $origRemove
+        $msg = $script:logsOut -join [Environment]::NewLine
+        $logDir = (Get-MigrationPrivateDirs).Logs
+        if ([IO.Directory]::GetFiles($logDir,'*.cleanup').Length -ne 1 -or
+            [IO.Directory]::GetFiles($logDir,'*.cleaned').Length -ne 0) { throw 'Unexpected cleanup receipts' }
+        if ($mode -eq 'source_busy') {
+            if (!$changed -or (Load-LauncherState).DownloadDir -ne $case.New -or $msg -notmatch '人工核对') { throw $msg }
+            foreach ($file in $script:target,$script:original) {
+                if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -cne $before[$script:original]) { throw 'Source or target changed' }
+            }
+            continue
+        }
+        if ([IO.File]::ReadAllText($script:target) -cne 'unrelated') { throw 'Replacement lost' }
+        foreach ($file in $before.Keys) {
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -cne $before[$file]) { throw 'Source changed' }
+        }
+        $parts = [IO.Directory]::GetFiles($case.SubNew,'*.part')
+        if ($parts.Length -ne 1 -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($parts[0])) -cne $before[$script:original]) { throw 'Part lost' }
+        if ($changed -or $state.DownloadDir -ne $case.Old -or [IO.File]::ReadAllText($StateFile) -cne $configBefore) { throw "Wrong directory change: $msg" }
+        if ($msg -notmatch '目标文件未完成复核' -or $msg -notmatch '失败 1 组' -or $msg -match '已改为|已迁移|全部 1 组已写入目标') { throw $msg }
+    }
     Write-Output 'PASS_P1_1_WINDOWS'
 } finally {
     $env:TEMP = $oldTemp; $env:LOCALAPPDATA = $oldLocal
