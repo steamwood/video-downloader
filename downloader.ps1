@@ -6004,7 +6004,9 @@ function Get-CheckedDownloadPath([string]$path) {
         ($path -replace '^[A-Za-z]:','').Contains(':')) { throw '请使用本地文件夹的完整路径。' }
     foreach ($segment in ($path -split '[\\/]')) {
         if ($segment -eq '.') { continue }
-        if ($segment -match '[. ]$|~[0-9]+(\.|$)|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)') {
+        # The generated alias must fit in eight characters including '~' and all digits.
+        $short = $segment -match '^[^. ]+~[0-9]+(?:\.[^. ]{1,3})?$' -and $segment.Split('.')[0].Length -le 8
+        if ($short -or $segment -match '[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)') {
             throw '路径中有歧义，请使用完整目录名。'
         }
     }
@@ -6013,8 +6015,11 @@ function Get-CheckedDownloadPath([string]$path) {
         try { $attrs = [IO.File]::GetAttributes($part.FullName) }
         catch [IO.FileNotFoundException] { continue }
         catch [IO.DirectoryNotFoundException] { continue }
-        if (($attrs -band [IO.FileAttributes]::ReparsePoint) -or !($attrs -band [IO.FileAttributes]::Directory)) {
+        if ($attrs -band [IO.FileAttributes]::ReparsePoint) {
             throw '请选择实际文件夹，不能使用文件、链接或目录联接。'
+        }
+        if (!($attrs -band [IO.FileAttributes]::Directory)) {
+            throw [IO.IOException]::new('请选择实际文件夹，不能使用文件。')
         }
     }
     if (!$dir.Parent) { throw '请选择驱动器中的子文件夹。' }
@@ -6124,11 +6129,13 @@ function Get-MigrationCandidates([IO.FileInfo[]]$files) {
             }
         }
         $group = $groups[$key]
-        if ($group.Stem -cne $stem -or $group.Members.ContainsKey($suffix) -or
-            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$file.Length -or
-            (Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop).LinkType) {
-            $group.Valid = $false
-        }
+        try {
+            if ($group.Stem -cne $stem -or $group.Members.ContainsKey($suffix) -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$file.Length -or
+                (Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop).LinkType) {
+                $group.Valid = $false
+            }
+        } catch { $group.Valid = $false }
         if ($suffix -match $media) { $group.MediaCount++ }
         elseif ($suffix -cne '.url' -and $suffix -notmatch $sub) { $group.Valid = $false }
         $group.Members[$suffix] = $file
@@ -6173,20 +6180,34 @@ function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir) {
     while ($pending.Count) {
         $folder = $pending.Pop()
         $rel = $folder.FullName.Substring($oldRoot.Length).TrimStart('\')
-        $target = Get-CheckedDownloadPath ([IO.Path]::Combine($newRoot,$rel))
-        $occupied = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        if ([IO.Directory]::Exists($target)) {
-            foreach ($existing in ([IO.DirectoryInfo]::new($target)).GetFileSystemInfos()) {
-                [void]$occupied.Add($existing.Name.Normalize())
-            }
+        try {
+            # Recheck before enumerating. An invalid child must not prevent unrelated families.
+            [void](Get-CheckedDownloadPath $folder.FullName)
+            $subdirs = $folder.GetDirectories()
+            $files = $folder.GetFiles()
+        } catch {
+            if (!$rel) { throw }
+            $skipped++; continue
         }
-        foreach ($subdir in $folder.GetDirectories()) {
+        # A blocked child is local to that subtree. Reparse points still reject the plan.
+        try {
+            $target = Get-CheckedDownloadPath ([IO.Path]::Combine($newRoot,$rel))
+            $occupied = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            if ([IO.Directory]::Exists($target)) {
+                foreach ($existing in ([IO.DirectoryInfo]::new($target)).GetFileSystemInfos()) {
+                    [void]$occupied.Add($existing.Name.Normalize())
+                }
+            }
+        } catch [IO.IOException],[UnauthorizedAccessException] {
+            if (!$rel) { throw }
+            $skipped++; continue
+        }
+        foreach ($subdir in $subdirs) {
             if (($subdir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 $subdir.FullName -ieq $newRoot -or $subdir.Name.StartsWith('.') -or
                 (Test-IsProtectedMigrateDir $subdir.FullName)) { $skipped++; continue }
             $pending.Push($subdir)
         }
-        $files = $folder.GetFiles()
         $skipped += $files.Count
         foreach ($group in (Get-MigrationCandidates $files)) {
             $suffixes = [string[]]@($group.Members.Keys)

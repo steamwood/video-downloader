@@ -87,6 +87,13 @@ def run(engine):
         add(f"[{BV}] [字幕]", BILI, True, companions=(".ass",), conflict=True)
         add(f"[{BV}_p2]", BILI + "?p=2", False, ignored=(".mp4.part",))
         add(f"[{BV}]", BILI, True, folder="合集2025~2026")
+        add(f"[{BV}]", BILI, True, folder="season~10")
+        sibling = home / rows[-1]["name"]
+        blocked = "blocked"
+        for bad in ([blocked, "ALPHA~10"] if windows else [blocked]):
+            for file in (sibling / "old" / "season~10").iterdir():
+                check.write(sibling / "old" / bad / file.name, file.read_text(encoding="utf8"))
+        check.write(sibling / "new" / blocked, "a file, not a directory")
         before = {r["name"]: check.snapshot(home / r["name"]) for r in rows}
         if windows:
             check.write(home / "cases.json", json.dumps(rows))

@@ -468,8 +468,10 @@ def _checked_download_path(path: Path) -> Path:
             info = part.lstat()
         except FileNotFoundError:
             break
-        if _is_download_link(info) or not stat.S_ISDIR(info.st_mode):
+        if _is_download_link(info):
             raise ValueError("请选择实际文件夹，不能使用文件或链接。")
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError("请选择实际文件夹，不能使用文件或链接。")
     return path
 
 
@@ -628,7 +630,10 @@ def _migration_candidates(folder: Path, names: List[str]):
         files = []
         for suffix in sorted(suffixes):
             path = folder / (stem + suffix)
-            info = path.lstat()
+            try:
+                info = path.lstat()
+            except OSError:
+                break  # Incomplete observation invalidates this family only.
             if _is_download_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_nlink != 1:
                 break
             files.append((path, suffix, info))
@@ -649,12 +654,30 @@ def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
     while pending:
         folder = pending.pop()
         rel = folder.relative_to(old)
-        target = _checked_download_path(new / rel)
-        # Reject links in the destination hierarchy, including broken links.
-        occupied = {_migration_key(p.name) for p in target.iterdir()} if target.exists() else set()
+        try:
+            _checked_download_path(folder)
+            entries = list(folder.iterdir())
+        except (OSError, ValueError):
+            if folder == old:
+                raise
+            skipped += 1
+            continue
+        # A regular file can block a single target subtree. Links still reject the plan.
+        try:
+            target = _checked_download_path(new / rel)
+            occupied = {_migration_key(p.name) for p in target.iterdir()} if target.exists() else set()
+        except OSError:
+            if folder == old:
+                raise
+            skipped += 1
+            continue
         names = []
-        for entry in folder.iterdir():
-            info = entry.lstat()
+        for entry in entries:
+            try:
+                info = entry.lstat()
+            except OSError:
+                names.append(entry.name)  # Keep a possibly conflicting name in the inventory.
+                continue
             if _is_download_link(info):
                 # Its name can make an otherwise ordinary family ambiguous.
                 # _migration_candidates rejects it via lstat without opening it.
