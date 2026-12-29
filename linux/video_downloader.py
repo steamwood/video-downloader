@@ -914,7 +914,8 @@ def _copy_migration_bytes(source, stage, size):
     return digest.hexdigest()
 
 
-def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_index: int) -> MigrationStage:
+def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_index: int,
+                         *, stage_leaf: Optional[str] = None) -> MigrationStage:
     """Return a verified temporary copy only. S4b must journal, revalidate and publish without replacement."""
     if not isinstance(ticket, _ConfirmedMigration) or family_index < 0 or file_index < 0:
         raise ValueError("没有确认此文件。")
@@ -946,7 +947,9 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
         with os.fdopen(os.open(src_name, read_flags, dir_fd=src_fd), "rb") as source:
             before = os.fstat(source.fileno())
             _check_migration_file(before, item)
-            name = _migration_stage_name()
+            name = _migration_stage_name() if stage_leaf is None else stage_leaf
+            if not re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", name):
+                raise ValueError("无效的暂存名。")
             path = dst / name
             create_flags = flags | os.O_CREAT | os.O_EXCL | os.O_RDWR
             fd = os.open(path if dest_fd is None else name, create_flags, 0o600, dir_fd=dest_fd)
@@ -959,7 +962,9 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
                 if before.st_ctime_ns != after.st_ctime_ns:
                     raise ValueError("复制时源文件已变化。")
                 info = os.fstat(stage.fileno())
-                entry = path.lstat()
+                entry = os.stat(path if dest_fd is None else name, dir_fd=dest_fd, follow_symlinks=False)
+                if dest_fd is not None:
+                    os.fsync(dest_fd)
                 if (not info.st_ino or info.st_nlink != 1 or info.st_size != item.size
                         or _is_download_link(entry) or not os.path.samestat(info, entry)):
                     raise ValueError("暂存文件已变化。")
@@ -1012,15 +1017,16 @@ def _journal_reader(folder, fd, leaf, limit):
         after = os.fstat(stream.fileno())
         if ((opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_nlink) !=
                 (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink)
-                or not os.path.samestat(info, (folder / leaf).lstat())):
+                or not os.path.samestat(info, os.stat(name, dir_fd=fd, follow_symlinks=False))
+                or (fd is not None and not os.path.samestat(os.fstat(fd), folder.lstat()))):
             raise ValueError("读取时文件已变化。")
 
 
 def migration_journal(directory, task, key, ticket, action, group, index):
-    """S4b-1 only. Require the trusted confirmed snapshot and an external 32-byte task key."""
+    """Read or append one authenticated record. No action publishes or removes media."""
     import hmac
     if (not isinstance(ticket, _ConfirmedMigration) or not isinstance(key, bytes) or len(key) != 32
-            or not re.fullmatch("[0-9a-f]{32}", task) or action not in ("begin", "stage", "check")
+            or not re.fullmatch("[0-9a-f]{32}", task) or action not in ("begin", "stage", "check", "inspect")
             or type(group) is not int or type(index) is not int or min(group, index) < 0):
         raise ValueError("迁移日志参数无效。")
     snap = ticket.snapshot
@@ -1051,7 +1057,7 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         return body
 
     with _migration_directory(folder, folder_id) as fd:
-        begin = ("VDJ1|" + task + "|begin\n" + json.dumps(snap, default=os.fspath,
+        begin = (f"VDJ2|{task}|begin|{folder_id[0]}:{folder_id[1]}\n" + json.dumps(snap, default=os.fspath,
                  separators=(",", ":"))).encode("utf-8")
         if len(begin) + 65 > 8 * 1024 * 1024:
             raise ValueError("迁移快照过大。")
@@ -1062,26 +1068,31 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         family = plan.families[group]
         item = family.files[index]
         stem = f"{task}.{group}.{index}"
-        intent = f"VDJ1|{stem}|intent|".encode() + sign(begin)
-        prefix = f"VDJ1|{stem}|stage|".encode() + sign(intent) + b"\n"
+        header = f"VDJ2|{stem}|intent|".encode() + sign(begin) + b"\n"
+        stage_header = f"VDJ2|{stem}|stage|".encode()
         if action == "stage":
             # Reserve this exact member before copying. A missing receipt is not permission to retry.
             entries = os.listdir(folder if fd is None else fd)
             if stem + ".stage" in entries or stem + ".intent" in entries:
                 raise FileExistsError("已有暂存记录或未完成的意图。")
+            leaf = _migration_stage_name()
+            if not re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", leaf):
+                raise ValueError("无效的暂存名。")
+            intent = header + leaf.encode("ascii")
             publish(stem + ".intent", intent)
-            result = stage_migration_file(ticket, group, index)
-            payload = f"{result.path.name}|{result.device}:{result.inode}|{result.size}|{result.sha256}"
-            publish(stem + ".stage", prefix + payload.encode("ascii"))
+            result = stage_migration_file(ticket, group, index, stage_leaf=leaf)
+            if result.path.name != leaf:
+                raise ValueError("暂存文件与计划不符。")
+            payload = f"{leaf}|{result.device}:{result.inode}|{result.size}|{result.sha256}"
+            publish(stem + ".stage", stage_header + sign(intent) + b"\n" + payload.encode("ascii"))
             return result
-        if read(stem + ".intent", 1024) != intent:
+        intent = read(stem + ".intent", 1024)
+        if not intent.startswith(header):
             raise ValueError("迁移意图不匹配。")
-        record = read(stem + ".stage", 1024)
-        if not record.startswith(prefix):
-            raise ValueError("暂存记录不匹配。")
-        leaf = record[len(prefix):].split(b"|", 1)[0].decode("ascii")
+        leaf = intent[len(header):].decode("ascii")
         if not re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", leaf):
             raise ValueError("无效的暂存名。")
+        prefix = stage_header + sign(intent) + b"\n"
         src = (plan.source_root / item.source).parent
         dst = (plan.target_root / item.target).parent
         ids = snap.parents[group]
@@ -1093,15 +1104,24 @@ def migration_journal(directory, task, key, ticket, action, group, index):
             occupied = {_migration_key(n) for n in os.listdir(dst if dest_fd is None else dest_fd)}
             if any(_migration_key(f.target.name) in occupied for f in family.files):
                 raise FileExistsError("目标已被占用。")
+            try:
+                record = read(stem + ".stage", 1024)
+            except FileNotFoundError:
+                if action != "inspect":
+                    raise
+                return {"status": "manual", "path": dst / leaf,
+                        "message": "缺少已认证回执。保留原文件和暂存文件，人工核对后重新确认并新建任务。"}
             with _journal_reader(dst, dest_fd, leaf, item.size) as (stream, info):
+                identity = f"{leaf}|{info.st_dev}:{info.st_ino}|{item.size}|".encode("ascii")
+                if info.st_size != item.size or not record.startswith(prefix + identity):
+                    raise ValueError("暂存身份不匹配。")
                 digest = hashlib.sha256()
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(block)
                 result = MigrationStage(dst / leaf, info.st_size, digest.hexdigest(), info.st_dev, info.st_ino)
-                payload = f"{leaf}|{result.device}:{result.inode}|{result.size}|{result.sha256}"
-                if info.st_size != item.size or record != prefix + payload.encode("ascii"):
+                if record != prefix + identity + result.sha256.encode("ascii"):
                     raise ValueError("暂存身份或内容不匹配。")
-                return result
+                return {"status": "verified", "path": result.path} if action == "inspect" else result
 
 
 def _preview_download_migration(plan: MigrationPlan) -> None:

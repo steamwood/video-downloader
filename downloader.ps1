@@ -6498,7 +6498,7 @@ function Copy-MigrationBytes($source, $stage, [long]$size) {
     } finally { $hash.Dispose() }
 }
 
-function New-MigrationStage($ticket, [int]$familyIndex, [int]$fileIndex) {
+function New-MigrationStage($ticket, [int]$familyIndex, [int]$fileIndex, [string]$StageLeaf) {
     $ErrorActionPreference = 'Stop'
     if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved -or $familyIndex -lt 0 -or $fileIndex -lt 0) {
         throw '没有确认此文件。'
@@ -6523,7 +6523,10 @@ function New-MigrationStage($ticket, [int]$familyIndex, [int]$fileIndex) {
         if ($drive.AvailableFreeSpace -lt $item.Bytes) { throw '暂存空间不足。' }
         $source = [IO.FileStream]::new($sources[$fileIndex],[IO.FileAccess]::Read)
         $pins.Add($source)
-        $path = [IO.Path]::Combine($current.Directory,(New-MigrationStageName))
+        if (!$PSBoundParameters.ContainsKey('StageLeaf')) { $StageLeaf = New-MigrationStageName }
+        if ($StageLeaf -cnotmatch '\A\.vd-[0-9a-f]{32}\.part\z') { throw '无效的暂存名。' }
+        $path = [IO.Path]::Combine($current.Directory,$StageLeaf)
+        if ($path.Length -ge 260) { throw '暂存路径过长。' }
         # Never delete by name on error. S4b needs a journal and a fresh no-replace commit.
         $stage = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
         $pins.Add($stage)
@@ -6542,7 +6545,7 @@ function New-MigrationStage($ticket, [int]$familyIndex, [int]$fileIndex) {
     }
 }
 
-# S4b-1: immutable authenticated records, never instructions to remove or publish user data.
+# Immutable authenticated records, never instructions to remove or publish user data.
 function Get-MigrationJournalTag([byte[]]$key, [string]$body) {
     $mac = [Security.Cryptography.HMACSHA256]::new($key)
     try { return [BitConverter]::ToString($mac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-','').ToLowerInvariant() }
@@ -6587,7 +6590,7 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         [string]$action, [int]$group, [int]$index) {
     $ErrorActionPreference = 'Stop'
     if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved -or $key.Length -ne 32 -or
-        $task -cnotmatch '\A[0-9a-f]{32}\z' -or $action -cnotin 'begin','stage','check' -or
+        $task -cnotmatch '\A[0-9a-f]{32}\z' -or $action -cnotin 'begin','stage','check','inspect' -or
         $group -lt 0 -or $index -lt 0) { throw '迁移日志参数无效。' }
     $folder = Get-CheckedDownloadPath $directory
     $plan = $ticket.Json | ConvertFrom-Json
@@ -6606,7 +6609,7 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
                 throw '日志目录与迁移目录重合。'
             }
         }
-        $begin = "VDJ1|$task|begin" + [char]10 + $ticket.Json
+        $begin = "VDJ2|$task|begin|$chain" + [char]10 + $ticket.Json
         if ([Text.Encoding]::UTF8.GetByteCount($begin) + 65 -gt 8MB) { throw '迁移快照过大。' }
         $start = [IO.Path]::Combine($folder,"$task.begin")
         if ($action -ceq 'begin') { Write-MigrationJournalRecord $start $key $begin; return }
@@ -6617,24 +6620,29 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         $family = $plan.Families[$group]
         $item = $family.Files[$index]
         $stem = "$task.$group.$index"
-        $intent = "VDJ1|$stem|intent|" + (Get-MigrationJournalTag $key $begin)
-        $prefix = "VDJ1|$stem|stage|" + (Get-MigrationJournalTag $key $intent) + [char]10
+        $header = "VDJ2|$stem|intent|" + (Get-MigrationJournalTag $key $begin) + [char]10
+        $stageHeader = "VDJ2|$stem|stage|"
         $pending = [IO.Path]::Combine($folder,"$stem.intent")
         $record = [IO.Path]::Combine($folder,"$stem.stage")
         if ($action -ceq 'stage') {
             foreach ($entry in @($pending,$record)) {
                 if ([IO.File]::Exists($entry) -or [IO.Directory]::Exists($entry)) { throw '已有暂存记录或未完成的意图。' }
             }
+            $leaf = New-MigrationStageName
+            if ($leaf -cnotmatch '\A\.vd-[0-9a-f]{32}\.part\z') { throw '无效的暂存名。' }
+            if ([IO.Path]::Combine($family.Directory,$leaf).Length -ge 260) { throw '暂存路径过长。' }
+            $intent = $header + $leaf
             Write-MigrationJournalRecord $pending $key $intent
-            $result = New-MigrationStage $ticket $group $index
-            $leaf = [IO.Path]::GetFileName($result.Path)
+            $result = New-MigrationStage $ticket $group $index -StageLeaf $leaf
+            if (![IO.Path]::GetFileName($result.Path).Equals($leaf)) { throw '暂存文件与计划不符。' }
+            $prefix = $stageHeader + (Get-MigrationJournalTag $key $intent) + [char]10
             Write-MigrationJournalRecord $record $key ($prefix + "$leaf|$($result.Id)|$($result.Size)|$($result.Sha256)")
             return $result
         }
-        if (!$intent.Equals((Read-MigrationJournalRecord $pending $key 1024))) { throw '迁移意图不匹配。' }
-        $body = Read-MigrationJournalRecord $record $key 1024
-        if (!$body.StartsWith($prefix,[StringComparison]::Ordinal)) { throw '暂存记录不匹配。' }
-        $leaf = $body.Substring($prefix.Length).Split('|')[0]
+        $intent = Read-MigrationJournalRecord $pending $key 1024
+        if (!$intent.StartsWith($header,[StringComparison]::Ordinal)) { throw '迁移意图不匹配。' }
+        $leaf = $intent.Substring($header.Length)
+        $prefix = $stageHeader + (Get-MigrationJournalTag $key $intent) + [char]10
         if ($leaf -cnotmatch '\A\.vd-[0-9a-f]{32}\.part\z') { throw '无效的暂存名。' }
         $sources = [Collections.Generic.List[object]]::new()
         $current = Open-MigrationFamily $plan $family $pins $sources
@@ -6645,15 +6653,28 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
             if ($current.Files[$i].Id -cne $family.Files[$i].Id) { throw '源文件已变化。' }
         }
         $path = [IO.Path]::Combine($current.Directory,$leaf)
+        try { $body = Read-MigrationJournalRecord $record $key 1024 }
+        catch {
+            $fault = $_.Exception.GetBaseException()
+            if ($action -cne 'inspect' -or $fault -isnot [ComponentModel.Win32Exception] -or
+                $fault.NativeErrorCode -ne 2) { throw }
+            return [PSCustomObject]@{Status='manual'; Path=$path
+                Message='缺少已认证回执。保留原文件和暂存文件，人工核对后重新确认并新建任务。'}
+        }
+        if (!$body.StartsWith($prefix + "$leaf|",[StringComparison]::Ordinal)) { throw '暂存记录不匹配。' }
         $h = [VdMigrationIO]::Open($path,$false)
         $pins.Add($h)
         $id = [VdMigrationIO]::Id($h,$false,$item.Bytes,0)
+        if (!$body.StartsWith($prefix + "$leaf|$id|$($item.Bytes)|",[StringComparison]::Ordinal)) {
+            throw '暂存身份不匹配。'
+        }
         $stream = [IO.FileStream]::new($h,[IO.FileAccess]::Read)
         $pins.Add($stream)
         $hash = [Security.Cryptography.SHA256]::Create()
         try { $digest = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
         finally { $hash.Dispose() }
         if (!$body.Equals($prefix + "$leaf|$id|$($item.Bytes)|$digest")) { throw '暂存身份或内容不匹配。' }
+        if ($action -ceq 'inspect') { return [PSCustomObject]@{Status='verified'; Path=$path} }
         return [PSCustomObject]@{Path=$path; Size=$item.Bytes; Sha256=$digest; Id=$id}
     } finally {
         for ($i = $pins.Count-1; $i -ge 0; $i--) { $pins[$i].Dispose() }
