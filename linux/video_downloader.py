@@ -872,6 +872,8 @@ def migration_journal(directory, task, key, ticket, action, group, index):
 
     def publish(leaf, body):
         _journal_publish(folder, fd, leaf, sign(body) + b"\n" + body)
+        if read(leaf, len(body) + 65) != body:
+            raise ValueError("迁移日志回读不匹配。")
 
     def read(leaf, limit):
         with _journal_reader(folder, fd, leaf, limit) as (stream, _):
@@ -897,8 +899,9 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         prefix = f"VDJ1|{stem}|stage|".encode() + sign(intent) + b"\n"
         if action == "stage":
             # Reserve this exact member before copying. A missing receipt is not permission to retry.
-            if stem + ".stage" in os.listdir(folder if fd is None else fd):
-                raise FileExistsError("已有暂存记录。")
+            entries = os.listdir(folder if fd is None else fd)
+            if stem + ".stage" in entries or stem + ".intent" in entries:
+                raise FileExistsError("已有暂存记录或未完成的意图。")
             publish(stem + ".intent", intent)
             result = stage_migration_file(ticket, group, index)
             payload = f"{result.path.name}|{result.device}:{result.inode}|{result.size}|{result.sha256}"
@@ -920,6 +923,9 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         for member in family.files:
             _check_migration_file((plan.source_root / member.source).lstat(), member)
         with _migration_directory(dst, ids.target) as dest_fd:
+            occupied = {_migration_key(n) for n in os.listdir(dst if dest_fd is None else dest_fd)}
+            if any(_migration_key(f.target.name) in occupied for f in family.files):
+                raise FileExistsError("目标已被占用。")
             with _journal_reader(dst, dest_fd, leaf, item.size) as (stream, info):
                 digest = hashlib.sha256()
                 for block in iter(lambda: stream.read(1024 * 1024), b""):

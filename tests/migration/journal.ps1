@@ -25,6 +25,7 @@ function Invoke-JournalCase($case) {
     $task = 'a' * 32
     $key = [byte[]]::new(32)
     [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
+    if ($case -eq 'interrupted') { $key = [byte[]](1..32) }
     $record = Join-Path $logs "$task.0.$idx.stage"
     $counter = @{n=0}
     function Sync-MigrationJournal($stream) {
@@ -33,6 +34,7 @@ function Invoke-JournalCase($case) {
             throw 'simulated journal flush'
         }
         & $sync $stream
+        if ($spec.writer -and $counter.n -eq 3) { [Environment]::Exit(73) }
         if ($counter.n -eq 1 -and $case -eq 'publish-race') {
             [IO.File]::WriteAllText((Join-Path $logs "$task.begin"),'rival')
         }
@@ -41,6 +43,10 @@ function Invoke-JournalCase($case) {
     function Assert-Refused($action) {
         try { $null = Invoke-Record $action } catch { return $_.Exception.Message }
         throw "unexpected success: $case $action"
+    }
+    if ($case -eq 'interrupted' -and !$spec.writer) {
+        $null = Assert-Refused check
+        return Assert-Refused stage
     }
     if ($case -eq 'unconfirmed') { $ticket = $snap }
     if ($case -eq 'invalid-id') { $task = '../bad' }
@@ -103,6 +109,7 @@ function Invoke-JournalCase($case) {
         $bytes[0] = 33
         [IO.File]::WriteAllBytes($receipt.Path,$bytes)
     }
+    if ($case -eq 'occupied') { [IO.File]::WriteAllText((Join-Path $new $spec.media),'rival') }
     return Assert-Refused check
 }
 $results = @{}

@@ -6397,6 +6397,7 @@ function Write-MigrationJournalRecord($path, $key, [string]$body) {
     } finally { $stream.Dispose() }
     # Failed writes may leave a temp. Never remove by name or replace a prior record.
     [VdMigrationIO]::PublishJournal($temp,$path)
+    if (!$body.Equals((Read-MigrationJournalRecord $path $key $data.Length))) { throw '迁移日志回读不匹配。' }
 }
 
 function Read-MigrationJournalRecord($path, $key, [long]$limit) {
@@ -6455,7 +6456,9 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         $pending = [IO.Path]::Combine($folder,"$stem.intent")
         $record = [IO.Path]::Combine($folder,"$stem.stage")
         if ($action -ceq 'stage') {
-            if ([IO.File]::Exists($record) -or [IO.Directory]::Exists($record)) { throw '已有暂存记录。' }
+            foreach ($entry in @($pending,$record)) {
+                if ([IO.File]::Exists($entry) -or [IO.Directory]::Exists($entry)) { throw '已有暂存记录或未完成的意图。' }
+            }
             Write-MigrationJournalRecord $pending $key $intent
             $result = New-MigrationStage $ticket $group $index
             $leaf = [IO.Path]::GetFileName($result.Path)

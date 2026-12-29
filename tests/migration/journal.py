@@ -16,10 +16,10 @@ import staging as fixture
 TASK = "a" * 32
 CASES = ("read", "unconfirmed", "invalid-id", "wrong-key", "wrong-plan", "truncated", "forged",
          "other-file", "other-task", "unknown", "replaced", "damaged", "begin-flush", "stage-flush",
-         "publish-race", "repeat")
+         "publish-race", "repeat", "interrupted", "occupied")
 
 
-def python_case(app, base):
+def python_case(app, base, writer=False):
     case = base.name
     logs = base / "logs"
     plan = app.plan_download_migration(base / "old", base / "new")
@@ -27,6 +27,8 @@ def python_case(app, base):
     snap = app.migration_snapshot(plan)
     ticket = app.confirm_migration_snapshot(snap, approve=True)
     task, key = TASK, os.urandom(32)
+    if case == "interrupted":
+        key = bytes(range(1, 33))  # Synthetic task key shared by independent fixture processes.
     record = logs / f"{task}.0.{idx}.stage"
     calls = 0
     sync = app._sync_migration_journal
@@ -37,6 +39,8 @@ def python_case(app, base):
         if (calls == 1 and case == "begin-flush") or (calls == 3 and case == "stage-flush"):
             raise OSError("simulated journal flush")
         sync(stream)
+        if writer and calls == 3:
+            os._exit(73)  # Receipt flushed, not yet renamed. No exception unwinding.
         if calls == 1 and case == "publish-race":
             (logs / (TASK + ".begin")).write_bytes(b"rival")
 
@@ -51,6 +55,9 @@ def python_case(app, base):
         raise AssertionError("unexpected success: " + action)
 
     with patch.object(app, "_sync_migration_journal", inject):
+        if case == "interrupted" and not writer:
+            refused("check")
+            return refused("stage")
         if case == "unconfirmed":
             ticket = snap
         if case == "invalid-id":
@@ -99,6 +106,8 @@ def python_case(app, base):
             receipt.path.write_bytes(fixture.DATA)
         if case == "damaged":
             receipt.path.write_bytes(b"!" + fixture.DATA[1:])
+        if case == "occupied":
+            (base / "new" / fixture.MEDIA).write_bytes(b"rival")
         return refused("check")
 
 
@@ -108,6 +117,10 @@ def verify(base, before, outcome):
     assert {p.name: p.read_bytes() for p in (base / "old").iterdir()} == before
     entries = list((base / "new").iterdir())
     logs = list((base / "logs").iterdir())
+    if case == "occupied":
+        rival = base / "new" / fixture.MEDIA
+        assert rival.read_bytes() == b"rival" and "目标已被占用" in outcome
+        entries.remove(rival)
     if case in ("unconfirmed", "invalid-id", "begin-flush", "publish-race"):
         assert not entries
         if case in ("unconfirmed", "invalid-id"):
@@ -123,7 +136,10 @@ def verify(base, before, outcome):
         assert path.read_bytes() == (b"!" + fixture.DATA[1:] if case == "damaged" else fixture.DATA)
     if case == "replaced":
         assert (base / "saved").read_bytes() == fixture.DATA
-    if case == "stage-flush":
+    if case == "interrupted":
+        assert "未完成的意图" in outcome
+        assert sorted(p.suffix for p in logs) == [".begin", ".intent", ".tmp"]
+    elif case == "stage-flush":
         assert "simulated journal flush" in outcome and not any(p.suffix == ".stage" for p in logs)
         assert any(p.suffix == ".intent" for p in logs)
     elif case == "unknown":
@@ -140,15 +156,21 @@ def run(engine):
             base = home / case
             before[case] = fixture.prepare(base, engine != "python")
             (base / "logs").mkdir()
+        env = dict(os.environ, TEMP=tmp, TMP=tmp, USERPROFILE=tmp, HOME=tmp)
+        if engine == "python":
+            command = [sys.executable, "-I", "-B", "-X", "utf8", Path(__file__).resolve(), engine, "--child"]
+        else:
+            command = [shutil.which(engine), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                       HERE / "journal.ps1", "-Sandbox", home]
+            (home / "cases.json").write_text(json.dumps(dict(cases=["interrupted"], media=fixture.MEDIA, writer=True)))
+        dead = subprocess.run(command, cwd=home, stdin=subprocess.DEVNULL, env=env, timeout=35)
+        assert dead.returncode == 73, dead.returncode
         if engine == "python":
             fixture.linux_rules.isolate(tmp)
             results = {c: python_case(fixture.linux_rules.app, home / c) for c in CASES}
         else:
             (home / "cases.json").write_text(json.dumps(dict(cases=CASES, media=fixture.MEDIA, stage=fixture.STAGE)))
-            env = dict(os.environ, TEMP=tmp, TMP=tmp, USERPROFILE=tmp, HOME=tmp)
-            subprocess.run([shutil.which(engine), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                            HERE / "journal.ps1", "-Sandbox", home], check=True, stdin=subprocess.DEVNULL,
-                           env=env, timeout=55)
+            subprocess.run(command, check=True, stdin=subprocess.DEVNULL, env=env, timeout=55)
             results = json.loads((home / "result.json").read_text(encoding="utf8"))
         for case in CASES:
             verify(home / case, before[case], results[case])
@@ -160,4 +182,12 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("engine", choices=["python", "powershell", "pwsh"])
-    run(parser.parse_args().engine)
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.child:
+        home = Path.cwd().resolve()
+        assert home.name.startswith("vd-j-") and home == Path(os.environ["TEMP"]).resolve()
+        fixture.linux_rules.isolate(str(home))
+        python_case(fixture.linux_rules.app, home / "interrupted", writer=True)
+        raise RuntimeError("missed exit point")
+    run(args.engine)
