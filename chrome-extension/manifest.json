@@ -40,8 +40,12 @@
         "https://music.youtube.com/*",
         "https://www.bilibili.com/*"
       ],
-      "css": ["content.css"],
-      "js": ["content.js"],
+      "css": [
+        "content.css"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]

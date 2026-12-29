@@ -1,0 +1,6 @@
+{
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApvlC5z3sRCAYZGYgHIL/G39+MZx2f1Trp4MTI0YtTtASpfJ61EgNcJxhqv2bPP2Dx9JcEMeIENpZF91ovFriTAg/NT7iFJ1O7bY87mlmRR1NA5+6N2aTrw18656YoqL3Ey3Ri1x3qpsmZf9XtGA4VJsYGV+vbYScGoHEvAOpmriAjVM4uMj+rhqmJiUuepg+Prv0yuU5R9SghalT+9WAxVouBggCaYfBToGVf0m9DggY8+RINIu4ZfAV6S3IdSeqtPYhLhhZZY5rLN/x4/XmQtqWfR+Hd/C3oNUo3IrgOiANwHb/SLh1PDlDzePgnVcnWVJsqZBZisor1N1R0dvCNQIDAQAB",
+  "background": {
+    "service_worker": "background.js"
+  }
+}
