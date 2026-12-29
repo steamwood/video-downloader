@@ -30,6 +30,7 @@ function Invoke-JournalCase($case) {
     $counter = @{n=0}
     function Sync-MigrationJournal($stream) {
         $counter.n++
+        if ($counter.n -eq 2 -and $case -eq 'intent-flush') { throw 'simulated intent flush' }
         if (($counter.n -eq 1 -and $case -eq 'begin-flush') -or ($counter.n -eq 3 -and $case -eq 'stage-flush')) {
             throw 'simulated journal flush'
         }
@@ -56,6 +57,14 @@ function Invoke-JournalCase($case) {
         [IO.File]::Copy((Join-Path $old $spec.media),(Join-Path $new $spec.stage))
         return Assert-Refused check
     }
+    if ($case -eq 'intent-flush') { return Assert-Refused stage }
+    if ($case -eq 'stage-rival') {
+        [IO.File]::WriteAllText((Join-Path $new $spec.stage),'rival')
+        function New-MigrationStageName { return $spec.stage }
+        $null = Assert-Refused stage
+        $null = Assert-Refused check
+        return Assert-Refused stage
+    }
     if ($case -eq 'stage-flush') {
         $reason = Assert-Refused stage
         $null = Assert-Refused check
@@ -71,6 +80,15 @@ function Invoke-JournalCase($case) {
         $reason = Assert-Refused stage
         $null = Invoke-Record check
         return $reason
+    }
+    if ($case -eq 'sibling') {
+        $sub = [IO.Directory]::GetFiles($old,'*.srt')[0]
+        [IO.File]::WriteAllText($sub,'changed')
+    }
+    if ($case -eq 'intent-corrupt') {
+        $intent = [IO.Path]::ChangeExtension($record,'intent')
+        $leaf = [IO.Path]::GetFileName($receipt.Path)
+        [IO.File]::WriteAllText($intent,[IO.File]::ReadAllText($intent).Replace($leaf,$spec.stage))
     }
     if ($case -eq 'wrong-key') { $key[0] = $key[0] -bxor 1 }
     if ($case -eq 'wrong-plan') {

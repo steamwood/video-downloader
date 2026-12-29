@@ -16,7 +16,7 @@ import staging as fixture
 TASK = "a" * 32
 CASES = ("read", "unconfirmed", "invalid-id", "wrong-key", "wrong-plan", "truncated", "forged",
          "other-file", "other-task", "unknown", "replaced", "damaged", "begin-flush", "stage-flush",
-         "publish-race", "repeat", "interrupted", "occupied")
+         "publish-race", "repeat", "interrupted", "occupied", "intent-flush", "stage-rival", "intent-corrupt", "sibling")
 
 
 def python_case(app, base, writer=False):
@@ -36,6 +36,8 @@ def python_case(app, base, writer=False):
     def inject(stream):
         nonlocal calls
         calls += 1
+        if calls == 2 and case == "intent-flush":
+            raise OSError("simulated intent flush")
         if (calls == 1 and case == "begin-flush") or (calls == 3 and case == "stage-flush"):
             raise OSError("simulated journal flush")
         sync(stream)
@@ -68,6 +70,14 @@ def python_case(app, base, writer=False):
         if case == "unknown":
             (base / "new" / fixture.STAGE).write_bytes(fixture.DATA)
             return refused("check")
+        if case == "intent-flush":
+            return refused("stage")
+        if case == "stage-rival":
+            (base / "new" / fixture.STAGE).write_bytes(b"rival")
+            with patch.object(app, "_migration_stage_name", return_value=fixture.STAGE):
+                refused("stage")
+            refused("check")
+            return refused("stage")
         if case == "stage-flush":
             reason = refused("stage")
             refused("check")
@@ -81,6 +91,11 @@ def python_case(app, base, writer=False):
             reason = refused("stage")
             assert invoke("check") == receipt
             return reason
+        if case == "sibling":
+            (base / "old" / fixture.SUB).write_bytes(b"changed")
+        if case == "intent-corrupt":
+            intent = record.with_suffix(".intent")
+            intent.write_bytes(intent.read_bytes().replace(receipt.path.name.encode(), fixture.STAGE.encode()))
         if case == "wrong-key":
             key = os.urandom(32)
         if case == "wrong-plan":
@@ -114,6 +129,8 @@ def python_case(app, base, writer=False):
 def verify(base, before, outcome):
     case = base.name
     assert outcome and (outcome == "verified") == (case == "read"), outcome
+    if case == "sibling":
+        before[fixture.SUB] = b"changed"
     assert {p.name: p.read_bytes() for p in (base / "old").iterdir()} == before
     entries = list((base / "new").iterdir())
     logs = list((base / "logs").iterdir())
@@ -129,6 +146,18 @@ def verify(base, before, outcome):
             assert not any(p.suffix == ".begin" for p in logs) and "simulated journal flush" in outcome
         if case == "publish-race":
             assert (base / "logs" / (TASK + ".begin")).read_bytes() == b"rival"
+        return
+    if case == "intent-flush":
+        assert "simulated intent flush" in outcome and not entries
+        assert not any(p.suffix in (".intent", ".stage") for p in logs)
+        return
+    if case in ("interrupted", "stage-flush", "stage-rival", "read"):
+        assert len(entries) == 1
+        intent = next(p for p in logs if p.suffix == ".intent")
+        assert entries[0].name.encode() in intent.read_bytes(), "stage leaf missing from authenticated intent"
+    if case == "stage-rival":
+        assert entries[0].read_bytes() == b"rival" and not any(p.suffix == ".stage" for p in logs)
+        assert "未完成的意图" in outcome
         return
     assert len(entries) == (2 if case == "forged" else 1)
     for path in entries:
