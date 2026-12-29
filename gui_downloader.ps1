@@ -1333,7 +1333,7 @@ $xamlText = @'
       <Setter Property="Padding" Value="16,0"/>
       <Setter Property="Background" Value="{DynamicResource TonalBg}"/>
       <Setter Property="Foreground" Value="{DynamicResource TonalFg}"/>
-      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="FontSize" Value="13"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -1403,18 +1403,18 @@ $xamlText = @'
     </Style>
 
     <Style x:Key="MiniActionBtn" TargetType="Button">
-      <Setter Property="Height" Value="24"/>
-      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="Height" Value="26"/>
+      <Setter Property="Padding" Value="10,0"/>
       <Setter Property="Background" Value="{DynamicResource TonalBg}"/>
       <Setter Property="Foreground" Value="{DynamicResource TonalFg}"/>
-      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="13" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
@@ -1428,18 +1428,18 @@ $xamlText = @'
     </Style>
 
     <Style x:Key="MiniDangerBtn" TargetType="Button">
-      <Setter Property="Height" Value="24"/>
-      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="Height" Value="26"/>
+      <Setter Property="Padding" Value="10,0"/>
       <Setter Property="Background" Value="{DynamicResource DangerBg}"/>
       <Setter Property="Foreground" Value="{DynamicResource DangerFg}"/>
-      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="13" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
@@ -1530,8 +1530,10 @@ $xamlText = @'
                           <ColumnDefinition Width="*"/>
                           <ColumnDefinition Width="26"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="1" Text="▾" FontSize="11" Foreground="{DynamicResource TextSecondary}"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Path Grid.Column="1" Width="9" Height="6" Data="M 1,1 L 4.5,4.5 L 8,1"
+                              Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.4"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
                       </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
@@ -1614,8 +1616,10 @@ $xamlText = @'
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
               <Border x:Name="chkBox" Width="17" Height="17" CornerRadius="4.5"
                       Background="{DynamicResource CheckBoxBg}" BorderBrush="{DynamicResource CheckBoxBorder}" BorderThickness="1.5" Margin="0,0,7,0">
-                <TextBlock x:Name="chkMark" Text="✓" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource PrimaryFg}"
-                           HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+                <Path x:Name="chkMark" Width="10" Height="8" Data="M 1,4 L 3.8,6.8 L 9,1.2"
+                      Stroke="{DynamicResource PrimaryFg}" StrokeThickness="1.8"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
               </Border>
               <ContentPresenter VerticalAlignment="Center"/>
             </StackPanel>
@@ -1656,28 +1660,38 @@ $xamlText = @'
 
         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
           <Image x:Name="AppIconImg" Width="20" Height="20" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
-          <TextBlock Text="视频下载器" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
-          <Border Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="VerBadge" Text="v1.6.3" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
-          </Border>
+          <TextBlock Text="视频下载器" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+          <TextBlock x:Name="VerBadge" Text="v1.6.3" FontSize="12" Foreground="{DynamicResource TextMuted}" Margin="8,1,0,0" VerticalAlignment="Center"/>
         </StackPanel>
 
-        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0">
-          <Border x:Name="SiteChip" Background="{DynamicResource ChipNeutralBg}" CornerRadius="10" Padding="8,3" Margin="0,0,6,0">
-            <TextBlock x:Name="SiteChipText" Text="Bilibili" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipNeutralFg}"/>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0">
+          <Border x:Name="SiteChip" Background="Transparent" Padding="0">
+            <TextBlock x:Name="SiteChipText" Text="Bilibili" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
           </Border>
-          <Border x:Name="CookieChip" Background="{DynamicResource ChipOkBg}" CornerRadius="10" Padding="8,3" Visibility="Collapsed">
-            <StackPanel Orientation="Horizontal">
-              <Ellipse x:Name="CookieDot" Width="6" Height="6" Fill="{DynamicResource ChipOkFg}" Margin="0,0,5,0" VerticalAlignment="Center"/>
-              <TextBlock x:Name="CookieChipText" Text="已登录" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipOkFg}"/>
+          <Border x:Name="CookieChip" Background="Transparent" Padding="0" Margin="6,0,0,0" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="·" FontSize="12" Foreground="{DynamicResource TextMuted}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+              <TextBlock x:Name="CookieChipText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
             </StackPanel>
           </Border>
         </StackPanel>
 
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" Content="☾" FontSize="13.5" ToolTip="切换深浅色"/>
-          <Button x:Name="MinBtn"   Style="{StaticResource IconBtn}" Content="─" ToolTip="最小化"/>
-          <Button x:Name="CloseBtn" Style="{StaticResource IconBtn}" Content="✕" ToolTip="关闭"/>
+          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" ToolTip="切换深浅色">
+            <Path x:Name="ThemeIconPath" Width="14" Height="14" Stretch="Uniform"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Fill="Transparent"/>
+          </Button>
+          <Button x:Name="MinBtn" Style="{StaticResource IconBtn}" ToolTip="最小化">
+            <Path Width="11" Height="11" Data="M 1,6 L 10,6"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Button>
+          <Button x:Name="CloseBtn" Style="{StaticResource IconBtn}" ToolTip="关闭">
+            <Path Width="11" Height="11" Data="M 2,2 L 9,9 M 9,2 L 2,9"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Button>
         </StackPanel>
       </Grid>
 
@@ -1694,17 +1708,17 @@ $xamlText = @'
                          Text="读取中..."
                          FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"
                          TextWrapping="Wrap" MaxHeight="44" TextTrimming="CharacterEllipsis"/>
-              <Border x:Name="NewJobTag" Grid.Column="1" Visibility="Collapsed" Background="{DynamicResource ChipBlueBg}"
-                      CornerRadius="8" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Top">
-                <TextBlock Text="待加入" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+              <Border x:Name="NewJobTag" Grid.Column="1" Visibility="Collapsed" Background="Transparent"
+                      Padding="0" Margin="8,2,0,0" VerticalAlignment="Top">
+                <TextBlock Text="待加入" FontSize="12" Foreground="{DynamicResource TextSecondary}"/>
               </Border>
             </Grid>
             <TextBlock x:Name="VideoMetaText"
                        Text="解析中，可直接点开始"
-                       FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                       FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
             <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
-              <TextBlock Text="保存到：" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-              <TextBlock x:Name="DestDirText" Text="" FontSize="11" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" MaxWidth="430"/>
+              <TextBlock Text="保存到：" FontSize="12" Foreground="{DynamicResource TextMuted}"/>
+              <TextBlock x:Name="DestDirText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" MaxWidth="420"/>
             </StackPanel>
             <ProgressBar x:Name="ProbeBar" IsIndeterminate="True" Height="3" Margin="0,9,0,0"
                          Foreground="{DynamicResource ProgFillBg}" Background="{DynamicResource ProgTrackBg}" BorderThickness="0"/>
@@ -1715,26 +1729,26 @@ $xamlText = @'
         <UniformGrid x:Name="ModeGrid" Columns="4" Margin="18,0,11,9">
           <RadioButton x:Name="ModeBestMp4" GroupName="DlMode" Style="{StaticResource ModeTile}" IsChecked="True">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="最高画质" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="MP4" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="最高画质" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="MP4" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="Mode1080" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="最高 1080P" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="省空间" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="最高 1080P" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="省空间" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="ModeVideoOnly" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="只要画面" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="无声" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="只要画面" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="无声" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="ModeAudioMp3" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="只要声音" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="MP3" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="只要声音" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="MP3" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
         </UniformGrid>
@@ -1746,10 +1760,10 @@ $xamlText = @'
             <ColumnDefinition Width="*"/>
           </Grid.ColumnDefinitions>
           <Button x:Name="AdvToggleBtn" Grid.Column="0" Style="{StaticResource TextLinkBtn}"
-                  Content="更多选项（画质 / 选集 / 字幕）▾" HorizontalAlignment="Left"/>
-          <Border x:Name="MultiPChip" Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="10" Padding="8,3"
+                  Content="更多选项（画质 / 选集 / 字幕）" HorizontalAlignment="Left"/>
+          <Border x:Name="MultiPChip" Grid.Column="1" Background="Transparent" Padding="4,2"
                   HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" Cursor="Hand" ToolTip="展开选集">
-            <TextBlock x:Name="MultiPChipText" Text="多P" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+            <TextBlock x:Name="MultiPChipText" Text="多P" FontSize="12" Foreground="{DynamicResource TextSecondary}"/>
           </Border>
         </Grid>
 
@@ -1764,11 +1778,11 @@ $xamlText = @'
                 <ColumnDefinition Width="*"/>
               </Grid.ColumnDefinitions>
               <StackPanel Grid.Column="0">
-                <TextBlock Text="画面" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <TextBlock Text="画面" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                 <ComboBox x:Name="VideoCombo"/>
               </StackPanel>
               <StackPanel Grid.Column="2">
-                <TextBlock Text="声音" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <TextBlock Text="声音" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                 <ComboBox x:Name="AudioCombo"/>
               </StackPanel>
             </Grid>
@@ -1776,7 +1790,7 @@ $xamlText = @'
             <Border x:Name="TrackWarnBanner" Visibility="Collapsed" Background="{DynamicResource WarnBannerBg}"
                     BorderBrush="{DynamicResource WarnBannerBorder}" BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,9,0,0">
               <TextBlock x:Name="TrackWarnText" Text="画面和声音至少选一个。"
-                         FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource WarnBannerFg}" TextWrapping="Wrap"/>
+                         FontSize="12" FontWeight="Medium" Foreground="{DynamicResource WarnBannerFg}" TextWrapping="Wrap"/>
             </Border>
 
             <StackPanel x:Name="MultiPPanel" Visibility="Collapsed" Margin="0,10,0,0">
@@ -1788,7 +1802,7 @@ $xamlText = @'
                   <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                  <TextBlock x:Name="MultiPLabel" Text="选集" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBlock x:Name="MultiPLabel" Text="选集" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                   <ComboBox x:Name="MultiPModeCombo">
                     <ComboBoxItem Content="只下当前集" IsSelected="True"/>
                     <ComboBoxItem Content="全部下载"/>
@@ -1796,7 +1810,7 @@ $xamlText = @'
                   </ComboBox>
                 </StackPanel>
                 <StackPanel Grid.Column="2">
-                  <TextBlock Text="集数（如 1-5,8）" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBlock Text="集数（如 1-5,8）" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                   <TextBox x:Name="MultiPRangeBox" IsEnabled="False" Text="1"/>
                 </StackPanel>
               </Grid>
@@ -1806,7 +1820,7 @@ $xamlText = @'
             <StackPanel>
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <CheckBox x:Name="SubEnableCheck" Content="加字幕"/>
-                <TextBlock x:Name="SubStatusHint" Text="解析中..." FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                <TextBlock x:Name="SubStatusHint" Text="解析中..." FontSize="12" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
               </StackPanel>
 
               <StackPanel x:Name="SubOptionsPanel" Visibility="Collapsed" Margin="0,9,0,0">
@@ -1817,11 +1831,11 @@ $xamlText = @'
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0">
-                    <TextBlock Text="主字幕" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <TextBlock Text="主字幕" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
                     <ComboBox x:Name="SubPriCombo"/>
                   </StackPanel>
                   <StackPanel Grid.Column="2">
-                    <TextBlock Text="副字幕" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <TextBlock Text="副字幕" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
                     <ComboBox x:Name="SubSecCombo"/>
                   </StackPanel>
                 </Grid>
@@ -1854,8 +1868,8 @@ $xamlText = @'
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="准备中..." FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
-            <TextBlock x:Name="ProgPctText" Grid.Column="1" Text="0.0%" FontSize="12.5" FontWeight="Bold" Foreground="{DynamicResource LinkFg}" Margin="8,0,0,0"/>
+            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="准备中..." FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="ProgPctText" Grid.Column="1" Text="0.0%" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource LinkFg}" Margin="8,0,0,0"/>
           </Grid>
 
           <Grid x:Name="ProgTrack" Height="7" Margin="0,9,0,8">
@@ -1863,7 +1877,7 @@ $xamlText = @'
             <Border x:Name="ProgFill" Background="{DynamicResource ProgFillBg}" CornerRadius="3.5" HorizontalAlignment="Left" Width="0"/>
           </Grid>
 
-          <TextBlock x:Name="ProgDetailText" Text="连接中..." FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="ProgDetailText" Text="连接中..." FontSize="12" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
       </Border>
 
@@ -1877,31 +1891,32 @@ $xamlText = @'
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock Grid.Column="0" Text="下载队列" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
-            <Border Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="8,2" Margin="8,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
-              <TextBlock x:Name="QueueSummaryText" Text="进行中 1" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
-            </Border>
-            <Button x:Name="ClearDoneQueueBtn" Grid.Column="2" Style="{StaticResource TextLinkBtn}" Content="清空已完成" FontSize="11" Padding="6,2" Visibility="Collapsed"/>
+            <TextBlock Grid.Column="0" Text="下载队列" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="QueueSummaryText" Grid.Column="1" Text="处理中 1" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+            <Button x:Name="ClearDoneQueueBtn" Grid.Column="2" Style="{StaticResource TextLinkBtn}" Content="清空已完成" FontSize="12" Padding="6,2" Visibility="Collapsed"/>
           </Grid>
 
-          <ScrollViewer MaxHeight="185" VerticalScrollBarVisibility="Auto">
+          <ScrollViewer x:Name="QueueScrollViewer" MaxHeight="185" VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="QueueItemsHost"/>
           </ScrollViewer>
         </StackPanel>
       </Border>
 
       <!-- 5. Completion / Result Banner -->
-      <Border x:Name="ResultCard" Visibility="Collapsed" Background="{DynamicResource ChipOkBg}" CornerRadius="14" Margin="18,0,18,12" Padding="14,12">
+      <Border x:Name="ResultCard" Visibility="Collapsed" Background="{DynamicResource SurfaceBg}" BorderBrush="{DynamicResource SurfaceBorder}" BorderThickness="1" CornerRadius="14" Margin="18,0,18,12" Padding="14,12">
         <StackPanel>
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Border x:Name="ResultIconBg" Width="22" Height="22" CornerRadius="11" Background="{DynamicResource ChipOkFg}" Margin="0,0,9,0">
-              <TextBlock x:Name="ResultIconText" Text="✓" Foreground="{DynamicResource PrimaryFg}" FontSize="12.5" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Border x:Name="ResultIconBg" Width="20" Height="20" CornerRadius="10" Background="{DynamicResource TonalBg}" Margin="0,0,9,0">
+              <Path x:Name="ResultIconPath" Width="10" Height="10" Stretch="Uniform" Data="M 1,5 L 4,8 L 9,2"
+                    Stroke="{DynamicResource TextPrimary}" StrokeThickness="1.8"
+                    StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
-            <TextBlock x:Name="ResultTitleText" Text="下载完成" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="ResultTitleText" Text="下载完成" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
           </StackPanel>
-          <TextBlock x:Name="ResultDetailText" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="31,5,0,0" TextWrapping="Wrap"/>
-          <StackPanel x:Name="AutoCloseRow" Orientation="Horizontal" Margin="31,7,0,0" Visibility="Collapsed">
-            <TextBlock x:Name="CountdownText" Text="3 秒后自动关闭" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
+          <TextBlock x:Name="ResultDetailText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="29,5,0,0" TextWrapping="Wrap"/>
+          <StackPanel x:Name="AutoCloseRow" Orientation="Horizontal" Margin="29,7,0,0" Visibility="Collapsed">
+            <TextBlock x:Name="CountdownText" Text="3 秒后自动关闭" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
             <Button x:Name="StayOpenBtn" Style="{StaticResource TextLinkBtn}" Content="不关闭" Margin="8,0,0,0" Padding="6,2"/>
           </StackPanel>
         </StackPanel>
@@ -1981,19 +1996,20 @@ $script:App = @{
     CloseTimer      = $null
     QueueUiDirty    = $false
     LastQueueRedraw = [DateTime]::MinValue
+    QueueRowMap     = @{}
     CachedEncoder   = $null
 }
 
 $ctrlNames = @(
-    'OuterCard','CardShadow','TopBar','AppIconImg','VerBadge','SiteChip','SiteChipText','CookieChip','CookieDot','CookieChipText','ThemeBtn','MinBtn','CloseBtn',
+    'OuterCard','CardShadow','TopBar','AppIconImg','VerBadge','SiteChip','SiteChipText','CookieChip','CookieChipText','ThemeBtn','ThemeIconPath','MinBtn','CloseBtn',
     'DraftPanel','VideoTitleText','NewJobTag','VideoMetaText','DestDirText','ProbeBar',
     'ModeGrid','ModeBestMp4','Mode1080','ModeVideoOnly','ModeAudioMp3',
     'AdvToggleRow','AdvToggleBtn','MultiPChip','MultiPChipText','AdvDrawer',
     'VideoCombo','AudioCombo','TrackWarnBanner','TrackWarnText','MultiPPanel','MultiPLabel','MultiPModeCombo','MultiPRangeBox',
     'SubEnableCheck','SubStatusHint','SubOptionsPanel','SubPriCombo','SubSecCombo','SubMethodCombo','SubDelRawCheck','SubKeepAssCheck',
     'ProgressCard','ProgStageText','ProgPctText','ProgTrack','ProgFill','ProgDetailText',
-    'QueueCard','QueueSummaryText','ClearDoneQueueBtn','QueueItemsHost',
-    'ResultCard','ResultIconBg','ResultIconText','ResultTitleText','ResultDetailText','AutoCloseRow','CountdownText','StayOpenBtn',
+    'QueueCard','QueueSummaryText','ClearDoneQueueBtn','QueueScrollViewer','QueueItemsHost',
+    'ResultCard','ResultIconBg','ResultIconPath','ResultTitleText','ResultDetailText','AutoCloseRow','CountdownText','StayOpenBtn',
     'AutoCloseCheck','IdleActions','CancelIdleBtn','StartBtn','RunActions','StopBtn','DoneActions','RetryBtn','OpenFolderBtn','FinishCloseBtn'
 )
 foreach ($cn in $ctrlNames) { $script:App[$cn] = $window.FindName($cn) }
@@ -2125,16 +2141,28 @@ function Apply-AppTheme([bool]$dark) {
         }
     }
     foreach ($k in $palette.Keys) { $script:App.Win.Resources[$k] = $bc.ConvertFromString($palette[$k]) }
-    $script:App.ThemeBtn.Content = if ($dark) { '☀' } else { '☾' }
+    if ($script:App.ThemeIconPath) {
+        # Sun icon (when dark -> switch to light) vs Moon crescent (when light -> switch to dark)
+        $geo = if ($dark) {
+            'M 12,8 A 4,4 0 1 0 12,16 A 4,4 0 1 0 12,8 M 12,2 L 12,4 M 12,20 L 12,22 M 4.9,4.9 L 6.3,6.3 M 17.7,17.7 L 19.1,19.1 M 2,12 L 4,12 M 20,12 L 22,12 M 4.9,19.1 L 6.3,17.7 M 17.7,6.3 L 19.1,4.9'
+        } else {
+            'M 20,14.5 A 8,8 0 1 1 9.5,4 A 6.5,6.5 0 0 0 20,14.5 Z'
+        }
+        try { $script:App.ThemeIconPath.Data = [System.Windows.Media.Geometry]::Parse($geo) } catch {}
+    }
     $script:App.ThemeBtn.ToolTip = if ($dark) { '切浅色' } else { '切深色' }
     $script:App.CardShadow.Opacity = if ($dark) { 0.48 } else { 0.16 }
     Update-CookieChipVisual
     if ($script:App.ResultCard.Visibility -eq 'Visible') {
         $ok = $script:App.LastResultOk
-        $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'ChipOkBg' } else { 'DangerBg' })]
-        $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
-        $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
-        $script:App.CountdownText.Foreground   = $script:App.Win.Resources['ChipOkFg']
+        $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBg' } else { 'DangerBg' })]
+        $script:App.ResultCard.BorderBrush     = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBorder' } else { 'DangerBg' })]
+        $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'TonalBg' } else { 'DangerFg' })]
+        if ($script:App.ResultIconPath) {
+            $script:App.ResultIconPath.Stroke  = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'PrimaryFg' })]
+        }
+        $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'DangerFg' })]
+        $script:App.CountdownText.Foreground   = $script:App.Win.Resources['TextSecondary']
     }
     $script:App.QueueUiDirty = $true
 }
@@ -2143,18 +2171,15 @@ function Update-CookieChipVisual {
     $j = $script:App.DraftJob
     if (-not $j) { $script:App.CookieChip.Visibility = 'Collapsed'; return }
     $hasLocal = [bool](Resolve-CookieFile $j.site)
+    # Synced or local Cookie does NOT prove verified login: show honest plain text without green badge or dot.
     if ($j.cookieSynced) {
         $script:App.CookieChip.Visibility     = 'Visible'
-        $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipOkBg']
-        $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipOkFg']
-        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipOkFg']
-        $script:App.CookieChipText.Text       = '已登录'
+        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['TextSecondary']
+        $script:App.CookieChipText.Text       = if ($j.syncedFile -eq 'session') { '已带当前页 Cookie' } else { '已同步 Cookie（未验活）' }
     } elseif ($hasLocal) {
         $script:App.CookieChip.Visibility     = 'Visible'
-        $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipBlueBg']
-        $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipBlueFg']
-        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipBlueFg']
-        $script:App.CookieChipText.Text       = '本地 Cookie'
+        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['TextSecondary']
+        $script:App.CookieChipText.Text       = '本地 Cookie（未验活）'
     } else {
         $script:App.CookieChip.Visibility     = 'Collapsed'
     }
@@ -2317,6 +2342,9 @@ function Render-QueuePanel {
     $busyQ = Has-RunningOrWaitingTasks
     $showQueue = ($tasks.Count -ge 2) -or ($script:App.HasPendingDraft -and $tasks.Count -ge 1)
 
+    if (-not $script:App.ContainsKey('QueueRowMap') -or $null -eq $script:App.QueueRowMap) {
+        $script:App.QueueRowMap = @{}
+    }
     if (-not $showQueue) {
         $script:App.QueueCard.Visibility = 'Collapsed'
         return
@@ -2335,57 +2363,136 @@ function Render-QueuePanel {
     if ($waitCnt -gt 0) { $parts.Add("排队 $waitCnt") }
     if ($doneCnt -gt 0) { $parts.Add("完成 $doneCnt") }
     if ($errCnt -gt 0)  { $parts.Add("异常 $errCnt") }
+    $res = $script:App.Win.Resources
     $script:App.QueueSummaryText.Text = if ($parts.Count -gt 0) { $parts -join ' · ' } else { '队列空闲' }
+    $script:App.QueueSummaryText.Foreground = if ($errCnt -gt 0 -and $res.Contains('DangerFg')) { $res['DangerFg'] } else { $res['TextSecondary'] }
     $script:App.ClearDoneQueueBtn.Visibility = if ($doneCnt -gt 0 -or $errCnt -gt 0) { 'Visible' } else { 'Collapsed' }
 
+    $sv = if ($script:App.ContainsKey('QueueScrollViewer')) { $script:App.QueueScrollViewer } else { $null }
+    $savedOffset = if ($sv) { $sv.VerticalOffset } else { 0.0 }
+
     $hostPanel = $script:App.QueueItemsHost
-    $hostPanel.Children.Clear()
-    $res = $script:App.Win.Resources
+    $rowMap = $script:App.QueueRowMap
+    $activeIds = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($t in $tasks) { [void]$activeIds.Add([int]$t.Id) }
 
-    foreach ($t in $tasks) {
-        $rowBorder = [System.Windows.Controls.Border]::new()
-        $rowBorder.Background = $res['CardBg']
-        $rowBorder.BorderBrush = $res['SurfaceBorder']
-        $rowBorder.BorderThickness = [System.Windows.Thickness]::new(1)
-        $rowBorder.CornerRadius = [System.Windows.CornerRadius]::new(10)
-        $rowBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
-        $rowBorder.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
-
-        $sp = [System.Windows.Controls.StackPanel]::new()
-        $topGrid = [System.Windows.Controls.Grid]::new()
-        [void]$topGrid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
-        $cAuto = [System.Windows.Controls.ColumnDefinition]::new(); $cAuto.Width = [System.Windows.GridLength]::Auto
-        [void]$topGrid.ColumnDefinitions.Add($cAuto)
-
-        $titleTb = [System.Windows.Controls.TextBlock]::new()
-        $titleTb.Text = "[$($t.Site)] $($t.Title)"
-        $titleTb.FontSize = 12
-        $titleTb.FontWeight = 'SemiBold'
-        $titleTb.Foreground = $res['TextPrimary']
-        $titleTb.TextTrimming = 'CharacterEllipsis'
-        $titleTb.VerticalAlignment = 'Center'
-        [System.Windows.Controls.Grid]::SetColumn($titleTb, 0)
-        [void]$topGrid.Children.Add($titleTb)
-
-        $btn = [System.Windows.Controls.Button]::new()
-        $btn.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
-        $btn.Tag = $t.Id
-        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
-            $btn.Style = $res['MiniDangerBtn']; $btn.Content = '停止'
-            $btn.Add_Click({ param($s,$e); Stop-TaskById ([int]$s.Tag) })
-        } elseif ($t.Status -eq 'waiting') {
-            $btn.Style = $res['MiniActionBtn']; $btn.Content = '移除'
-            $btn.Add_Click({ param($s,$e); Remove-WaitingTaskById ([int]$s.Tag) })
-        } elseif ($t.Status -eq 'done') {
-            $btn.Style = $res['MiniActionBtn']; $btn.Content = '打开目录'
-            $btn.Add_Click({ param($s,$e); Open-TaskFolderById ([int]$s.Tag) })
-        } else {
-            $btn.Style = $res['MiniActionBtn']; $btn.Content = '重试'
-            $btn.Add_Click({ param($s,$e); Retry-TaskById ([int]$s.Tag) })
+    # Remove controls ONLY for tasks no longer in $tasks (preserves row identity, focus & scroll for remaining rows)
+    foreach ($staleId in @($rowMap.Keys)) {
+        if (-not $activeIds.Contains([int]$staleId)) {
+            $oldEntry = $rowMap[$staleId]
+            if ($oldEntry -and $oldEntry.Row) { [void]$hostPanel.Children.Remove($oldEntry.Row) }
+            $rowMap.Remove($staleId)
         }
-        [System.Windows.Controls.Grid]::SetColumn($btn, 1)
-        [void]$topGrid.Children.Add($btn)
-        [void]$sp.Children.Add($topGrid)
+    }
+
+    $warnBrush = if ($res.Contains('WarnBannerFg')) { $res['WarnBannerFg'] } else { $res['DangerFg'] }
+    $idx = 0
+    foreach ($t in $tasks) {
+        $tid = [int]$t.Id
+        $isActive = ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning'))
+        $btnKind = if ($isActive) { 'stop' } elseif ($t.Status -eq 'waiting') { 'remove' } elseif ($t.Status -eq 'done') { 'open' } else { 'retry' }
+
+        $entry = $rowMap[$tid]
+        if ($null -eq $entry) {
+            $rowBorder = [System.Windows.Controls.Border]::new()
+            $rowBorder.BorderThickness = [System.Windows.Thickness]::new(1)
+            $rowBorder.CornerRadius = [System.Windows.CornerRadius]::new(10)
+            $rowBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+            $rowBorder.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
+
+            $sp = [System.Windows.Controls.StackPanel]::new()
+            $topGrid = [System.Windows.Controls.Grid]::new()
+            [void]$topGrid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+            $cAuto = [System.Windows.Controls.ColumnDefinition]::new(); $cAuto.Width = [System.Windows.GridLength]::Auto
+            [void]$topGrid.ColumnDefinitions.Add($cAuto)
+
+            $titleTb = [System.Windows.Controls.TextBlock]::new()
+            $titleTb.FontSize = 13
+            $titleTb.FontWeight = 'SemiBold'
+            $titleTb.TextTrimming = 'CharacterEllipsis'
+            $titleTb.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($titleTb, 0)
+            [void]$topGrid.Children.Add($titleTb)
+
+            # Explicit button only (never bind destructive Stop/Remove to whole row!)
+            $btn = [System.Windows.Controls.Button]::new()
+            $btn.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
+            $btn.Tag = $tid
+            $btn.Add_Click({
+                param($s, $e)
+                $idNow = [int]$s.Tag
+                $rm = if ($script:App.ContainsKey('QueueRowMap')) { $script:App.QueueRowMap[$idNow] } else { $null }
+                $k = if ($rm) { [string]$rm.BtnKind } else { '' }
+                switch ($k) {
+                    'stop'   { Stop-TaskById $idNow }
+                    'remove' { Remove-WaitingTaskById $idNow }
+                    'open'   { Open-TaskFolderById $idNow }
+                    'retry'  { Retry-TaskById $idNow }
+                }
+            })
+            [System.Windows.Controls.Grid]::SetColumn($btn, 1)
+            [void]$topGrid.Children.Add($btn)
+            [void]$sp.Children.Add($topGrid)
+
+            $subTb = [System.Windows.Controls.TextBlock]::new()
+            $subTb.FontSize = 12
+            $subTb.Margin = [System.Windows.Thickness]::new(0, 3, 0, 0)
+            $subTb.TextTrimming = 'CharacterEllipsis'
+            [void]$sp.Children.Add($subTb)
+
+            $barGrid = [System.Windows.Controls.Grid]::new()
+            $barGrid.Height = 4
+            $barGrid.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+            $bgBar = [System.Windows.Controls.Border]::new()
+            $bgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
+            $fgBar = [System.Windows.Controls.Border]::new()
+            $fgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
+            $fgBar.HorizontalAlignment = 'Left'
+            $fgBar.Width = 0
+            [void]$barGrid.Children.Add($bgBar)
+            [void]$barGrid.Children.Add($fgBar)
+            [void]$sp.Children.Add($barGrid)
+
+            $rowBorder.Child = $sp
+            $entry = @{
+                Row = $rowBorder; TitleTb = $titleTb; SubTb = $subTb
+                Btn = $btn; BtnKind = ''
+                BarGrid = $barGrid; BgBar = $bgBar; FgBar = $fgBar
+            }
+            $rowMap[$tid] = $entry
+            if ($idx -lt $hostPanel.Children.Count) {
+                $hostPanel.Children.Insert($idx, $rowBorder)
+            } else {
+                [void]$hostPanel.Children.Add($rowBorder)
+            }
+        } else {
+            # Keep order synced without destroying control identity
+            $curPos = $hostPanel.Children.IndexOf($entry.Row)
+            if ($curPos -ne $idx) {
+                if ($curPos -ge 0) { $hostPanel.Children.RemoveAt($curPos) }
+                if ($idx -lt $hostPanel.Children.Count) { $hostPanel.Children.Insert($idx, $entry.Row) }
+                else { [void]$hostPanel.Children.Add($entry.Row) }
+            }
+        }
+
+        # Theme & content update in-place
+        $entry.Row.Background  = $res['CardBg']
+        $entry.Row.BorderBrush = $res['SurfaceBorder']
+        $entry.TitleTb.Text = "[$($t.Site)] $($t.Title)"
+        $entry.TitleTb.Foreground = $res['TextPrimary']
+
+        if ($entry.BtnKind -ne $btnKind) {
+            $entry.BtnKind = $btnKind
+            switch ($btnKind) {
+                'stop'   { $entry.Btn.Style = $res['MiniDangerBtn']; $entry.Btn.Content = '停止' }
+                'remove' { $entry.Btn.Style = $res['MiniActionBtn']; $entry.Btn.Content = '移除' }
+                'open'   { $entry.Btn.Style = $res['MiniActionBtn']; $entry.Btn.Content = '打开目录' }
+                default  { $entry.Btn.Style = $res['MiniActionBtn']; $entry.Btn.Content = '重试' }
+            }
+        } else {
+            # Refresh style reference in case theme toggled
+            $entry.Btn.Style = if ($btnKind -eq 'stop') { $res['MiniDangerBtn'] } else { $res['MiniActionBtn'] }
+        }
 
         $subText = switch ($t.Status) {
             'waiting'     { "排队中 · $($t.ModeSummary)" }
@@ -2399,32 +2506,31 @@ function Render-QueuePanel {
             'cancelled'   { '已停止' }
             default       { "失败：$($t.ErrorMsg)" }
         }
-        $subTb = [System.Windows.Controls.TextBlock]::new()
-        $subTb.Text = $subText
-        $subTb.FontSize = 11
-        $subTb.Margin = [System.Windows.Thickness]::new(0, 3, 0, 0)
-        $subTb.TextTrimming = 'CharacterEllipsis'
-        $subTb.Foreground = if ($t.Status -eq 'done') { $res['ChipOkFg'] } elseif ($t.Status -in @('error','cancelled')) { $res['DangerFg'] } else { $res['TextSecondary'] }
-        [void]$sp.Children.Add($subTb)
-
-        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
-            $barGrid = [System.Windows.Controls.Grid]::new()
-            $barGrid.Height = 4
-            $barGrid.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
-            $bgBar = [System.Windows.Controls.Border]::new()
-            $bgBar.Background = $res['ProgTrackBg']; $bgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
-            $fgBar = [System.Windows.Controls.Border]::new()
-            $fgBar.Background = $res['ProgFillBg']; $fgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
-            $fgBar.HorizontalAlignment = 'Left'
-            $pctClamped = [Math]::Max(2.0, [Math]::Min(100.0, [double]$t.Pct))
-            $fgBar.Width = [Math]::Round(465.0 * ($pctClamped / 100.0), 1)
-            [void]$barGrid.Children.Add($bgBar)
-            [void]$barGrid.Children.Add($fgBar)
-            [void]$sp.Children.Add($barGrid)
+        $entry.SubTb.Text = $subText
+        $entry.SubTb.Foreground = if ($t.Status -in @('error','cancelled')) {
+            $res['DangerFg']
+        } elseif ($t.Status -eq 'done' -and -not [string]::IsNullOrWhiteSpace($t.SubWarning)) {
+            $warnBrush
+        } else {
+            $res['TextSecondary']
         }
 
-        $rowBorder.Child = $sp
-        [void]$hostPanel.Children.Add($rowBorder)
+        if ($isActive) {
+            $entry.BarGrid.Visibility = 'Visible'
+            $entry.BgBar.Background = $res['ProgTrackBg']
+            $entry.FgBar.Background = $res['ProgFillBg']
+            # True 0-100 progress (never fabricate a 2% minimum bar!)
+            $pctClamped = [Math]::Max(0.0, [Math]::Min(100.0, [double]$t.Pct))
+            $trackW = if ($entry.BarGrid.ActualWidth -gt 10) { $entry.BarGrid.ActualWidth } else { 465.0 }
+            $entry.FgBar.Width = [Math]::Round($trackW * ($pctClamped / 100.0), 1)
+        } else {
+            $entry.BarGrid.Visibility = 'Collapsed'
+        }
+        $idx++
+    }
+
+    if ($sv -and $savedOffset -gt 0 -and [Math]::Abs($sv.VerticalOffset - $savedOffset) -gt 0.5) {
+        $sv.ScrollToVerticalOffset($savedOffset)
     }
     $script:App.QueueUiDirty = $false
     $script:App.LastQueueRedraw = [DateTime]::UtcNow
@@ -2485,10 +2591,17 @@ function Show-CompletionSummary {
     $ok = ($errList.Count -eq 0 -and $doneList.Count -gt 0)
     $script:App.LastResultOk = $ok
 
-    $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'ChipOkBg' } else { 'DangerBg' })]
-    $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
-    $script:App.ResultIconText.Text        = if ($ok) { '✓' } else { '!' }
-    $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
+    $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBg' } else { 'DangerBg' })]
+    $script:App.ResultCard.BorderBrush     = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBorder' } else { 'DangerBg' })]
+    $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'TonalBg' } else { 'DangerFg' })]
+    if ($script:App.ResultIconPath) {
+        $script:App.ResultIconPath.Stroke  = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'PrimaryFg' })]
+        try {
+            $script:App.ResultIconPath.Data = [System.Windows.Media.Geometry]::Parse($(if ($ok) { 'M 1,5 L 4,8 L 9,2' } else { 'M 5,1 L 5,6 M 5,8.5 L 5,9' }))
+        } catch {}
+    }
+    $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'DangerFg' })]
+    $script:App.CountdownText.Foreground   = $script:App.Win.Resources['TextSecondary']
     $script:App.RetryBtn.Visibility        = if ($errList.Count -gt 0) { 'Visible' } else { 'Collapsed' }
     $script:App.OpenFolderBtn.Visibility   = if ($doneList.Count -gt 0) { 'Visible' } else { 'Collapsed' }
 
@@ -2574,6 +2687,7 @@ function Load-DraftJob($j) {
     $script:App.VideoMetaText.Text  = '解析中，可直接点开始'
     $script:App.DestDirText.Text    = $effDir
     $script:App.ProbeBar.Visibility = 'Visible'
+    $script:App.ProbeBar.IsIndeterminate = $true
     $script:App.MultiPChip.Visibility  = 'Collapsed'
     $script:App.MultiPPanel.Visibility = 'Collapsed'
     $script:App.MultiPModeCombo.SelectedIndex = 0
@@ -2620,7 +2734,8 @@ function Start-DraftProbe {
     $j = $script:App.DraftJob
     if (-not $j) { return }
     if ($PreviewMode) {
-        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.ProbeBar.IsIndeterminate = $false
+        $script:App.ProbeBar.Visibility = 'Hidden'
         $script:App.VideoMetaText.Text = '示例频道 · 12:34 · 最高 4K · 3 条字幕'
         $script:App.SyncingUi = $true
         $script:App.VideoCombo.Items.Clear()
@@ -2655,7 +2770,8 @@ function Start-DraftProbe {
         return
     }
     if (-not (Test-Path -LiteralPath $YtDlpExe)) {
-        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.ProbeBar.IsIndeterminate = $false
+        $script:App.ProbeBar.Visibility = 'Hidden'
         $script:App.VideoMetaText.Text = '缺少 yt-dlp.exe，请先打开主程序'
         return
     }
@@ -2698,7 +2814,8 @@ function Start-DraftProbe {
 }
 
 function Apply-DraftProbeResults {
-    $script:App.ProbeBar.Visibility = 'Collapsed'
+    $script:App.ProbeBar.IsIndeterminate = $false
+    $script:App.ProbeBar.Visibility = 'Hidden'
     if (-not (Test-Path -LiteralPath $script:App.ProbeOut)) {
         $script:App.VideoMetaText.Text = '可直接点开始下载'
         $script:App.SubHintBase = '无字幕'
@@ -2894,7 +3011,8 @@ function Enqueue-CurrentDraft {
 
     Stop-DraftProbe
     if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
-    $script:App.ProbeBar.Visibility = 'Collapsed'
+    $script:App.ProbeBar.IsIndeterminate = $false
+    $script:App.ProbeBar.Visibility = 'Hidden'
 
     $selMode     = Get-SelectedMode
     $noVideo     = ($script:App.VideoCombo.SelectedIndex -eq 1)
@@ -2987,7 +3105,7 @@ function Enqueue-CurrentDraft {
     if ($script:App.AdvExpanded) {
         $script:App.AdvExpanded = $false
         $script:App.AdvDrawer.Visibility = 'Collapsed'
-        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）▾'
+        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）'
     }
     $script:App.QueueUiDirty = $true
     Pump-TaskQueue
@@ -3021,7 +3139,8 @@ function Enqueue-QuickJob($jobObj) {
         $script:App.SiteChipText.Text = $jobObj.site
         $script:App.VideoTitleText.Text = $jobObj.title
         $script:App.DestDirText.Text = $task.EffDir
-        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.ProbeBar.IsIndeterminate = $false
+        $script:App.ProbeBar.Visibility = 'Hidden'
         Update-CookieChipVisual
     }
     $script:App.QueueUiDirty = $true
@@ -4183,18 +4302,19 @@ $script:App.PollTimer.Add_Tick({
             if ($fp.HasTime -and $fp.OutSec -gt 0.0) {
                 $spdPart = if ($fp.Speed) { " · 倍速 $($fp.Speed)" } elseif ($fp.Fps) { " · $($fp.Fps)fps" } else { '' }
                 if ($t.BurnTotalSec -gt 0.1) {
-                    $t.Pct = [Math]::Round([Math]::Min(99.5, [Math]::Max(0.5, ($fp.OutSec / $t.BurnTotalSec) * 100.0)), 1)
+                    $t.Pct = [Math]::Round([Math]::Min(100.0, [Math]::Max(0.0, ($fp.OutSec / $t.BurnTotalSec) * 100.0)), 1)
                     $remSec = [Math]::Max(0.0, $t.BurnTotalSec - $fp.OutSec)
                     $rate = if ($fp.SpeedNum -gt 0.05) { $fp.SpeedNum } else { $fp.OutSec / $elapsed }
                     $etaPart = if ($rate -gt 0.05) { " · 剩余 $(Format-Duration ($remSec / $rate))" } else { '' }
                     $t.Detail = "$($t.BurnEncLabel) · $(Format-Duration $fp.OutSec) / $(Format-Duration $t.BurnTotalSec)$spdPart$etaPart"
                 } else {
-                    $t.Pct = [Math]::Round([Math]::Min(92.0, 12.0 + ($elapsed * 2.5)), 1)
+                    # Unknown total duration: keep genuine 0% instead of fabricating fake percentage.
+                    $t.Pct = 0.0
                     $frPart = if ($fp.Frame -gt 0) { "（第 $($fp.Frame) 帧）" } else { '' }
                     $t.Detail = "$($t.BurnEncLabel) · 已压制 $(Format-Duration $fp.OutSec)$frPart$spdPart"
                 }
             } else {
-                $t.Pct = [Math]::Round([Math]::Min(5.0, [Math]::Max(1.5, 1.5 + ($elapsed * 0.8))), 1)
+                $t.Pct = 0.0
                 $t.Detail = "$($t.BurnEncLabel) · 启动中（$([int][Math]::Floor($elapsed))s）..."
             }
             Sync-ActiveProgressUi -task $t -flushQueueNow $false
@@ -4319,10 +4439,10 @@ $script:App.AdvToggleBtn.Add_Click({
     $script:App.AdvExpanded = -not $script:App.AdvExpanded
     if ($script:App.AdvExpanded) {
         $script:App.AdvDrawer.Visibility = 'Visible'
-        $script:App.AdvToggleBtn.Content = '收起选项 ▴'
+        $script:App.AdvToggleBtn.Content = '收起选项'
     } else {
         $script:App.AdvDrawer.Visibility = 'Collapsed'
-        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）▾'
+        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）'
     }
 })
 
@@ -4330,7 +4450,7 @@ $script:App.MultiPChip.Add_MouseLeftButtonUp({
     if (-not $script:App.AdvExpanded) {
         $script:App.AdvExpanded = $true
         $script:App.AdvDrawer.Visibility = 'Visible'
-        $script:App.AdvToggleBtn.Content = '收起选项 ▴'
+        $script:App.AdvToggleBtn.Content = '收起选项'
     }
 })
 
@@ -4410,7 +4530,7 @@ $window.Add_ContentRendered({
         if ($ExpandForScreenshot) {
             $script:App.AdvExpanded = $true
             $script:App.AdvDrawer.Visibility = 'Visible'
-            $script:App.AdvToggleBtn.Content = '收起选项 ▴'
+            $script:App.AdvToggleBtn.Content = '收起选项'
             $script:App.SubEnableCheck.IsChecked = $true
             $script:App.SubOptionsPanel.Visibility = 'Visible'
             $script:App.Win.UpdateLayout()

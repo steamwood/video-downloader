@@ -125,16 +125,28 @@ function Apply-AppTheme([bool]$dark) {
         }
     }
     foreach ($k in $palette.Keys) { $script:App.Win.Resources[$k] = $bc.ConvertFromString($palette[$k]) }
-    $script:App.ThemeBtn.Content = if ($dark) { '☀' } else { '☾' }
+    if ($script:App.ThemeIconPath) {
+        # Sun icon (when dark -> switch to light) vs Moon crescent (when light -> switch to dark)
+        $geo = if ($dark) {
+            'M 12,8 A 4,4 0 1 0 12,16 A 4,4 0 1 0 12,8 M 12,2 L 12,4 M 12,20 L 12,22 M 4.9,4.9 L 6.3,6.3 M 17.7,17.7 L 19.1,19.1 M 2,12 L 4,12 M 20,12 L 22,12 M 4.9,19.1 L 6.3,17.7 M 17.7,6.3 L 19.1,4.9'
+        } else {
+            'M 20,14.5 A 8,8 0 1 1 9.5,4 A 6.5,6.5 0 0 0 20,14.5 Z'
+        }
+        try { $script:App.ThemeIconPath.Data = [System.Windows.Media.Geometry]::Parse($geo) } catch {}
+    }
     $script:App.ThemeBtn.ToolTip = if ($dark) { '切浅色' } else { '切深色' }
     $script:App.CardShadow.Opacity = if ($dark) { 0.48 } else { 0.16 }
     Update-CookieChipVisual
     if ($script:App.ResultCard.Visibility -eq 'Visible') {
         $ok = $script:App.LastResultOk
-        $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'ChipOkBg' } else { 'DangerBg' })]
-        $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
-        $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
-        $script:App.CountdownText.Foreground   = $script:App.Win.Resources['ChipOkFg']
+        $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBg' } else { 'DangerBg' })]
+        $script:App.ResultCard.BorderBrush     = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBorder' } else { 'DangerBg' })]
+        $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'TonalBg' } else { 'DangerFg' })]
+        if ($script:App.ResultIconPath) {
+            $script:App.ResultIconPath.Stroke  = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'PrimaryFg' })]
+        }
+        $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'DangerFg' })]
+        $script:App.CountdownText.Foreground   = $script:App.Win.Resources['TextSecondary']
     }
     $script:App.QueueUiDirty = $true
 }
@@ -143,18 +155,15 @@ function Update-CookieChipVisual {
     $j = $script:App.DraftJob
     if (-not $j) { $script:App.CookieChip.Visibility = 'Collapsed'; return }
     $hasLocal = [bool](Resolve-CookieFile $j.site)
+    # Synced or local Cookie does NOT prove verified login: show honest plain text without green badge or dot.
     if ($j.cookieSynced) {
         $script:App.CookieChip.Visibility     = 'Visible'
-        $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipOkBg']
-        $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipOkFg']
-        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipOkFg']
-        $script:App.CookieChipText.Text       = '已登录'
+        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['TextSecondary']
+        $script:App.CookieChipText.Text       = if ($j.syncedFile -eq 'session') { '已带当前页 Cookie' } else { '已同步 Cookie（未验活）' }
     } elseif ($hasLocal) {
         $script:App.CookieChip.Visibility     = 'Visible'
-        $script:App.CookieChip.Background     = $script:App.Win.Resources['ChipBlueBg']
-        $script:App.CookieDot.Fill            = $script:App.Win.Resources['ChipBlueFg']
-        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['ChipBlueFg']
-        $script:App.CookieChipText.Text       = '本地 Cookie'
+        $script:App.CookieChipText.Foreground = $script:App.Win.Resources['TextSecondary']
+        $script:App.CookieChipText.Text       = '本地 Cookie（未验活）'
     } else {
         $script:App.CookieChip.Visibility     = 'Collapsed'
     }
@@ -317,6 +326,9 @@ function Render-QueuePanel {
     $busyQ = Has-RunningOrWaitingTasks
     $showQueue = ($tasks.Count -ge 2) -or ($script:App.HasPendingDraft -and $tasks.Count -ge 1)
 
+    if (-not $script:App.ContainsKey('QueueRowMap') -or $null -eq $script:App.QueueRowMap) {
+        $script:App.QueueRowMap = @{}
+    }
     if (-not $showQueue) {
         $script:App.QueueCard.Visibility = 'Collapsed'
         return
@@ -335,57 +347,136 @@ function Render-QueuePanel {
     if ($waitCnt -gt 0) { $parts.Add("排队 $waitCnt") }
     if ($doneCnt -gt 0) { $parts.Add("完成 $doneCnt") }
     if ($errCnt -gt 0)  { $parts.Add("异常 $errCnt") }
+    $res = $script:App.Win.Resources
     $script:App.QueueSummaryText.Text = if ($parts.Count -gt 0) { $parts -join ' · ' } else { '队列空闲' }
+    $script:App.QueueSummaryText.Foreground = if ($errCnt -gt 0 -and $res.Contains('DangerFg')) { $res['DangerFg'] } else { $res['TextSecondary'] }
     $script:App.ClearDoneQueueBtn.Visibility = if ($doneCnt -gt 0 -or $errCnt -gt 0) { 'Visible' } else { 'Collapsed' }
 
+    $sv = if ($script:App.ContainsKey('QueueScrollViewer')) { $script:App.QueueScrollViewer } else { $null }
+    $savedOffset = if ($sv) { $sv.VerticalOffset } else { 0.0 }
+
     $hostPanel = $script:App.QueueItemsHost
-    $hostPanel.Children.Clear()
-    $res = $script:App.Win.Resources
+    $rowMap = $script:App.QueueRowMap
+    $activeIds = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($t in $tasks) { [void]$activeIds.Add([int]$t.Id) }
 
-    foreach ($t in $tasks) {
-        $rowBorder = [System.Windows.Controls.Border]::new()
-        $rowBorder.Background = $res['CardBg']
-        $rowBorder.BorderBrush = $res['SurfaceBorder']
-        $rowBorder.BorderThickness = [System.Windows.Thickness]::new(1)
-        $rowBorder.CornerRadius = [System.Windows.CornerRadius]::new(10)
-        $rowBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
-        $rowBorder.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
-
-        $sp = [System.Windows.Controls.StackPanel]::new()
-        $topGrid = [System.Windows.Controls.Grid]::new()
-        [void]$topGrid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
-        $cAuto = [System.Windows.Controls.ColumnDefinition]::new(); $cAuto.Width = [System.Windows.GridLength]::Auto
-        [void]$topGrid.ColumnDefinitions.Add($cAuto)
-
-        $titleTb = [System.Windows.Controls.TextBlock]::new()
-        $titleTb.Text = "[$($t.Site)] $($t.Title)"
-        $titleTb.FontSize = 12
-        $titleTb.FontWeight = 'SemiBold'
-        $titleTb.Foreground = $res['TextPrimary']
-        $titleTb.TextTrimming = 'CharacterEllipsis'
-        $titleTb.VerticalAlignment = 'Center'
-        [System.Windows.Controls.Grid]::SetColumn($titleTb, 0)
-        [void]$topGrid.Children.Add($titleTb)
-
-        $btn = [System.Windows.Controls.Button]::new()
-        $btn.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
-        $btn.Tag = $t.Id
-        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
-            $btn.Style = $res['MiniDangerBtn']; $btn.Content = '停止'
-            $btn.Add_Click({ param($s,$e); Stop-TaskById ([int]$s.Tag) })
-        } elseif ($t.Status -eq 'waiting') {
-            $btn.Style = $res['MiniActionBtn']; $btn.Content = '移除'
-            $btn.Add_Click({ param($s,$e); Remove-WaitingTaskById ([int]$s.Tag) })
-        } elseif ($t.Status -eq 'done') {
-            $btn.Style = $res['MiniActionBtn']; $btn.Content = '打开目录'
-            $btn.Add_Click({ param($s,$e); Open-TaskFolderById ([int]$s.Tag) })
-        } else {
-            $btn.Style = $res['MiniActionBtn']; $btn.Content = '重试'
-            $btn.Add_Click({ param($s,$e); Retry-TaskById ([int]$s.Tag) })
+    # Remove controls ONLY for tasks no longer in $tasks (preserves row identity, focus & scroll for remaining rows)
+    foreach ($staleId in @($rowMap.Keys)) {
+        if (-not $activeIds.Contains([int]$staleId)) {
+            $oldEntry = $rowMap[$staleId]
+            if ($oldEntry -and $oldEntry.Row) { [void]$hostPanel.Children.Remove($oldEntry.Row) }
+            $rowMap.Remove($staleId)
         }
-        [System.Windows.Controls.Grid]::SetColumn($btn, 1)
-        [void]$topGrid.Children.Add($btn)
-        [void]$sp.Children.Add($topGrid)
+    }
+
+    $warnBrush = if ($res.Contains('WarnBannerFg')) { $res['WarnBannerFg'] } else { $res['DangerFg'] }
+    $idx = 0
+    foreach ($t in $tasks) {
+        $tid = [int]$t.Id
+        $isActive = ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning'))
+        $btnKind = if ($isActive) { 'stop' } elseif ($t.Status -eq 'waiting') { 'remove' } elseif ($t.Status -eq 'done') { 'open' } else { 'retry' }
+
+        $entry = $rowMap[$tid]
+        if ($null -eq $entry) {
+            $rowBorder = [System.Windows.Controls.Border]::new()
+            $rowBorder.BorderThickness = [System.Windows.Thickness]::new(1)
+            $rowBorder.CornerRadius = [System.Windows.CornerRadius]::new(10)
+            $rowBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+            $rowBorder.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
+
+            $sp = [System.Windows.Controls.StackPanel]::new()
+            $topGrid = [System.Windows.Controls.Grid]::new()
+            [void]$topGrid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+            $cAuto = [System.Windows.Controls.ColumnDefinition]::new(); $cAuto.Width = [System.Windows.GridLength]::Auto
+            [void]$topGrid.ColumnDefinitions.Add($cAuto)
+
+            $titleTb = [System.Windows.Controls.TextBlock]::new()
+            $titleTb.FontSize = 13
+            $titleTb.FontWeight = 'SemiBold'
+            $titleTb.TextTrimming = 'CharacterEllipsis'
+            $titleTb.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($titleTb, 0)
+            [void]$topGrid.Children.Add($titleTb)
+
+            # Explicit button only (never bind destructive Stop/Remove to whole row!)
+            $btn = [System.Windows.Controls.Button]::new()
+            $btn.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
+            $btn.Tag = $tid
+            $btn.Add_Click({
+                param($s, $e)
+                $idNow = [int]$s.Tag
+                $rm = if ($script:App.ContainsKey('QueueRowMap')) { $script:App.QueueRowMap[$idNow] } else { $null }
+                $k = if ($rm) { [string]$rm.BtnKind } else { '' }
+                switch ($k) {
+                    'stop'   { Stop-TaskById $idNow }
+                    'remove' { Remove-WaitingTaskById $idNow }
+                    'open'   { Open-TaskFolderById $idNow }
+                    'retry'  { Retry-TaskById $idNow }
+                }
+            })
+            [System.Windows.Controls.Grid]::SetColumn($btn, 1)
+            [void]$topGrid.Children.Add($btn)
+            [void]$sp.Children.Add($topGrid)
+
+            $subTb = [System.Windows.Controls.TextBlock]::new()
+            $subTb.FontSize = 12
+            $subTb.Margin = [System.Windows.Thickness]::new(0, 3, 0, 0)
+            $subTb.TextTrimming = 'CharacterEllipsis'
+            [void]$sp.Children.Add($subTb)
+
+            $barGrid = [System.Windows.Controls.Grid]::new()
+            $barGrid.Height = 4
+            $barGrid.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+            $bgBar = [System.Windows.Controls.Border]::new()
+            $bgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
+            $fgBar = [System.Windows.Controls.Border]::new()
+            $fgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
+            $fgBar.HorizontalAlignment = 'Left'
+            $fgBar.Width = 0
+            [void]$barGrid.Children.Add($bgBar)
+            [void]$barGrid.Children.Add($fgBar)
+            [void]$sp.Children.Add($barGrid)
+
+            $rowBorder.Child = $sp
+            $entry = @{
+                Row = $rowBorder; TitleTb = $titleTb; SubTb = $subTb
+                Btn = $btn; BtnKind = ''
+                BarGrid = $barGrid; BgBar = $bgBar; FgBar = $fgBar
+            }
+            $rowMap[$tid] = $entry
+            if ($idx -lt $hostPanel.Children.Count) {
+                $hostPanel.Children.Insert($idx, $rowBorder)
+            } else {
+                [void]$hostPanel.Children.Add($rowBorder)
+            }
+        } else {
+            # Keep order synced without destroying control identity
+            $curPos = $hostPanel.Children.IndexOf($entry.Row)
+            if ($curPos -ne $idx) {
+                if ($curPos -ge 0) { $hostPanel.Children.RemoveAt($curPos) }
+                if ($idx -lt $hostPanel.Children.Count) { $hostPanel.Children.Insert($idx, $entry.Row) }
+                else { [void]$hostPanel.Children.Add($entry.Row) }
+            }
+        }
+
+        # Theme & content update in-place
+        $entry.Row.Background  = $res['CardBg']
+        $entry.Row.BorderBrush = $res['SurfaceBorder']
+        $entry.TitleTb.Text = "[$($t.Site)] $($t.Title)"
+        $entry.TitleTb.Foreground = $res['TextPrimary']
+
+        if ($entry.BtnKind -ne $btnKind) {
+            $entry.BtnKind = $btnKind
+            switch ($btnKind) {
+                'stop'   { $entry.Btn.Style = $res['MiniDangerBtn']; $entry.Btn.Content = '停止' }
+                'remove' { $entry.Btn.Style = $res['MiniActionBtn']; $entry.Btn.Content = '移除' }
+                'open'   { $entry.Btn.Style = $res['MiniActionBtn']; $entry.Btn.Content = '打开目录' }
+                default  { $entry.Btn.Style = $res['MiniActionBtn']; $entry.Btn.Content = '重试' }
+            }
+        } else {
+            # Refresh style reference in case theme toggled
+            $entry.Btn.Style = if ($btnKind -eq 'stop') { $res['MiniDangerBtn'] } else { $res['MiniActionBtn'] }
+        }
 
         $subText = switch ($t.Status) {
             'waiting'     { "排队中 · $($t.ModeSummary)" }
@@ -399,32 +490,31 @@ function Render-QueuePanel {
             'cancelled'   { '已停止' }
             default       { "失败：$($t.ErrorMsg)" }
         }
-        $subTb = [System.Windows.Controls.TextBlock]::new()
-        $subTb.Text = $subText
-        $subTb.FontSize = 11
-        $subTb.Margin = [System.Windows.Thickness]::new(0, 3, 0, 0)
-        $subTb.TextTrimming = 'CharacterEllipsis'
-        $subTb.Foreground = if ($t.Status -eq 'done') { $res['ChipOkFg'] } elseif ($t.Status -in @('error','cancelled')) { $res['DangerFg'] } else { $res['TextSecondary'] }
-        [void]$sp.Children.Add($subTb)
-
-        if ($t.Status -in @('downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
-            $barGrid = [System.Windows.Controls.Grid]::new()
-            $barGrid.Height = 4
-            $barGrid.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
-            $bgBar = [System.Windows.Controls.Border]::new()
-            $bgBar.Background = $res['ProgTrackBg']; $bgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
-            $fgBar = [System.Windows.Controls.Border]::new()
-            $fgBar.Background = $res['ProgFillBg']; $fgBar.CornerRadius = [System.Windows.CornerRadius]::new(2)
-            $fgBar.HorizontalAlignment = 'Left'
-            $pctClamped = [Math]::Max(2.0, [Math]::Min(100.0, [double]$t.Pct))
-            $fgBar.Width = [Math]::Round(465.0 * ($pctClamped / 100.0), 1)
-            [void]$barGrid.Children.Add($bgBar)
-            [void]$barGrid.Children.Add($fgBar)
-            [void]$sp.Children.Add($barGrid)
+        $entry.SubTb.Text = $subText
+        $entry.SubTb.Foreground = if ($t.Status -in @('error','cancelled')) {
+            $res['DangerFg']
+        } elseif ($t.Status -eq 'done' -and -not [string]::IsNullOrWhiteSpace($t.SubWarning)) {
+            $warnBrush
+        } else {
+            $res['TextSecondary']
         }
 
-        $rowBorder.Child = $sp
-        [void]$hostPanel.Children.Add($rowBorder)
+        if ($isActive) {
+            $entry.BarGrid.Visibility = 'Visible'
+            $entry.BgBar.Background = $res['ProgTrackBg']
+            $entry.FgBar.Background = $res['ProgFillBg']
+            # True 0-100 progress (never fabricate a 2% minimum bar!)
+            $pctClamped = [Math]::Max(0.0, [Math]::Min(100.0, [double]$t.Pct))
+            $trackW = if ($entry.BarGrid.ActualWidth -gt 10) { $entry.BarGrid.ActualWidth } else { 465.0 }
+            $entry.FgBar.Width = [Math]::Round($trackW * ($pctClamped / 100.0), 1)
+        } else {
+            $entry.BarGrid.Visibility = 'Collapsed'
+        }
+        $idx++
+    }
+
+    if ($sv -and $savedOffset -gt 0 -and [Math]::Abs($sv.VerticalOffset - $savedOffset) -gt 0.5) {
+        $sv.ScrollToVerticalOffset($savedOffset)
     }
     $script:App.QueueUiDirty = $false
     $script:App.LastQueueRedraw = [DateTime]::UtcNow
@@ -485,10 +575,17 @@ function Show-CompletionSummary {
     $ok = ($errList.Count -eq 0 -and $doneList.Count -gt 0)
     $script:App.LastResultOk = $ok
 
-    $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'ChipOkBg' } else { 'DangerBg' })]
-    $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
-    $script:App.ResultIconText.Text        = if ($ok) { '✓' } else { '!' }
-    $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'ChipOkFg' } else { 'DangerFg' })]
+    $script:App.ResultCard.Background      = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBg' } else { 'DangerBg' })]
+    $script:App.ResultCard.BorderBrush     = $script:App.Win.Resources[$(if ($ok) { 'SurfaceBorder' } else { 'DangerBg' })]
+    $script:App.ResultIconBg.Background    = $script:App.Win.Resources[$(if ($ok) { 'TonalBg' } else { 'DangerFg' })]
+    if ($script:App.ResultIconPath) {
+        $script:App.ResultIconPath.Stroke  = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'PrimaryFg' })]
+        try {
+            $script:App.ResultIconPath.Data = [System.Windows.Media.Geometry]::Parse($(if ($ok) { 'M 1,5 L 4,8 L 9,2' } else { 'M 5,1 L 5,6 M 5,8.5 L 5,9' }))
+        } catch {}
+    }
+    $script:App.ResultTitleText.Foreground = $script:App.Win.Resources[$(if ($ok) { 'TextPrimary' } else { 'DangerFg' })]
+    $script:App.CountdownText.Foreground   = $script:App.Win.Resources['TextSecondary']
     $script:App.RetryBtn.Visibility        = if ($errList.Count -gt 0) { 'Visible' } else { 'Collapsed' }
     $script:App.OpenFolderBtn.Visibility   = if ($doneList.Count -gt 0) { 'Visible' } else { 'Collapsed' }
 

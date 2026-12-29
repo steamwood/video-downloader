@@ -215,7 +215,7 @@ $xamlText = @'
       <Setter Property="Padding" Value="16,0"/>
       <Setter Property="Background" Value="{DynamicResource TonalBg}"/>
       <Setter Property="Foreground" Value="{DynamicResource TonalFg}"/>
-      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="FontSize" Value="13"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -285,18 +285,18 @@ $xamlText = @'
     </Style>
 
     <Style x:Key="MiniActionBtn" TargetType="Button">
-      <Setter Property="Height" Value="24"/>
-      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="Height" Value="26"/>
+      <Setter Property="Padding" Value="10,0"/>
       <Setter Property="Background" Value="{DynamicResource TonalBg}"/>
       <Setter Property="Foreground" Value="{DynamicResource TonalFg}"/>
-      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="13" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
@@ -310,18 +310,18 @@ $xamlText = @'
     </Style>
 
     <Style x:Key="MiniDangerBtn" TargetType="Button">
-      <Setter Property="Height" Value="24"/>
-      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="Height" Value="26"/>
+      <Setter Property="Padding" Value="10,0"/>
       <Setter Property="Background" Value="{DynamicResource DangerBg}"/>
       <Setter Property="Foreground" Value="{DynamicResource DangerFg}"/>
-      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="13" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
@@ -412,8 +412,10 @@ $xamlText = @'
                           <ColumnDefinition Width="*"/>
                           <ColumnDefinition Width="26"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="1" Text="▾" FontSize="11" Foreground="{DynamicResource TextSecondary}"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Path Grid.Column="1" Width="9" Height="6" Data="M 1,1 L 4.5,4.5 L 8,1"
+                              Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.4"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
                       </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
@@ -496,8 +498,10 @@ $xamlText = @'
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
               <Border x:Name="chkBox" Width="17" Height="17" CornerRadius="4.5"
                       Background="{DynamicResource CheckBoxBg}" BorderBrush="{DynamicResource CheckBoxBorder}" BorderThickness="1.5" Margin="0,0,7,0">
-                <TextBlock x:Name="chkMark" Text="✓" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource PrimaryFg}"
-                           HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+                <Path x:Name="chkMark" Width="10" Height="8" Data="M 1,4 L 3.8,6.8 L 9,1.2"
+                      Stroke="{DynamicResource PrimaryFg}" StrokeThickness="1.8"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
               </Border>
               <ContentPresenter VerticalAlignment="Center"/>
             </StackPanel>
@@ -538,28 +542,38 @@ $xamlText = @'
 
         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
           <Image x:Name="AppIconImg" Width="20" Height="20" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
-          <TextBlock Text="视频下载器" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
-          <Border Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="VerBadge" Text="v1.6.3" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
-          </Border>
+          <TextBlock Text="视频下载器" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+          <TextBlock x:Name="VerBadge" Text="v1.6.3" FontSize="12" Foreground="{DynamicResource TextMuted}" Margin="8,1,0,0" VerticalAlignment="Center"/>
         </StackPanel>
 
-        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0">
-          <Border x:Name="SiteChip" Background="{DynamicResource ChipNeutralBg}" CornerRadius="10" Padding="8,3" Margin="0,0,6,0">
-            <TextBlock x:Name="SiteChipText" Text="Bilibili" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipNeutralFg}"/>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0">
+          <Border x:Name="SiteChip" Background="Transparent" Padding="0">
+            <TextBlock x:Name="SiteChipText" Text="Bilibili" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
           </Border>
-          <Border x:Name="CookieChip" Background="{DynamicResource ChipOkBg}" CornerRadius="10" Padding="8,3" Visibility="Collapsed">
-            <StackPanel Orientation="Horizontal">
-              <Ellipse x:Name="CookieDot" Width="6" Height="6" Fill="{DynamicResource ChipOkFg}" Margin="0,0,5,0" VerticalAlignment="Center"/>
-              <TextBlock x:Name="CookieChipText" Text="已登录" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource ChipOkFg}"/>
+          <Border x:Name="CookieChip" Background="Transparent" Padding="0" Margin="6,0,0,0" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="·" FontSize="12" Foreground="{DynamicResource TextMuted}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+              <TextBlock x:Name="CookieChipText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
             </StackPanel>
           </Border>
         </StackPanel>
 
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" Content="☾" FontSize="13.5" ToolTip="切换深浅色"/>
-          <Button x:Name="MinBtn"   Style="{StaticResource IconBtn}" Content="─" ToolTip="最小化"/>
-          <Button x:Name="CloseBtn" Style="{StaticResource IconBtn}" Content="✕" ToolTip="关闭"/>
+          <Button x:Name="ThemeBtn" Style="{StaticResource IconBtn}" ToolTip="切换深浅色">
+            <Path x:Name="ThemeIconPath" Width="14" Height="14" Stretch="Uniform"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Fill="Transparent"/>
+          </Button>
+          <Button x:Name="MinBtn" Style="{StaticResource IconBtn}" ToolTip="最小化">
+            <Path Width="11" Height="11" Data="M 1,6 L 10,6"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Button>
+          <Button x:Name="CloseBtn" Style="{StaticResource IconBtn}" ToolTip="关闭">
+            <Path Width="11" Height="11" Data="M 2,2 L 9,9 M 9,2 L 2,9"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Button>
         </StackPanel>
       </Grid>
 
@@ -576,17 +590,17 @@ $xamlText = @'
                          Text="读取中..."
                          FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"
                          TextWrapping="Wrap" MaxHeight="44" TextTrimming="CharacterEllipsis"/>
-              <Border x:Name="NewJobTag" Grid.Column="1" Visibility="Collapsed" Background="{DynamicResource ChipBlueBg}"
-                      CornerRadius="8" Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Top">
-                <TextBlock Text="待加入" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+              <Border x:Name="NewJobTag" Grid.Column="1" Visibility="Collapsed" Background="Transparent"
+                      Padding="0" Margin="8,2,0,0" VerticalAlignment="Top">
+                <TextBlock Text="待加入" FontSize="12" Foreground="{DynamicResource TextSecondary}"/>
               </Border>
             </Grid>
             <TextBlock x:Name="VideoMetaText"
                        Text="解析中，可直接点开始"
-                       FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                       FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
             <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
-              <TextBlock Text="保存到：" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-              <TextBlock x:Name="DestDirText" Text="" FontSize="11" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" MaxWidth="430"/>
+              <TextBlock Text="保存到：" FontSize="12" Foreground="{DynamicResource TextMuted}"/>
+              <TextBlock x:Name="DestDirText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" MaxWidth="420"/>
             </StackPanel>
             <ProgressBar x:Name="ProbeBar" IsIndeterminate="True" Height="3" Margin="0,9,0,0"
                          Foreground="{DynamicResource ProgFillBg}" Background="{DynamicResource ProgTrackBg}" BorderThickness="0"/>
@@ -597,26 +611,26 @@ $xamlText = @'
         <UniformGrid x:Name="ModeGrid" Columns="4" Margin="18,0,11,9">
           <RadioButton x:Name="ModeBestMp4" GroupName="DlMode" Style="{StaticResource ModeTile}" IsChecked="True">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="最高画质" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="MP4" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="最高画质" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="MP4" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="Mode1080" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="最高 1080P" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="省空间" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="最高 1080P" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="省空间" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="ModeVideoOnly" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="只要画面" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="无声" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="只要画面" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="无声" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
           <RadioButton x:Name="ModeAudioMp3" GroupName="DlMode" Style="{StaticResource ModeTile}">
             <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="只要声音" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
-              <TextBlock Text="MP3" FontSize="10" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+              <TextBlock Text="只要声音" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center"/>
+              <TextBlock Text="MP3" FontSize="12" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
             </StackPanel>
           </RadioButton>
         </UniformGrid>
@@ -628,10 +642,10 @@ $xamlText = @'
             <ColumnDefinition Width="*"/>
           </Grid.ColumnDefinitions>
           <Button x:Name="AdvToggleBtn" Grid.Column="0" Style="{StaticResource TextLinkBtn}"
-                  Content="更多选项（画质 / 选集 / 字幕）▾" HorizontalAlignment="Left"/>
-          <Border x:Name="MultiPChip" Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="10" Padding="8,3"
+                  Content="更多选项（画质 / 选集 / 字幕）" HorizontalAlignment="Left"/>
+          <Border x:Name="MultiPChip" Grid.Column="1" Background="Transparent" Padding="4,2"
                   HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" Cursor="Hand" ToolTip="展开选集">
-            <TextBlock x:Name="MultiPChipText" Text="多P" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
+            <TextBlock x:Name="MultiPChipText" Text="多P" FontSize="12" Foreground="{DynamicResource TextSecondary}"/>
           </Border>
         </Grid>
 
@@ -646,11 +660,11 @@ $xamlText = @'
                 <ColumnDefinition Width="*"/>
               </Grid.ColumnDefinitions>
               <StackPanel Grid.Column="0">
-                <TextBlock Text="画面" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <TextBlock Text="画面" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                 <ComboBox x:Name="VideoCombo"/>
               </StackPanel>
               <StackPanel Grid.Column="2">
-                <TextBlock Text="声音" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                <TextBlock Text="声音" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                 <ComboBox x:Name="AudioCombo"/>
               </StackPanel>
             </Grid>
@@ -658,7 +672,7 @@ $xamlText = @'
             <Border x:Name="TrackWarnBanner" Visibility="Collapsed" Background="{DynamicResource WarnBannerBg}"
                     BorderBrush="{DynamicResource WarnBannerBorder}" BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,9,0,0">
               <TextBlock x:Name="TrackWarnText" Text="画面和声音至少选一个。"
-                         FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource WarnBannerFg}" TextWrapping="Wrap"/>
+                         FontSize="12" FontWeight="Medium" Foreground="{DynamicResource WarnBannerFg}" TextWrapping="Wrap"/>
             </Border>
 
             <StackPanel x:Name="MultiPPanel" Visibility="Collapsed" Margin="0,10,0,0">
@@ -670,7 +684,7 @@ $xamlText = @'
                   <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                  <TextBlock x:Name="MultiPLabel" Text="选集" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBlock x:Name="MultiPLabel" Text="选集" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                   <ComboBox x:Name="MultiPModeCombo">
                     <ComboBoxItem Content="只下当前集" IsSelected="True"/>
                     <ComboBoxItem Content="全部下载"/>
@@ -678,7 +692,7 @@ $xamlText = @'
                   </ComboBox>
                 </StackPanel>
                 <StackPanel Grid.Column="2">
-                  <TextBlock Text="集数（如 1-5,8）" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
+                  <TextBlock Text="集数（如 1-5,8）" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,5"/>
                   <TextBox x:Name="MultiPRangeBox" IsEnabled="False" Text="1"/>
                 </StackPanel>
               </Grid>
@@ -688,7 +702,7 @@ $xamlText = @'
             <StackPanel>
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <CheckBox x:Name="SubEnableCheck" Content="加字幕"/>
-                <TextBlock x:Name="SubStatusHint" Text="解析中..." FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                <TextBlock x:Name="SubStatusHint" Text="解析中..." FontSize="12" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="6,0,0,0"/>
               </StackPanel>
 
               <StackPanel x:Name="SubOptionsPanel" Visibility="Collapsed" Margin="0,9,0,0">
@@ -699,11 +713,11 @@ $xamlText = @'
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0">
-                    <TextBlock Text="主字幕" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <TextBlock Text="主字幕" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
                     <ComboBox x:Name="SubPriCombo"/>
                   </StackPanel>
                   <StackPanel Grid.Column="2">
-                    <TextBlock Text="副字幕" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
+                    <TextBlock Text="副字幕" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,4"/>
                     <ComboBox x:Name="SubSecCombo"/>
                   </StackPanel>
                 </Grid>
@@ -736,8 +750,8 @@ $xamlText = @'
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="准备中..." FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
-            <TextBlock x:Name="ProgPctText" Grid.Column="1" Text="0.0%" FontSize="12.5" FontWeight="Bold" Foreground="{DynamicResource LinkFg}" Margin="8,0,0,0"/>
+            <TextBlock x:Name="ProgStageText" Grid.Column="0" Text="准备中..." FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="ProgPctText" Grid.Column="1" Text="0.0%" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource LinkFg}" Margin="8,0,0,0"/>
           </Grid>
 
           <Grid x:Name="ProgTrack" Height="7" Margin="0,9,0,8">
@@ -745,7 +759,7 @@ $xamlText = @'
             <Border x:Name="ProgFill" Background="{DynamicResource ProgFillBg}" CornerRadius="3.5" HorizontalAlignment="Left" Width="0"/>
           </Grid>
 
-          <TextBlock x:Name="ProgDetailText" Text="连接中..." FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="ProgDetailText" Text="连接中..." FontSize="12" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
       </Border>
 
@@ -759,31 +773,32 @@ $xamlText = @'
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock Grid.Column="0" Text="下载队列" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
-            <Border Grid.Column="1" Background="{DynamicResource ChipBlueBg}" CornerRadius="9" Padding="8,2" Margin="8,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
-              <TextBlock x:Name="QueueSummaryText" Text="进行中 1" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipBlueFg}"/>
-            </Border>
-            <Button x:Name="ClearDoneQueueBtn" Grid.Column="2" Style="{StaticResource TextLinkBtn}" Content="清空已完成" FontSize="11" Padding="6,2" Visibility="Collapsed"/>
+            <TextBlock Grid.Column="0" Text="下载队列" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="QueueSummaryText" Grid.Column="1" Text="处理中 1" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+            <Button x:Name="ClearDoneQueueBtn" Grid.Column="2" Style="{StaticResource TextLinkBtn}" Content="清空已完成" FontSize="12" Padding="6,2" Visibility="Collapsed"/>
           </Grid>
 
-          <ScrollViewer MaxHeight="185" VerticalScrollBarVisibility="Auto">
+          <ScrollViewer x:Name="QueueScrollViewer" MaxHeight="185" VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="QueueItemsHost"/>
           </ScrollViewer>
         </StackPanel>
       </Border>
 
       <!-- 5. Completion / Result Banner -->
-      <Border x:Name="ResultCard" Visibility="Collapsed" Background="{DynamicResource ChipOkBg}" CornerRadius="14" Margin="18,0,18,12" Padding="14,12">
+      <Border x:Name="ResultCard" Visibility="Collapsed" Background="{DynamicResource SurfaceBg}" BorderBrush="{DynamicResource SurfaceBorder}" BorderThickness="1" CornerRadius="14" Margin="18,0,18,12" Padding="14,12">
         <StackPanel>
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Border x:Name="ResultIconBg" Width="22" Height="22" CornerRadius="11" Background="{DynamicResource ChipOkFg}" Margin="0,0,9,0">
-              <TextBlock x:Name="ResultIconText" Text="✓" Foreground="{DynamicResource PrimaryFg}" FontSize="12.5" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Border x:Name="ResultIconBg" Width="20" Height="20" CornerRadius="10" Background="{DynamicResource TonalBg}" Margin="0,0,9,0">
+              <Path x:Name="ResultIconPath" Width="10" Height="10" Stretch="Uniform" Data="M 1,5 L 4,8 L 9,2"
+                    Stroke="{DynamicResource TextPrimary}" StrokeThickness="1.8"
+                    StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
-            <TextBlock x:Name="ResultTitleText" Text="下载完成" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="ResultTitleText" Text="下载完成" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
           </StackPanel>
-          <TextBlock x:Name="ResultDetailText" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="31,5,0,0" TextWrapping="Wrap"/>
-          <StackPanel x:Name="AutoCloseRow" Orientation="Horizontal" Margin="31,7,0,0" Visibility="Collapsed">
-            <TextBlock x:Name="CountdownText" Text="3 秒后自动关闭" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipOkFg}" VerticalAlignment="Center"/>
+          <TextBlock x:Name="ResultDetailText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="29,5,0,0" TextWrapping="Wrap"/>
+          <StackPanel x:Name="AutoCloseRow" Orientation="Horizontal" Margin="29,7,0,0" Visibility="Collapsed">
+            <TextBlock x:Name="CountdownText" Text="3 秒后自动关闭" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
             <Button x:Name="StayOpenBtn" Style="{StaticResource TextLinkBtn}" Content="不关闭" Margin="8,0,0,0" Padding="6,2"/>
           </StackPanel>
         </StackPanel>
@@ -863,19 +878,20 @@ $script:App = @{
     CloseTimer      = $null
     QueueUiDirty    = $false
     LastQueueRedraw = [DateTime]::MinValue
+    QueueRowMap     = @{}
     CachedEncoder   = $null
 }
 
 $ctrlNames = @(
-    'OuterCard','CardShadow','TopBar','AppIconImg','VerBadge','SiteChip','SiteChipText','CookieChip','CookieDot','CookieChipText','ThemeBtn','MinBtn','CloseBtn',
+    'OuterCard','CardShadow','TopBar','AppIconImg','VerBadge','SiteChip','SiteChipText','CookieChip','CookieChipText','ThemeBtn','ThemeIconPath','MinBtn','CloseBtn',
     'DraftPanel','VideoTitleText','NewJobTag','VideoMetaText','DestDirText','ProbeBar',
     'ModeGrid','ModeBestMp4','Mode1080','ModeVideoOnly','ModeAudioMp3',
     'AdvToggleRow','AdvToggleBtn','MultiPChip','MultiPChipText','AdvDrawer',
     'VideoCombo','AudioCombo','TrackWarnBanner','TrackWarnText','MultiPPanel','MultiPLabel','MultiPModeCombo','MultiPRangeBox',
     'SubEnableCheck','SubStatusHint','SubOptionsPanel','SubPriCombo','SubSecCombo','SubMethodCombo','SubDelRawCheck','SubKeepAssCheck',
     'ProgressCard','ProgStageText','ProgPctText','ProgTrack','ProgFill','ProgDetailText',
-    'QueueCard','QueueSummaryText','ClearDoneQueueBtn','QueueItemsHost',
-    'ResultCard','ResultIconBg','ResultIconText','ResultTitleText','ResultDetailText','AutoCloseRow','CountdownText','StayOpenBtn',
+    'QueueCard','QueueSummaryText','ClearDoneQueueBtn','QueueScrollViewer','QueueItemsHost',
+    'ResultCard','ResultIconBg','ResultIconPath','ResultTitleText','ResultDetailText','AutoCloseRow','CountdownText','StayOpenBtn',
     'AutoCloseCheck','IdleActions','CancelIdleBtn','StartBtn','RunActions','StopBtn','DoneActions','RetryBtn','OpenFolderBtn','FinishCloseBtn'
 )
 foreach ($cn in $ctrlNames) { $script:App[$cn] = $window.FindName($cn) }

@@ -31,6 +31,7 @@ function Load-DraftJob($j) {
     $script:App.VideoMetaText.Text  = '解析中，可直接点开始'
     $script:App.DestDirText.Text    = $effDir
     $script:App.ProbeBar.Visibility = 'Visible'
+    $script:App.ProbeBar.IsIndeterminate = $true
     $script:App.MultiPChip.Visibility  = 'Collapsed'
     $script:App.MultiPPanel.Visibility = 'Collapsed'
     $script:App.MultiPModeCombo.SelectedIndex = 0
@@ -77,7 +78,8 @@ function Start-DraftProbe {
     $j = $script:App.DraftJob
     if (-not $j) { return }
     if ($PreviewMode) {
-        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.ProbeBar.IsIndeterminate = $false
+        $script:App.ProbeBar.Visibility = 'Hidden'
         $script:App.VideoMetaText.Text = '示例频道 · 12:34 · 最高 4K · 3 条字幕'
         $script:App.SyncingUi = $true
         $script:App.VideoCombo.Items.Clear()
@@ -112,7 +114,8 @@ function Start-DraftProbe {
         return
     }
     if (-not (Test-Path -LiteralPath $YtDlpExe)) {
-        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.ProbeBar.IsIndeterminate = $false
+        $script:App.ProbeBar.Visibility = 'Hidden'
         $script:App.VideoMetaText.Text = '缺少 yt-dlp.exe，请先打开主程序'
         return
     }
@@ -155,7 +158,8 @@ function Start-DraftProbe {
 }
 
 function Apply-DraftProbeResults {
-    $script:App.ProbeBar.Visibility = 'Collapsed'
+    $script:App.ProbeBar.IsIndeterminate = $false
+    $script:App.ProbeBar.Visibility = 'Hidden'
     if (-not (Test-Path -LiteralPath $script:App.ProbeOut)) {
         $script:App.VideoMetaText.Text = '可直接点开始下载'
         $script:App.SubHintBase = '无字幕'

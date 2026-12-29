@@ -81,29 +81,35 @@ function Build-BatchFormatSpec([int]$resIdx, [int]$vCodecIdx, [int]$aCodecIdx) {
     return ($parts -join '/')
 }
 
-function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
-    Initialize-WinForms
-    $form = New-StyledForm "选视频和音频 - $site" 1100 720 880 580
+function New-TrackPickerView([scriptblock]$onApply, [scriptblock]$onCancel, [string]$applyText = '应用到此链接', [string]$cancelText = '返回列表') {
+    $panel = New-Object System.Windows.Forms.TableLayoutPanel
+    $panel.Dock = 'Fill'
+    $panel.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $panel.ColumnCount = 1; $panel.RowCount = 4
+    [void]$panel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$panel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$panel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$panel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$panel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-    $root = New-Object System.Windows.Forms.TableLayoutPanel
-    $root.Dock = 'Fill'; $root.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
-    $root.ColumnCount = 1; $root.RowCount = 4
-    [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    $form.Controls.Add($root)
+    $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
 
-    # Top Title Banner
-    $hdr = New-Object System.Windows.Forms.FlowLayoutPanel; $hdr.Dock = 'Fill'; $hdr.FlowDirection = 'TopDown'; $hdr.AutoSize = $true; $hdr.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
-    $lblT = New-Object System.Windows.Forms.Label; $lblT.AutoSize = $true; $lblT.MaximumSize = New-Object System.Drawing.Size(($form.ClientSize.Width - (Scale-Px 48)), 0)
-    $lblT.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.2, [System.Drawing.FontStyle]::Bold); $lblT.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
-    $meta = @(); if ($parsed.Uploader) { $meta += "作者: $($parsed.Uploader)" }; if ($parsed.Duration) { $meta += "时长: $($parsed.Duration)" }
-    $lblT.Text = "$($parsed.Title)$(if ($meta.Count -gt 0) { "   ($($meta -join ' | '))" })"
-    $lblU = New-Object System.Windows.Forms.Label; $lblU.AutoSize = $true; $lblU.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblU.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5); $lblU.Text = $url
+    # Top bar inside embedded view
+    $topRow = New-Object System.Windows.Forms.TableLayoutPanel
+    $topRow.Dock = 'Fill'; $topRow.AutoSize = $true; $topRow.ColumnCount = 2; $topRow.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+    [void]$topRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$topRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
+    $btnBack = New-Object System.Windows.Forms.Button; $btnBack.Text = '返回列表'; $btnBack.AutoSize = $true; $btnBack.Padding = $bPad
+    $btnBack.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 2), (Scale-Px 12), 0)
+
+    $hdr = New-Object System.Windows.Forms.FlowLayoutPanel; $hdr.Dock = 'Fill'; $hdr.FlowDirection = 'TopDown'; $hdr.AutoSize = $true
+    $lblT = New-Object System.Windows.Forms.Label; $lblT.AutoSize = $true
+    $lblT.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold); $lblT.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
+    $lblU = New-Object System.Windows.Forms.Label; $lblU.AutoSize = $true; $lblU.ForeColor = [System.Drawing.Color]::FromArgb(95, 105, 120); $lblU.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
     $hdr.Controls.AddRange(@($lblT, $lblU))
-    $root.Controls.Add($hdr, 0, 0)
+    $topRow.Controls.Add($btnBack, 0, 0); $topRow.Controls.Add($hdr, 1, 0)
+    $panel.Controls.Add($topRow, 0, 0)
 
     # Center Video + Audio Split Panel
     $split = New-Object System.Windows.Forms.TableLayoutPanel
@@ -113,7 +119,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     [void]$split.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 42)))
 
     $grpV = New-Object System.Windows.Forms.GroupBox
-    $grpV.Text = "视频 ($($parsed.Videos.Count))"
+    $grpV.Text = '视频 (0)'
     $grpV.Dock = 'Fill'; $grpV.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8)); $grpV.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $gridV = New-StyledGrid @(
@@ -123,16 +129,10 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         @{ Name = 'Rate';  Header = '码率'; Fit = $true; MinW = 68 },
         @{ Name = 'Fid';   Header = 'ID';   Fit = $true; MinW = 64 }
     )
-    for ($i = 0; $i -lt $parsed.Videos.Count; $i++) {
-        $v = $parsed.Videos[$i]
-        $ri = $gridV.Rows.Add(($i -eq 0), $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $v.BitrateText, $v.FormatId)
-        $gridV.Rows[$ri].Tag = $v
-        $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "编码: $($v.CodecRaw) | 协议: $($v.Protocol) | 格式: $($v.Ext)"
-    }
     $grpV.Controls.Add($gridV)
 
     $grpA = New-Object System.Windows.Forms.GroupBox
-    $grpA.Text = "音频 ($($parsed.Audios.Count))"
+    $grpA.Text = '音频 (0)'
     $grpA.Dock = 'Fill'; $grpA.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), (Scale-Px 8), (Scale-Px 8)); $grpA.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110)
 
     $gridA = New-StyledGrid @(
@@ -142,20 +142,12 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         @{ Name = 'Rate'; Header = '码率'; Fit = $true; MinW = 68 },
         @{ Name = 'Fid';  Header = 'ID';   Fit = $true; MinW = 64 }
     )
-    for ($i = 0; $i -lt $parsed.Audios.Count; $i++) {
-        $a = $parsed.Audios[$i]
-        $tagA = if ($i -eq 0) { "[最高] $($a.CodecDesc)" } else { $a.CodecDesc }
-        $ri = $gridA.Rows.Add(($i -eq 0), $tagA, $a.Ext, $a.SizeText, $a.BitrateText, $a.FormatId)
-        $gridA.Rows[$ri].Tag = $a
-        $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "编码: $($a.CodecRaw) | 协议: $($a.Protocol)"
-    }
     $grpA.Controls.Add($gridA)
 
     $split.Controls.Add($grpV, 0, 0); $split.Controls.Add($grpA, 0, 1)
-    $root.Controls.Add($split, 0, 1)
+    $panel.Controls.Add($split, 0, 1)
 
     # Quick Buttons Bar
-    $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
     $qBar = New-Object System.Windows.Forms.FlowLayoutPanel; $qBar.Dock = 'Fill'; $qBar.AutoSize = $true; $qBar.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, (Scale-Px 4))
     $btnBestH264 = New-Object System.Windows.Forms.Button; $btnBestH264.Text = '最佳 H.264'; $btnBestH264.AutoSize = $true; $btnBestH264.Padding = $bPad
     $btnBestH265 = New-Object System.Windows.Forms.Button; $btnBestH265.Text = '最佳 H.265/AV1'; $btnBestH265.AutoSize = $true; $btnBestH265.Padding = $bPad
@@ -163,7 +155,7 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     $btnOnlyAud  = New-Object System.Windows.Forms.Button; $btnOnlyAud.Text  = '只要声音'; $btnOnlyAud.AutoSize = $true; $btnOnlyAud.Padding = $bPad
     $chkMp3      = New-Object System.Windows.Forms.CheckBox; $chkMp3.Text = '转 MP3'; $chkMp3.AutoSize = $true; $chkMp3.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 6), 0, 0)
     $qBar.Controls.AddRange(@($btnBestH264, $btnBestH265, $btnOnlyVid, $btnOnlyAud, $chkMp3))
-    $root.Controls.Add($qBar, 0, 2)
+    $panel.Controls.Add($qBar, 0, 2)
 
     # Bottom Bar
     $bot = New-Object System.Windows.Forms.TableLayoutPanel; $bot.Dock = 'Fill'; $bot.AutoSize = $true; $bot.ColumnCount = 2; $bot.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), 0, 0)
@@ -171,14 +163,14 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
     [void]$bot.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
     $lblPick = New-Object System.Windows.Forms.Label; $lblPick.Dock = 'Fill'; $lblPick.TextAlign = 'MiddleLeft'; $lblPick.ForeColor = [System.Drawing.Color]::FromArgb(30, 60, 110); $lblPick.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.2, [System.Drawing.FontStyle]::Bold)
     $rBtns = New-Object System.Windows.Forms.FlowLayoutPanel; $rBtns.Dock = 'Fill'; $rBtns.FlowDirection = 'RightToLeft'; $rBtns.WrapContents = $false; $rBtns.AutoSize = $true
-    $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = '取消'; $btnCan.Size = New-Object System.Drawing.Size((Scale-Px 88), (Scale-Px 38)); $btnCan.DialogResult = 'Cancel'
-    $btnApp = New-Object System.Windows.Forms.Button; $btnApp.Text = '确定'; $btnApp.Size = New-Object System.Drawing.Size((Scale-Px 140), (Scale-Px 38))
+    $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = $cancelText; $btnCan.Size = New-Object System.Drawing.Size((Scale-Px 96), (Scale-Px 38))
+    $btnApp = New-Object System.Windows.Forms.Button; $btnApp.Text = $applyText; $btnApp.Size = New-Object System.Drawing.Size((Scale-Px 148), (Scale-Px 38))
     $btnApp.BackColor = [System.Drawing.Color]::FromArgb(25, 118, 210); $btnApp.ForeColor = [System.Drawing.Color]::White; $btnApp.FlatStyle = 'Flat'; $btnApp.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [System.Drawing.FontStyle]::Bold)
     $rBtns.Controls.AddRange(@($btnCan, $btnApp))
     $bot.Controls.Add($lblPick, 0, 0); $bot.Controls.Add($rBtns, 1, 0)
-    $root.Controls.Add($bot, 0, 3)
+    $panel.Controls.Add($bot, 0, 3)
 
-    # Enforce single selection per grid (click row toggles itself and unchecks others)
+    # Single-selection sync per grid (clicking a row selects only that row)
     $syncPick = {
         $selV = $null; $selA = $null
         foreach ($r in $gridV.Rows) {
@@ -236,64 +228,129 @@ function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
         if (-not $hit -and $gridV.Rows.Count -gt 0) { $gridV.Rows[0].Cells[0].Value = $true }
         for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
         & $syncPick
-    })
+    }.GetNewClosure())
     $btnBestH265.Add_Click({
         $hit = $false
         foreach ($r in $gridV.Rows) { $m = (-not $hit -and $r.Tag.CodecFamily -in @('H265', 'AV1')); $r.Cells[0].Value = $m; if ($m) { $hit = $true } }
         if (-not $hit -and $gridV.Rows.Count -gt 0) { $gridV.Rows[0].Cells[0].Value = $true }
         for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
         & $syncPick
-    })
+    }.GetNewClosure())
     $btnOnlyVid.Add_Click({
         $anyV = $false
         foreach ($r in $gridV.Rows) { if ([bool]$r.Cells[0].Value) { $anyV = $true; break } }
         if (-not $anyV -and $gridV.Rows.Count -gt 0) { $gridV.Rows[0].Cells[0].Value = $true }
         foreach ($r in $gridA.Rows) { $r.Cells[0].Value = $false }
         & $syncPick
-    })
+    }.GetNewClosure())
     $btnOnlyAud.Add_Click({
         foreach ($r in $gridV.Rows) { $r.Cells[0].Value = $false }
         for ($i = 0; $i -lt $gridA.Rows.Count; $i++) { $gridA.Rows[$i].Cells[0].Value = ($i -eq 0) }
         & $syncPick
-    })
+    }.GetNewClosure())
     $chkMp3.Add_CheckedChanged($syncPick)
-    $btnApp.Add_Click({ $form.DialogResult = 'OK'; $form.Close() })
 
-    & $syncPick
-    if ($form.ShowDialog() -ne 'OK') { $form.Dispose(); return $null }
+    $buildSelection = {
+        $vPick = ($gridV.Rows | Where-Object { [bool]$_.Cells[0].Value } | Select-Object -First 1)
+        $aPick = ($gridA.Rows | Where-Object { [bool]$_.Cells[0].Value } | Select-Object -First 1)
+        $vObj  = if ($vPick) { $vPick.Tag } else { $null }
+        $aObj  = if ($aPick) { $aPick.Tag } else { $null }
+        if ($null -eq $vObj -and $null -eq $aObj) { return $null }
 
-    $vPick = ($gridV.Rows | Where-Object { [bool]$_.Cells[0].Value } | Select-Object -First 1)
-    $aPick = ($gridA.Rows | Where-Object { [bool]$_.Cells[0].Value } | Select-Object -First 1)
-    $vObj  = if ($vPick) { $vPick.Tag } else { $null }
-    $aObj  = if ($aPick) { $aPick.Tag } else { $null }
+        $spec = ''; $sum = ''; $isAudOnly = $false; $isVidOnly = $false
+        if ($vObj -and $aObj -and $aObj.CodecRaw -ne 'embedded') {
+            $spec = "$($vObj.FormatId)+$($aObj.FormatId)"
+            $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] + $($aObj.CodecShort) ($spec)"
+        } elseif ($vObj) {
+            $spec = $vObj.FormatId
+            $isVidOnly = ($null -eq $aObj -or ($aObj.CodecRaw -eq 'embedded' -and -not $vObj.HasAudio))
+            $sum  = "[手动$(if ($isVidOnly) { '纯视频' })] $($vObj.DisplayQuality) [$($vObj.CodecShort)] ($spec)"
+        } elseif ($aObj) {
+            $spec = $aObj.FormatId
+            $isAudOnly = $true
+            $sum  = "[手动纯音] $($aObj.CodecShort) ($($aObj.BitrateText))$(if ($chkMp3.Checked) { ' -> MP3' }) ($spec)"
+        }
+        return [PSCustomObject]@{
+            FormatSpec           = $spec
+            ReplaceEmbeddedAudio = ($vObj -and $vObj.HasAudio -and $aObj -and $aObj.CodecRaw -ne 'embedded')
+            Summary              = $sum
+            IsAudioOnly          = $isAudOnly
+            IsVideoOnly          = $isVidOnly
+            AudioMp3             = ($isAudOnly -and $chkMp3.Checked)
+            NeedsAudioExtract    = ($isAudOnly -and $aObj -and $aObj.CodecRaw -eq 'embedded')
+        }
+    }.GetNewClosure()
 
-    $spec = ''
-    $sum  = ''
-    $isAudOnly = $false
-    $isVidOnly = $false
-    if ($vObj -and $aObj -and $aObj.CodecRaw -ne 'embedded') {
-        $spec = "$($vObj.FormatId)+$($aObj.FormatId)"
-        $sum  = "[手动] $($vObj.DisplayQuality) [$($vObj.CodecShort)] + $($aObj.CodecShort) ($spec)"
-    } elseif ($vObj) {
-        $spec = $vObj.FormatId
-        $isVidOnly = ($null -eq $aObj -or ($aObj.CodecRaw -eq 'embedded' -and -not $vObj.HasAudio))
-        $sum  = "[手动$(if ($isVidOnly) { '纯视频' })] $($vObj.DisplayQuality) [$($vObj.CodecShort)] ($spec)"
-    } elseif ($aObj) {
-        $spec = $aObj.FormatId
-        $isAudOnly = $true
-        $sum  = "[手动纯音] $($aObj.CodecShort) ($($aObj.BitrateText))$(if ($chkMp3.Checked) { ' -> MP3' }) ($spec)"
+    $loadData = {
+        param($parsed, [string]$site, [string]$url, $existingTrack)
+        $meta = @(); if ($parsed.Uploader) { $meta += "作者: $($parsed.Uploader)" }; if ($parsed.Duration) { $meta += "时长: $($parsed.Duration)" }
+        $lblT.Text = "[$site] $($parsed.Title)$(if ($meta.Count -gt 0) { "   ($($meta -join ' | '))" })"
+        $lblU.Text = $url
+        $grpV.Text = "视频 ($($parsed.Videos.Count))"
+        $grpA.Text = "音频 ($($parsed.Audios.Count))"
+        $gridV.Rows.Clear()
+        $gridA.Rows.Clear()
+
+        $wantVId = ''; $wantAId = ''
+        $hasExisting = ($null -ne $existingTrack -and -not [string]::IsNullOrWhiteSpace([string]$existingTrack.FormatSpec))
+        if ($hasExisting) {
+            $sp = ([string]$existingTrack.FormatSpec).Split('+')
+            if ($existingTrack.IsAudioOnly) { $wantAId = $sp[0] }
+            elseif ($sp.Count -ge 2) { $wantVId = $sp[0]; $wantAId = $sp[1] }
+            else { $wantVId = $sp[0] }
+        }
+        for ($i = 0; $i -lt $parsed.Videos.Count; $i++) {
+            $v = $parsed.Videos[$i]
+            $sel = if ($hasExisting) { ($v.FormatId -eq $wantVId) } else { ($i -eq 0) }
+            $ri = $gridV.Rows.Add($sel, $v.DisplayQuality, $v.CodecDesc, $v.SizeText, $v.BitrateText, $v.FormatId)
+            $gridV.Rows[$ri].Tag = $v
+            $gridV.Rows[$ri].Cells['Codec'].ToolTipText = "编码: $($v.CodecRaw) | 协议: $($v.Protocol) | 格式: $($v.Ext)"
+        }
+        for ($i = 0; $i -lt $parsed.Audios.Count; $i++) {
+            $a = $parsed.Audios[$i]
+            $sel = if ($hasExisting) { ($a.FormatId -eq $wantAId) } else { ($i -eq 0) }
+            $tagA = if ($i -eq 0) { "[最高] $($a.CodecDesc)" } else { $a.CodecDesc }
+            $ri = $gridA.Rows.Add($sel, $tagA, $a.Ext, $a.SizeText, $a.BitrateText, $a.FormatId)
+            $gridA.Rows[$ri].Tag = $a
+            $gridA.Rows[$ri].Cells['Desc'].ToolTipText = "编码: $($a.CodecRaw) | 协议: $($a.Protocol)"
+        }
+        $chkMp3.Checked = [bool]($hasExisting -and $existingTrack.AudioMp3)
+        & $syncPick
+    }.GetNewClosure()
+
+    $btnBack.Add_Click({ & $onCancel }.GetNewClosure())
+    $btnCan.Add_Click({ & $onCancel }.GetNewClosure())
+    $btnApp.Add_Click({
+        $picked = & $buildSelection
+        if ($picked) { & $onApply $picked }
+    }.GetNewClosure())
+
+    return [PSCustomObject]@{
+        Panel    = $panel
+        GridV    = $gridV
+        GridA    = $gridA
+        BtnBack  = $btnBack
+        BtnApply = $btnApp
+        BtnCancel = $btnCan
+        Load     = $loadData
     }
-    $out = [PSCustomObject]@{
-        FormatSpec        = $spec
-        ReplaceEmbeddedAudio = ($vObj -and $vObj.HasAudio -and $aObj -and $aObj.CodecRaw -ne 'embedded')
-        Summary           = $sum
-        IsAudioOnly       = $isAudOnly
-        IsVideoOnly       = $isVidOnly
-        AudioMp3          = ($isAudOnly -and $chkMp3.Checked)
-        NeedsAudioExtract = ($isAudOnly -and $aObj -and $aObj.CodecRaw -eq 'embedded')
-    }
+}
+
+function Show-TrackPickerDialog($parsed, [string]$site, [string]$url) {
+    Initialize-WinForms
+    $form = New-StyledForm "选视频和音频 - $site" 1100 720 880 580
+    $form.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 12), (Scale-Px 14), (Scale-Px 12))
+    $chosen = [ref]$null
+    $view = New-TrackPickerView -applyText '确定' -cancelText '取消' `
+        -onApply  { param($p); $chosen.Value = $p; $form.DialogResult = 'OK'; $form.Close() }.GetNewClosure() `
+        -onCancel { $form.DialogResult = 'Cancel'; $form.Close() }.GetNewClosure()
+    $view.BtnBack.Visible = $false
+    $form.Controls.Add($view.Panel)
+    & $view.Load $parsed $site $url $null
+    $ok = ($form.ShowDialog() -eq 'OK')
     $form.Dispose()
-    return $out
+    if ($ok) { return $chosen.Value }
+    return $null
 }
 
 function Show-BatchStudioGui([string[]]$urls, $state) {
@@ -319,11 +376,17 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
     $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(25, 35, 50)
     $lblTitle.Text = "批量下载 · 共 $total 个链接"
-    $lblSubHdr = New-Object System.Windows.Forms.Label; $lblSubHdr.AutoSize = $true; $lblSubHdr.ForeColor = [System.Drawing.Color]::FromArgb(30, 120, 60)
+    $lblSubHdr = New-Object System.Windows.Forms.Label; $lblSubHdr.AutoSize = $true
+    $lblSubHdr.ForeColor = if ($script:BiliAccount -and $script:BiliAccount.IsLogin -eq $false) { [System.Drawing.Color]::FromArgb(190, 40, 40) } else { [System.Drawing.Color]::FromArgb(85, 95, 110) }
     $lblSubHdr.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.8)
     $lblSubHdr.Text = "保存到：$($state.DownloadDir)   |   B站：$(if ($script:BiliAccount) { $script:BiliAccount.ShortTag } else { '未核验' })"
     $hdr.Controls.AddRange(@($lblTitle, $lblSubHdr))
     $root.Controls.Add($hdr, 0, 0)
+
+    # Center Host Panel (switches cleanly between 3-Tab Studio and In-Window Track Picker — zero popup-on-popup!)
+    $centerHost = New-Object System.Windows.Forms.Panel
+    $centerHost.Dock = 'Fill'
+    $root.Controls.Add($centerHost, 0, 1)
 
     # 3-Tab Studio
     $tabs = New-Object System.Windows.Forms.TabControl
@@ -334,7 +397,7 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $tabQual = New-Object System.Windows.Forms.TabPage; $tabQual.Text = "2. 画质规则";           $tabQual.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabQual.AutoScroll = $true
     $tabSub  = New-Object System.Windows.Forms.TabPage; $tabSub.Text  = "3. 字幕";               $tabSub.BackColor  = [System.Drawing.Color]::FromArgb(248, 249, 251); $tabSub.AutoScroll  = $true
     [void]$tabs.TabPages.AddRange(@($tabUrls, $tabQual, $tabSub))
-    $root.Controls.Add($tabs, 0, 1)
+    $centerHost.Controls.Add($tabs)
 
     $bPad = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3))
 
@@ -352,11 +415,13 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
     $btnUAll  = New-Object System.Windows.Forms.Button; $btnUAll.Text = '全选'; $btnUAll.AutoSize = $true; $btnUAll.Padding = $bPad
     $btnUNone = New-Object System.Windows.Forms.Button; $btnUNone.Text = '全不选'; $btnUNone.AutoSize = $true; $btnUNone.Padding = $bPad
     $btnUInv  = New-Object System.Windows.Forms.Button; $btnUInv.Text = '反选'; $btnUInv.AutoSize = $true; $btnUInv.Padding = $bPad
-    $btnPickTrack = New-Object System.Windows.Forms.Button; $btnPickTrack.Text = '单独选轨...'; $btnPickTrack.AutoSize = $true; $btnPickTrack.Padding = $bPad
+    $btnPickTrack = New-Object System.Windows.Forms.Button; $btnPickTrack.Text = '单独选轨'; $btnPickTrack.AutoSize = $true; $btnPickTrack.Padding = $bPad
     $btnPickTrack.BackColor = [System.Drawing.Color]::FromArgb(230, 242, 255); $btnPickTrack.ForeColor = [System.Drawing.Color]::FromArgb(15, 75, 160); $btnPickTrack.FlatStyle = 'Flat'
     $btnResetTrack = New-Object System.Windows.Forms.Button; $btnResetTrack.Text = '恢复默认'; $btnResetTrack.AutoSize = $true; $btnResetTrack.Padding = $bPad
     $btnProbeTitles = New-Object System.Windows.Forms.Button; $btnProbeTitles.Text = '获取标题'; $btnProbeTitles.AutoSize = $true; $btnProbeTitles.Padding = $bPad
-    $uBar.Controls.AddRange(@($btnUAll, $btnUNone, $btnUInv, $btnPickTrack, $btnResetTrack, $btnProbeTitles))
+    $lblBatchNotice = New-Object System.Windows.Forms.Label; $lblBatchNotice.AutoSize = $true; $lblBatchNotice.Visible = $false
+    $lblBatchNotice.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40); $lblBatchNotice.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), 0, 0)
+    $uBar.Controls.AddRange(@($btnUAll, $btnUNone, $btnUInv, $btnPickTrack, $btnResetTrack, $btnProbeTitles, $lblBatchNotice))
     $uLayout.Controls.Add($uBar, 0, 0)
 
     $gridUrls = New-StyledGrid @(
@@ -611,9 +676,47 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
         $btnOk.Text = if ($cnt -gt 0) { "开始下载 ($cnt 项)" } else { '请至少选 1 个' }
     }.GetNewClosure()
 
+    # Embedded In-Window Track Picker (replaces nested modal dialog)
+    $activePickerRow = [ref]$null
+    $pickerViewRef = [ref]$null
+    $closePickerView = {
+        $activePickerRow.Value = $null
+        if ($pickerViewRef.Value) { $pickerViewRef.Value.Panel.Visible = $false }
+        $tabs.Visible = $true
+        $bottomBar.Visible = $true
+    }.GetNewClosure()
+
+    $pickerView = New-TrackPickerView -applyText '应用到此链接' -cancelText '取消返回' `
+        -onApply {
+            param($picked)
+            $row = $activePickerRow.Value
+            if ($row -and $picked) {
+                $row.Tag.CustomTrack = $picked
+                $row.Cells['Track'].Value = $picked.Summary
+                $row.Cells[0].Value = $true
+                & $refreshBatch
+            }
+            & $closePickerView
+        }.GetNewClosure() `
+        -onCancel { & $closePickerView }.GetNewClosure()
+    $pickerViewRef.Value = $pickerView
+    $pickerView.Panel.Visible = $false
+    $centerHost.Controls.Add($pickerView.Panel)
+
+    $form.KeyPreview = $true
+    $form.Add_KeyDown({
+        param($s, $e)
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and $pickerView.Panel.Visible) {
+            & $closePickerView
+            $e.Handled = $true
+            $e.SuppressKeyPress = $true
+        }
+    }.GetNewClosure())
+
     $openTrackPickerForRow = {
         param($row)
         if ($null -eq $row) { return }
+        $lblBatchNotice.Visible = $false
         $item = $row.Tag
         if ($null -eq $item.Parsed) {
             $oldTitle = $row.Cells['Title'].Value
@@ -636,19 +739,19 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
             }
         }
         if ($null -eq $item.Parsed -or ($item.Parsed.Videos.Count -eq 0 -and $item.Parsed.Audios.Count -eq 0)) {
-            [System.Windows.Forms.MessageBox]::Show("未能解析出该链接的独立视频/音频轨道：`n$($item.Url)`n`n可检查网络、代理或 Cookie 后重试。", '解析提示', 'OK', 'Warning') | Out-Null
+            $lblBatchNotice.Text = "未能解析该链接轨道，请检查网络、代理或 Cookie 后重试"
+            $lblBatchNotice.Visible = $true
             return
         }
-        $picked = Show-TrackPickerDialog -parsed $item.Parsed -site $item.Site -url $item.Url
-        if ($picked) {
-            $item.CustomTrack = $picked
-            $row.Cells['Track'].Value = $picked.Summary
-            $row.Cells[0].Value = $true
-            & $refreshBatch
-        }
+        $activePickerRow.Value = $row
+        & $pickerView.Load $item.Parsed $item.Site $item.Url $item.CustomTrack
+        $tabs.Visible = $false
+        $bottomBar.Visible = $false
+        $pickerView.Panel.Visible = $true
+        $pickerView.Panel.BringToFront()
     }.GetNewClosure()
 
-    # In Batch URL grid: checkbox column toggles check; double-clicking any row opens exact track picker!
+    # In Batch URL grid: single-click selects row safely; checkbox toggles inclusion; double-click or explicit button opens in-window track picker!
     $gridUrls.Add_CurrentCellDirtyStateChanged({
         param($sender, $e)
         if ($sender.IsCurrentCellDirty) {
@@ -664,7 +767,11 @@ function Show-BatchStudioGui([string[]]$urls, $state) {
 
     $btnPickTrack.Add_Click({
         $r = if ($gridUrls.SelectedRows.Count -gt 0) { $gridUrls.SelectedRows[0] } elseif ($gridUrls.CurrentRow) { $gridUrls.CurrentRow } else { $null }
-        if ($null -eq $r) { [System.Windows.Forms.MessageBox]::Show('请先点击选中列表中的某一行链接。', '提示', 'OK', 'Information') | Out-Null; return }
+        if ($null -eq $r) {
+            $lblBatchNotice.Text = '请先选中列表中的某一行链接'
+            $lblBatchNotice.Visible = $true
+            return
+        }
         & $openTrackPickerForRow $r
     })
     $btnResetTrack.Add_Click({

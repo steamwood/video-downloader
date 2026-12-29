@@ -37,30 +37,44 @@ async function init() {
   document.getElementById("pageUrl").textContent = isHttp ? url : "请打开视频网页";
   setButtonsEnabled(isHttp);
 
+  const siteChip = document.getElementById("siteChip");
+  const cookieSep = document.getElementById("cookieSep");
+  const cookieChip = document.getElementById("cookieChip");
+
   if (isHttp) {
+    cookieSep.classList.remove("hidden");
+    cookieChip.classList.remove("hidden");
+    cookieChip.textContent = "检测 Cookie 中...";
     chrome.runtime.sendMessage({ type: "VD_CHECK_COOKIES", url, storeId: currentTab && currentTab.cookieStoreId }, (ck) => {
-      if (chrome.runtime.lastError || !ck) return;
-      document.getElementById("siteChip").textContent = ck.site === "Other" ? "网页" : ck.site;
-      const chip = document.getElementById("cookieChip");
-      if (ck.hasLoginCookie) {
-        chip.textContent = "已登录";
-        chip.className = "chip chip-ok";
+      if (chrome.runtime.lastError || !ck) {
+        cookieChip.textContent = "Cookie 检测未完成";
+        return;
+      }
+      siteChip.textContent = ck.site === "Other" ? "网页" : ck.site;
+      const st = ck.cookieStatus || (ck.hasLoginCookie ? "auth_cookie" : (ck.cookieCount > 0 ? "site_cookie" : "none"));
+      if (st === "auth_cookie") {
+        cookieChip.textContent = "检测到登录凭证（未验活）";
+      } else if (st === "site_cookie") {
+        cookieChip.textContent = "含普通网页 Cookie（未确认登录）";
       } else {
-        chip.textContent = "未登录";
-        chip.className = "chip chip-muted";
+        cookieChip.textContent = (ck.site === "Bilibili" || ck.site === "YouTube") ? "未检测到登录凭证" : "无网页 Cookie";
       }
     });
+  } else {
+    siteChip.textContent = "非网页";
+    cookieSep.classList.add("hidden");
+    cookieChip.classList.add("hidden");
   }
 
   chrome.runtime.sendMessage({ type: "VD_PING" }, (res) => {
     const lastErr = chrome.runtime.lastError;
     const pill = document.getElementById("connPill");
     if (!lastErr && res && res.ok) {
-      pill.textContent = `已连接 ${res.version || ""}`.trim();
-      pill.className = "pill pill-ok";
+      pill.textContent = `宿主已连接 ${res.version || ""}`.trim();
+      pill.className = "conn-text";
     } else {
       pill.textContent = "未连接";
-      pill.className = "pill pill-warn";
+      pill.className = "conn-text conn-warn";
       setStatus("请先打开下载器，按 B 关联浏览器。", "warn");
     }
   });

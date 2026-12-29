@@ -971,7 +971,7 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
     if has_display:
         try:
             import tkinter as tk
-            from tkinter import messagebox, ttk
+            from tkinter import ttk
 
             encs = get_available_encoders()
             res_box: Dict[str, Any] = {}
@@ -1095,13 +1095,15 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
                 ttk.Label(f_ep, text=f"集数 (1~{ep_count}，如 1-3,5):").pack(side="left", padx=4)
                 ttk.Entry(f_ep, textvariable=ep_var, width=28).pack(side="left", padx=4)
 
+            err_var = tk.StringVar(value="")
+
             def on_ok() -> None:
                 vs = lb_v.curselection()
                 as_ = lb_a.curselection()
                 vi = vs[0] if vs else 0
                 ai = as_[0] if as_ else 0
                 if vi == 0 and ai == 0:
-                    messagebox.showwarning("提示", "请至少选择视频轨或音频轨！")
+                    err_var.set("画面和声音至少选一个。")
                     return
                 v_obj = videos[vi - 1] if vi > 0 else None
                 a_obj = audios[ai - 1] if ai > 0 else None
@@ -1111,8 +1113,9 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
                     sec_t = None
                 eps = parse_range_expression(ep_var.get(), ep_count) if ep_count > 1 else [1]
                 if not eps:
-                    messagebox.showwarning("提示", "请输入有效的选集范围。")
+                    err_var.set(f"请输入有效选集范围（1~{ep_count}）。")
                     return
+                err_var.set("")
                 res_box.update({
                     "video": v_obj,
                     "audio": a_obj,
@@ -1129,6 +1132,7 @@ def studio_gui_or_tui(title: str, videos: List[Dict[str, Any]], audios: List[Dic
 
             bot = ttk.Frame(root, padding=(10, 6))
             bot.pack(fill="x")
+            tk.Label(bot, textvariable=err_var, fg="#C5221F").pack(side="left", padx=4)
             ttk.Button(bot, text="开始下载", command=on_ok).pack(side="right", padx=6)
             ttk.Button(bot, text="取消", command=root.destroy).pack(side="right", padx=6)
             root.mainloop()
@@ -1731,14 +1735,17 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
         pass
     style.configure("M3.Horizontal.TProgressbar", troughcolor=pal["trough"], background=pal["pri"], bordercolor=pal["trough"], lightcolor=pal["pri"], darkcolor=pal["pri"])
 
-    # Header bar
+    # Header bar (plain text metadata — no normal-state colored chips, no fake green dot)
     hdr = tk.Frame(root, bg=pal["bg"], padx=18, pady=12)
     hdr.pack(fill="x")
     tk.Label(hdr, text="视频下载器", font=("Sans", 13, "bold"), fg=pal["fg"], bg=pal["bg"]).pack(side="left")
-    tk.Label(hdr, text=f" {APP_VERSION} ", font=("Sans", 9, "bold"), fg=pal["chip_fg"], bg=pal["chip_bg"]).pack(side="left", padx=(8, 0))
+    tk.Label(hdr, text=APP_VERSION, font=("Sans", 10), fg=pal["muted"], bg=pal["bg"]).pack(side="left", padx=(8, 0))
+    synced_file = str(job.get("syncedFile") or "")
+    meta_right = site
     if cookie_synced:
-        tk.Label(hdr, text=" ● 已登录 ", font=("Sans", 9), fg=pal["ok_fg"], bg=pal["ok_bg"]).pack(side="right")
-    tk.Label(hdr, text=f" {site} ", font=("Sans", 9), fg=pal["neu_fg"], bg=pal["neu_bg"]).pack(side="right", padx=(0, 6))
+        ck_lbl = "已带当前页 Cookie" if synced_file == "session" else "已同步 Cookie（未验活）"
+        meta_right = f"{site} · {ck_lbl}"
+    tk.Label(hdr, text=meta_right, font=("Sans", 10), fg=pal["muted"], bg=pal["bg"]).pack(side="right")
 
     # Info card
     card = tk.Frame(root, bg=pal["surface"], padx=14, pady=10, highlightbackground=pal["border"], highlightthickness=1)
@@ -1910,14 +1917,14 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
                 for rb in radios:
                     rb.configure(state="normal")
                 if run_state["cancelled"]:
-                    status_var.set("已急停取消")
+                    status_var.set("已停止")
                     detail_var.set("任务已终止。")
-                    btn_primary.configure(text="重试", bg="#1A73E8", fg="#FFFFFF", command=start_job)
+                    btn_primary.configure(text="重试", bg=pal["pri"], fg=pal["pri_fg"], command=start_job)
                 elif rc == 0:
                     pbar["value"] = 100
-                    status_var.set("下载完成 ✓")
+                    status_var.set("下载完成")
                     btn_secondary.configure(text="打开文件夹", command=open_folder)
-                    btn_primary.configure(text="立即关闭", bg="#137333", fg="#FFFFFF", command=on_close)
+                    btn_primary.configure(text="关闭", bg=pal["pri"], fg=pal["pri_fg"], command=on_close)
                     if auto_close_var.get():
                         run_state["countdown"] = 3
                         detail_var.set(f"已保存至 {eff_dir} · 3 秒后自动关闭")
@@ -1927,7 +1934,7 @@ def show_minimal_gui(job: Dict[str, Any], state: Dict[str, Any], temp_cookie: st
                 else:
                     status_var.set(f"下载失败（退出码 {rc}）")
                     detail_var.set("请检查网络、代理或登录态后重试")
-                    btn_primary.configure(text="重试", bg="#1A73E8", fg="#FFFFFF", command=start_job)
+                    btn_primary.configure(text="重试", bg=pal["pri"], fg=pal["pri_fg"], command=start_job)
 
             updates.put(finish_ui)
 

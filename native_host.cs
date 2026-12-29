@@ -561,11 +561,11 @@ namespace VideoDownloaderNativeHost
         {
             syncedFile = "";
             tempCookieFile = "";
-            if (!hasLoginCookie || string.IsNullOrWhiteSpace(cookiesNetscape)) return false;
+            if (string.IsNullOrWhiteSpace(cookiesNetscape)) return false;
 
             if (site == "Bilibili")
             {
-                if (Regex.IsMatch(cookiesNetscape, @"\tSESSDATA\t\S+", RegexOptions.Multiline))
+                if (hasLoginCookie && Regex.IsMatch(cookiesNetscape, @"\tSESSDATA\t\S+", RegexOptions.Multiline))
                 {
                     WriteFileAtomic(Path.Combine(BaseDir, "bilibili_cookies.txt"), cookiesNetscape);
                     syncedFile = "bilibili_cookies.txt";
@@ -574,7 +574,7 @@ namespace VideoDownloaderNativeHost
             }
             else if (site == "YouTube")
             {
-                if (Regex.IsMatch(cookiesNetscape, @"\t(SAPISID|__Secure-3PAPISID|LOGIN_INFO|SID)\t\S+", RegexOptions.Multiline))
+                if (hasLoginCookie && Regex.IsMatch(cookiesNetscape, @"\t(SAPISID|__Secure-3PAPISID|LOGIN_INFO|SID)\t\S+", RegexOptions.Multiline))
                 {
                     WriteFileAtomic(Path.Combine(BaseDir, "youtube_cookies.txt"), cookiesNetscape);
                     syncedFile = "youtube_cookies.txt";

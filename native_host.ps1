@@ -232,15 +232,15 @@ function Focus-ExistingWindow([int]$targetPid, [IntPtr]$hwnd) {
 
 function Sync-SiteCookies([string]$site, [bool]$hasLoginCookie, [string]$cookiesNetscape) {
     $result = @{ Synced = $false; SyncedFile = ''; TempCookieFile = '' }
-    if (-not $hasLoginCookie -or [string]::IsNullOrWhiteSpace($cookiesNetscape)) { return $result }
+    if ([string]::IsNullOrWhiteSpace($cookiesNetscape)) { return $result }
 
     if ($site -eq 'Bilibili') {
-        if ($cookiesNetscape -match '(?m)\tSESSDATA\t\S+') {
+        if ($hasLoginCookie -and $cookiesNetscape -match '(?m)\tSESSDATA\t\S+') {
             Write-FileAtomicUtf8NoBom -destPath (Join-Path $BaseDir 'bilibili_cookies.txt') -content $cookiesNetscape
             $result.Synced = $true; $result.SyncedFile = 'bilibili_cookies.txt'
         }
     } elseif ($site -eq 'YouTube') {
-        if ($cookiesNetscape -match '(?m)\t(SAPISID|__Secure-3PAPISID|LOGIN_INFO|SID)\t\S+') {
+        if ($hasLoginCookie -and $cookiesNetscape -match '(?m)\t(SAPISID|__Secure-3PAPISID|LOGIN_INFO|SID)\t\S+') {
             Write-FileAtomicUtf8NoBom -destPath (Join-Path $BaseDir 'youtube_cookies.txt') -content $cookiesNetscape
             $result.Synced = $true; $result.SyncedFile = 'youtube_cookies.txt'
         }

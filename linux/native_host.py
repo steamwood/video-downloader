@@ -104,16 +104,16 @@ def write_atomic_600(dest: Path, text: str) -> None:
 
 def sync_cookies(site: str, has_login: bool, raw_netscape: str) -> Dict[str, Any]:
     res: Dict[str, Any] = {"synced": False, "syncedFile": "", "tempCookieFile": ""}
-    if not has_login or not raw_netscape.strip():
+    if not raw_netscape.strip():
         return res
 
     if site == "Bilibili":
-        if re.search(r"(?m)\tSESSDATA\t\S+", raw_netscape):
+        if has_login and re.search(r"(?m)\tSESSDATA\t\S+", raw_netscape):
             write_atomic_600(CONFIG_DIR / "bilibili_cookies.txt", raw_netscape)
             res["synced"] = True
             res["syncedFile"] = "bilibili_cookies.txt"
     elif site == "YouTube":
-        if re.search(r"(?m)\t(SAPISID|__Secure-3PAPISID|LOGIN_INFO|SID)\t\S+", raw_netscape):
+        if has_login and re.search(r"(?m)\t(SAPISID|__Secure-3PAPISID|LOGIN_INFO|SID)\t\S+", raw_netscape):
             write_atomic_600(CONFIG_DIR / "youtube_cookies.txt", raw_netscape)
             res["synced"] = True
             res["syncedFile"] = "youtube_cookies.txt"

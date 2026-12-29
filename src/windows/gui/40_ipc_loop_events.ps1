@@ -270,18 +270,19 @@ $script:App.PollTimer.Add_Tick({
             if ($fp.HasTime -and $fp.OutSec -gt 0.0) {
                 $spdPart = if ($fp.Speed) { " · 倍速 $($fp.Speed)" } elseif ($fp.Fps) { " · $($fp.Fps)fps" } else { '' }
                 if ($t.BurnTotalSec -gt 0.1) {
-                    $t.Pct = [Math]::Round([Math]::Min(99.5, [Math]::Max(0.5, ($fp.OutSec / $t.BurnTotalSec) * 100.0)), 1)
+                    $t.Pct = [Math]::Round([Math]::Min(100.0, [Math]::Max(0.0, ($fp.OutSec / $t.BurnTotalSec) * 100.0)), 1)
                     $remSec = [Math]::Max(0.0, $t.BurnTotalSec - $fp.OutSec)
                     $rate = if ($fp.SpeedNum -gt 0.05) { $fp.SpeedNum } else { $fp.OutSec / $elapsed }
                     $etaPart = if ($rate -gt 0.05) { " · 剩余 $(Format-Duration ($remSec / $rate))" } else { '' }
                     $t.Detail = "$($t.BurnEncLabel) · $(Format-Duration $fp.OutSec) / $(Format-Duration $t.BurnTotalSec)$spdPart$etaPart"
                 } else {
-                    $t.Pct = [Math]::Round([Math]::Min(92.0, 12.0 + ($elapsed * 2.5)), 1)
+                    # Unknown total duration: keep genuine 0% instead of fabricating fake percentage.
+                    $t.Pct = 0.0
                     $frPart = if ($fp.Frame -gt 0) { "（第 $($fp.Frame) 帧）" } else { '' }
                     $t.Detail = "$($t.BurnEncLabel) · 已压制 $(Format-Duration $fp.OutSec)$frPart$spdPart"
                 }
             } else {
-                $t.Pct = [Math]::Round([Math]::Min(5.0, [Math]::Max(1.5, 1.5 + ($elapsed * 0.8))), 1)
+                $t.Pct = 0.0
                 $t.Detail = "$($t.BurnEncLabel) · 启动中（$([int][Math]::Floor($elapsed))s）..."
             }
             Sync-ActiveProgressUi -task $t -flushQueueNow $false
@@ -406,10 +407,10 @@ $script:App.AdvToggleBtn.Add_Click({
     $script:App.AdvExpanded = -not $script:App.AdvExpanded
     if ($script:App.AdvExpanded) {
         $script:App.AdvDrawer.Visibility = 'Visible'
-        $script:App.AdvToggleBtn.Content = '收起选项 ▴'
+        $script:App.AdvToggleBtn.Content = '收起选项'
     } else {
         $script:App.AdvDrawer.Visibility = 'Collapsed'
-        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）▾'
+        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）'
     }
 })
 
@@ -417,7 +418,7 @@ $script:App.MultiPChip.Add_MouseLeftButtonUp({
     if (-not $script:App.AdvExpanded) {
         $script:App.AdvExpanded = $true
         $script:App.AdvDrawer.Visibility = 'Visible'
-        $script:App.AdvToggleBtn.Content = '收起选项 ▴'
+        $script:App.AdvToggleBtn.Content = '收起选项'
     }
 })
 
@@ -497,7 +498,7 @@ $window.Add_ContentRendered({
         if ($ExpandForScreenshot) {
             $script:App.AdvExpanded = $true
             $script:App.AdvDrawer.Visibility = 'Visible'
-            $script:App.AdvToggleBtn.Content = '收起选项 ▴'
+            $script:App.AdvToggleBtn.Content = '收起选项'
             $script:App.SubEnableCheck.IsChecked = $true
             $script:App.SubOptionsPanel.Visibility = 'Visible'
             $script:App.Win.UpdateLayout()

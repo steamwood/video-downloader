@@ -344,7 +344,7 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
                          else { '  |  未登录（最高 720P，返回按 K 登录）' }
         }
         $lblAuth.Text = "B站账号：$($script:BiliAccount.ShortTag)$extraNote"
-        $lblAuth.ForeColor = if ($script:BiliAccount.IsLogin -eq $false) { [System.Drawing.Color]::FromArgb(190, 40, 40) } else { [System.Drawing.Color]::FromArgb(30, 120, 60) }
+        $lblAuth.ForeColor = if ($script:BiliAccount.IsLogin -eq $false) { [System.Drawing.Color]::FromArgb(190, 40, 40) } else { [System.Drawing.Color]::FromArgb(85, 95, 110) }
         $hdr.Controls.Add($lblAuth)
     }
     $root.Controls.Add($hdr, 0, 0)
@@ -467,6 +467,9 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     $btnZhOnly = New-Object System.Windows.Forms.Button; $btnZhOnly.Text = '只加中文'; $btnZhOnly.AutoSize = $true; $btnZhOnly.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnZhOnly.Enabled = $hasSubs
     $btnSubOff = New-Object System.Windows.Forms.Button; $btnSubOff.Text = '关闭'; $btnSubOff.AutoSize = $true; $btnSubOff.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 3), (Scale-Px 8), (Scale-Px 3)); $btnSubOff.Enabled = $hasSubs
     $subQuickBar.Controls.AddRange(@($lblSubQ, $btnZhEn, $btnZhJa, $btnZhOnly, $btnSubOff))
+    $lblSubNotice = New-Object System.Windows.Forms.Label; $lblSubNotice.AutoSize = $true; $lblSubNotice.Visible = $false
+    $lblSubNotice.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40); $lblSubNotice.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 10), (Scale-Px 6), 0, 0)
+    $subQuickBar.Controls.Add($lblSubNotice)
     $subLayout.Controls.Add($subQuickBar, 0, 1)
 
     $grpSub = New-Object System.Windows.Forms.GroupBox
@@ -599,6 +602,9 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         $lblFind = New-Object System.Windows.Forms.Label; $lblFind.Text = '  搜索:'; $lblFind.AutoSize = $true; $lblFind.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 6), (Scale-Px 6), (Scale-Px 4), 0)
         $txtFind = New-Object System.Windows.Forms.TextBox; $txtFind.Width = Scale-Px 170; $txtFind.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, 0)
         $epBar.Controls.AddRange(@($lblR, $txtRange, $btnRange, $btnEpAll, $btnEpNone, $btnEpInv, $lblFind, $txtFind))
+        $lblEpNotice = New-Object System.Windows.Forms.Label; $lblEpNotice.AutoSize = $true; $lblEpNotice.Visible = $false
+        $lblEpNotice.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40); $lblEpNotice.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 6), 0, 0)
+        $epBar.Controls.Add($lblEpNotice)
         $epLayout.Controls.Add($epBar, 0, 0)
 
         $gridEp = New-StyledGrid @(
@@ -750,24 +756,24 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
         if ($zi -lt 0) { $zi = & $findSubIdx '(?i)^zh' }
         $ei = & $findSubIdx '(?i)^(en|ai-en)'
         if ($zi -ge 0) { $cmbPri.SelectedIndex = $zi }
-        if ($ei -ge 0) { $cmbSec.SelectedIndex = $ei + 1; $chkSubEnable.Checked = $true; & $refreshAll }
-        else { [System.Windows.Forms.MessageBox]::Show('当前视频未检测到英文字幕。', '提示', 'OK', 'Information') | Out-Null }
+        if ($ei -ge 0) { $lblSubNotice.Visible = $false; $cmbSec.SelectedIndex = $ei + 1; $chkSubEnable.Checked = $true; & $refreshAll }
+        else { $lblSubNotice.Text = '当前视频未检测到英文字幕'; $lblSubNotice.Visible = $true }
     })
     $btnZhJa.Add_Click({
         $zi = & $findSubIdx '(?i)^(zh-hans|zh-cn|zh|ai-zh)'
         if ($zi -lt 0) { $zi = & $findSubIdx '(?i)^zh' }
         $ji = & $findSubIdx '(?i)^(ja|ai-ja)'
         if ($zi -ge 0) { $cmbPri.SelectedIndex = $zi }
-        if ($ji -ge 0) { $cmbSec.SelectedIndex = $ji + 1; $chkSubEnable.Checked = $true; & $refreshAll }
-        else { [System.Windows.Forms.MessageBox]::Show('当前视频未检测到日文字幕。', '提示', 'OK', 'Information') | Out-Null }
+        if ($ji -ge 0) { $lblSubNotice.Visible = $false; $cmbSec.SelectedIndex = $ji + 1; $chkSubEnable.Checked = $true; & $refreshAll }
+        else { $lblSubNotice.Text = '当前视频未检测到日文字幕'; $lblSubNotice.Visible = $true }
     })
     $btnZhOnly.Add_Click({
         $zi = & $findSubIdx '(?i)^(zh-hans|zh-cn|zh|ai-zh)'
         if ($zi -lt 0) { $zi = & $findSubIdx '(?i)^zh' }
-        if ($zi -ge 0) { $cmbPri.SelectedIndex = $zi; $cmbSec.SelectedIndex = 0; $chkSubEnable.Checked = $true; & $refreshAll }
-        else { [System.Windows.Forms.MessageBox]::Show('当前视频未检测到中文字幕。', '提示', 'OK', 'Information') | Out-Null }
+        if ($zi -ge 0) { $lblSubNotice.Visible = $false; $cmbPri.SelectedIndex = $zi; $cmbSec.SelectedIndex = 0; $chkSubEnable.Checked = $true; & $refreshAll }
+        else { $lblSubNotice.Text = '当前视频未检测到中文字幕'; $lblSubNotice.Visible = $true }
     })
-    $btnSubOff.Add_Click({ $chkSubEnable.Checked = $false; & $refreshAll })
+    $btnSubOff.Add_Click({ $lblSubNotice.Visible = $false; $chkSubEnable.Checked = $false; & $refreshAll })
     $chkSubEnable.Add_CheckedChanged($refreshAll)
     $cmbPri.Add_SelectedIndexChanged($refreshAll)
     $cmbSec.Add_SelectedIndexChanged($refreshAll)
@@ -775,15 +781,17 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
     $cmbHwAccel.Add_SelectedIndexChanged($refreshAll)
 
     if ($isMultiP -and $gridEp) {
-        $btnEpAll.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $true } }; & $refreshAll })
-        $btnEpNone.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $false } }; & $refreshAll })
-        $btnEpInv.Add_Click({ foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = -not ([bool]$r.Cells[0].Value) } }; & $refreshAll })
+        $btnEpAll.Add_Click({ $lblEpNotice.Visible = $false; foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $true } }; & $refreshAll })
+        $btnEpNone.Add_Click({ $lblEpNotice.Visible = $false; foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = $false } }; & $refreshAll })
+        $btnEpInv.Add_Click({ $lblEpNotice.Visible = $false; foreach ($r in $gridEp.Rows) { if ($r.Visible) { $r.Cells[0].Value = -not ([bool]$r.Cells[0].Value) } }; & $refreshAll })
         $btnRange.Add_Click({
             $picked = @(Parse-RangeExpression $txtRange.Text $epTotal)
             if ($picked.Count -eq 0) {
-                [System.Windows.Forms.MessageBox]::Show("请输入有效范围，例如：1-5,8,10-12（1 ~ $epTotal）", "提示", 'OK', 'Information') | Out-Null
+                $lblEpNotice.Text = "请输入有效范围（1~$epTotal，如 1-5,8）"
+                $lblEpNotice.Visible = $true
                 return
             }
+            $lblEpNotice.Visible = $false
             $set = [System.Collections.Generic.HashSet[int]]::new([int[]]$picked)
             foreach ($r in $gridEp.Rows) { $r.Cells[0].Value = $set.Contains([int]$r.Tag) }
             & $refreshAll

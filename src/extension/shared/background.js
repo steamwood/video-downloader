@@ -85,17 +85,19 @@ async function collectSiteCookies(url, site, storeId) {
     } else if (site === "YouTube") {
       const authNames = new Set(["SAPISID", "__Secure-3PAPISID", "LOGIN_INFO", "SID"]);
       hasLoginCookie = validCookies.some((c) => authNames.has(c.name) && c.value);
-    } else {
-      hasLoginCookie = validCookies.length > 0;
     }
+    const hasSiteCookies = validCookies.length > 0;
+    const cookieStatus = hasLoginCookie ? "auth_cookie" : (hasSiteCookies ? "site_cookie" : "none");
 
     return {
       hasLoginCookie,
+      hasSiteCookies,
+      cookieStatus,
       cookieCount: validCookies.length,
-      cookiesNetscape: validCookies.length > 0 ? cookiesToNetscape(validCookies) : ""
+      cookiesNetscape: hasSiteCookies ? cookiesToNetscape(validCookies) : ""
     };
   } catch (err) {
-    return { hasLoginCookie: false, cookieCount: 0, cookiesNetscape: "" };
+    return { hasLoginCookie: false, hasSiteCookies: false, cookieStatus: "none", cookieCount: 0, cookiesNetscape: "" };
   }
 }
 
@@ -127,6 +129,7 @@ async function launchDownload(url, title, mode = "window", theme = "system", sto
   const site = detectSite(url);
   const ck = await collectSiteCookies(url, site, storeId);
   const safeTheme = theme === "dark" || theme === "light" ? theme : "system";
+  const sendCookies = ck.hasLoginCookie || (site !== "Bilibili" && site !== "YouTube" && ck.hasSiteCookies);
   const res = await sendNative({
     action: "download",
     url,
@@ -135,7 +138,7 @@ async function launchDownload(url, title, mode = "window", theme = "system", sto
     theme: safeTheme,
     site,
     hasLoginCookie: ck.hasLoginCookie,
-    cookiesNetscape: ck.hasLoginCookie ? ck.cookiesNetscape : ""
+    cookiesNetscape: sendCookies ? ck.cookiesNetscape : ""
   });
   return {
     ...res,
@@ -212,7 +215,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const site = detectSite(msg.url);
     const storeId = msg.storeId || (sender.tab && sender.tab.cookieStoreId);
     collectSiteCookies(msg.url, site, storeId).then((ck) => {
-      sendResponse({ site, hasLoginCookie: ck.hasLoginCookie, cookieCount: ck.cookieCount });
+      sendResponse({ site, hasLoginCookie: ck.hasLoginCookie, cookieStatus: ck.cookieStatus, cookieCount: ck.cookieCount });
     });
     return true;
   }

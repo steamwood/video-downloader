@@ -106,7 +106,8 @@ function Enqueue-CurrentDraft {
 
     Stop-DraftProbe
     if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
-    $script:App.ProbeBar.Visibility = 'Collapsed'
+    $script:App.ProbeBar.IsIndeterminate = $false
+    $script:App.ProbeBar.Visibility = 'Hidden'
 
     $selMode     = Get-SelectedMode
     $noVideo     = ($script:App.VideoCombo.SelectedIndex -eq 1)
@@ -199,7 +200,7 @@ function Enqueue-CurrentDraft {
     if ($script:App.AdvExpanded) {
         $script:App.AdvExpanded = $false
         $script:App.AdvDrawer.Visibility = 'Collapsed'
-        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）▾'
+        $script:App.AdvToggleBtn.Content = '更多选项（画质 / 选集 / 字幕）'
     }
     $script:App.QueueUiDirty = $true
     Pump-TaskQueue
@@ -233,7 +234,8 @@ function Enqueue-QuickJob($jobObj) {
         $script:App.SiteChipText.Text = $jobObj.site
         $script:App.VideoTitleText.Text = $jobObj.title
         $script:App.DestDirText.Text = $task.EffDir
-        $script:App.ProbeBar.Visibility = 'Collapsed'
+        $script:App.ProbeBar.IsIndeterminate = $false
+        $script:App.ProbeBar.Visibility = 'Hidden'
         Update-CookieChipVisual
     }
     $script:App.QueueUiDirty = $true
