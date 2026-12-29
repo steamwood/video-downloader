@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
@@ -627,6 +628,177 @@ def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
                 skipped -= len(files)
                 break
     return MigrationPlan(old, new, tuple(families), skipped)
+
+
+# S4a primitives only. No menu dispatch, final rename, unlink or configuration changes.
+class _MigrationDirs(NamedTuple):
+    source: Tuple[int, int]
+    target: Tuple[int, int]
+
+
+class _MigrationSnapshot(NamedTuple):
+    plan: MigrationPlan
+    roots: _MigrationDirs
+    parents: Tuple[_MigrationDirs, ...]
+
+
+class _ConfirmedMigration(NamedTuple):
+    snapshot: _MigrationSnapshot
+
+
+class MigrationStage(NamedTuple):
+    path: Path
+    size: int
+    sha256: str
+    device: int
+    inode: int
+
+
+def _migration_dir_id(info):
+    if not stat.S_ISDIR(info.st_mode) or _is_download_link(info) or not info.st_ino:
+        raise ValueError("迁移目录无效。")
+    return info.st_dev, info.st_ino
+
+
+def _migration_dirs(source, target):
+    ids = _MigrationDirs(*(_migration_dir_id(_checked_download_path(p).lstat()) for p in (source, target)))
+    if ids.source == ids.target or any(_is_protected_migrate_dir(p) for p in (source, target)):
+        raise ValueError("迁移目录不可用。")
+    return ids
+
+
+def _check_migration_file(info, item):
+    if (not stat.S_ISREG(info.st_mode) or _is_download_link(info) or info.st_nlink != 1 or not info.st_ino
+            or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            != (item.device, item.inode, item.size, item.mtime_ns)):
+        raise ValueError("源文件已变化。")
+
+
+def migration_snapshot(plan: MigrationPlan) -> _MigrationSnapshot:
+    """Freeze the exact S3 tuples before showing them for approval. Require existing parents."""
+    old, new = plan.source_root, plan.target_root
+    if not old.is_absolute() or not new.is_absolute() or new in old.parents:
+        raise ValueError("迁移根目录无效。")
+    roots = _migration_dirs(old, new)
+    parents = []
+    for family in plan.families:
+        rel = family.files[0].source.parent
+        for item in family.files:
+            for path in (item.source, item.target):
+                if path.anchor or not path.name or ".." in path.parts or path.parent != rel:
+                    raise ValueError("计划路径无效。")
+        parents.append(_migration_dirs(old / rel, new / rel))
+        for item in family.files:
+            _check_migration_file((old / item.source).lstat(), item)
+    return _MigrationSnapshot(plan, roots, tuple(parents))
+
+
+def confirm_migration_snapshot(snapshot: _MigrationSnapshot, *, approve=False) -> Optional[_ConfirmedMigration]:
+    if not isinstance(snapshot, _MigrationSnapshot):
+        raise TypeError("缺少迁移快照。")
+    return _ConfirmedMigration(snapshot) if approve is True else None
+
+
+@contextmanager
+def _migration_directory(path, expected):
+    # Linux: pin each component without following links. Windows is a portable test adapter only.
+    if os.name == "nt":
+        if _migration_dir_id(_checked_download_path(path).lstat()) != expected:
+            raise ValueError("目录已变化。")
+        yield None
+        return
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for name in path.parts[1:]:
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if _migration_dir_id(os.fstat(fd)) != expected:
+            raise ValueError("目录已变化。")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _migration_stage_name():
+    return ".vd-" + os.urandom(16).hex() + ".part"
+
+
+def _sync_migration_stage(handle):
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _copy_migration_bytes(source, stage, size):
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        block = source.read(min(remaining, 1024 * 1024))
+        if not block or stage.write(block) != len(block):
+            raise OSError("复制不完整。")
+        digest.update(block)
+        remaining -= len(block)
+    if source.read(1):
+        raise ValueError("复制时源文件变大。")
+    _sync_migration_stage(stage)
+    stage.seek(0)
+    check = hashlib.sha256()
+    for block in iter(lambda: stage.read(1024 * 1024), b""):
+        check.update(block)
+    if stage.tell() != size or digest.digest() != check.digest():
+        raise OSError("暂存文件校验失败。")
+    return digest.hexdigest()
+
+
+def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_index: int) -> MigrationStage:
+    """Return a verified temporary copy only. S4b must journal, revalidate and publish without replacement."""
+    if not isinstance(ticket, _ConfirmedMigration) or family_index < 0 or file_index < 0:
+        raise ValueError("没有确认此文件。")
+    snap = ticket.snapshot
+    plan, ids = snap.plan, snap.parents[family_index]
+    family = plan.families[family_index]
+    item = family.files[file_index]
+    old, new = plan.source_root, plan.target_root
+    src, dst = (old / item.source).parent, (new / item.target).parent
+
+    def check_family():
+        if _migration_dirs(old, new) != snap.roots or _migration_dirs(src, dst) != ids:
+            raise ValueError("目录已变化。")
+        occupied = {_migration_key(name) for name in os.listdir(dst if dest_fd is None else dest_fd)}
+        for member in family.files:
+            _check_migration_file((old / member.source).lstat(), member)
+            if _migration_key(member.target.name) in occupied:
+                raise FileExistsError("目标已被占用。")
+
+    with _migration_directory(src, ids.source) as src_fd, _migration_directory(dst, ids.target) as dest_fd:
+        check_family()
+        if shutil.disk_usage(dst).free < item.size:
+            raise OSError("暂存空间不足。")
+        flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        read_flags = flags | os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        src_name = old / item.source if src_fd is None else item.source.name
+        with os.fdopen(os.open(src_name, read_flags, dir_fd=src_fd), "rb") as source:
+            before = os.fstat(source.fileno())
+            _check_migration_file(before, item)
+            name = _migration_stage_name()
+            path = dst / name
+            create_flags = flags | os.O_CREAT | os.O_EXCL | os.O_RDWR
+            fd = os.open(path if dest_fd is None else name, create_flags, 0o600, dir_fd=dest_fd)
+            # Never clean by path on failure, another writer may already own that name.
+            with os.fdopen(fd, "w+b") as stage:
+                digest = _copy_migration_bytes(source, stage, item.size)
+                check_family()
+                after = os.fstat(source.fileno())
+                _check_migration_file(after, item)
+                if before.st_ctime_ns != after.st_ctime_ns:
+                    raise ValueError("复制时源文件已变化。")
+                info = os.fstat(stage.fileno())
+                entry = path.lstat()
+                if (not info.st_ino or info.st_nlink != 1 or info.st_size != item.size
+                        or _is_download_link(entry) or not os.path.samestat(info, entry)):
+                    raise ValueError("暂存文件已变化。")
+                return MigrationStage(path, info.st_size, digest, info.st_dev, info.st_ino)
 
 
 def _preview_download_migration(plan: MigrationPlan) -> None:
