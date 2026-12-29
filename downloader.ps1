@@ -6308,6 +6308,11 @@ public static class VdMigrationIO {
         // MOVEFILE_WRITE_THROUGH, without MOVEFILE_REPLACE_EXISTING or cross-volume fallback.
         if (!MoveFileExW(from, to, 8)) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool CreateHardLinkW(string name, string existing, IntPtr security);
+    public static void Link(string from, string to) {
+        if (!CreateHardLinkW(to, from, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
     public static bool SameTag(string expected, string actual) {
         if (expected.Length != 64 || actual.Length != 64) return false;
         int diff = 0;
@@ -6335,13 +6340,16 @@ public static class VdMigrationIO {
         return h;
     }
     public static string Id(SafeFileHandle h, bool directory, long size, long ticks) {
+        return Id(h, directory, size, ticks, 1);
+    }
+    public static string Id(SafeFileHandle h, bool directory, long size, long ticks, uint links) {
         Info i;
         if (!GetFileInformationByHandle(h, out i)) throw new Win32Exception(Marshal.GetLastWin32Error());
         if ((i.Attributes & 0x400) != 0 || ((i.Attributes & 16) != 0) != directory ||
             (i.IndexLow == 0 && i.IndexHigh == 0)) throw new IOException("Invalid migration handle");
         if (!directory) {
             long written = ((long)i.Modified.dwHighDateTime << 32) | (uint)i.Modified.dwLowDateTime;
-            if (i.Links != 1 || (((long)i.SizeHigh << 32) | i.SizeLow) != size ||
+            if (i.Links != links || (((long)i.SizeHigh << 32) | i.SizeLow) != size ||
                 (ticks != 0 && DateTime.FromFileTimeUtc(written).Ticks != ticks))
                 throw new IOException("Migration file changed");
         }
@@ -6366,9 +6374,10 @@ function Get-MigrationDirectoryChain([string]$path, $pins, [switch]$Anchor) {
     return ($ids -join '/')
 }
 
-function Assert-MigrationTargetsFree($family) {
+function Assert-MigrationTargetsFree($family, [string]$PublishedLeaf) {
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in ([IO.DirectoryInfo]::new($family.Directory)).GetFileSystemInfos()) {
+        if ($PublishedLeaf -and $entry.Name.Equals($PublishedLeaf,[StringComparison]::Ordinal)) { continue }
         [void]$names.Add($entry.Name.Normalize())
     }
     foreach ($file in $family.Files) {
@@ -6376,7 +6385,7 @@ function Assert-MigrationTargetsFree($family) {
     }
 }
 
-function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMissing) {
+function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMissing, [string]$PublishedLeaf) {
     $rel = [IO.Path]::GetDirectoryName($family.Files[0].Source)
     foreach ($item in $family.Files) {
         foreach ($path in @($item.Source,$item.Target)) {
@@ -6409,7 +6418,7 @@ function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMis
     }
     $opened = [PSCustomObject]@{SourceChain=$srcChain; TargetChain=$dstChain; Directory=$dst
         Missing=$missing.ToArray(); Files=@($files)}
-    if (!$missing.Count) { Assert-MigrationTargetsFree $opened }
+    if (!$missing.Count) { Assert-MigrationTargetsFree $opened $PublishedLeaf }
     return $opened
 }
 
@@ -6586,11 +6595,16 @@ function Read-MigrationJournalRecord($path, $key, [long]$limit) {
     return $body
 }
 
+function New-MigrationFinalLink([string]$from, [string]$to) {
+    # Both paths share a pinned directory. CreateHardLinkW fails if the destination exists.
+    [VdMigrationIO]::Link($from,$to)
+}
+
 function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key, $ticket,
         [string]$action, [int]$group, [int]$index) {
     $ErrorActionPreference = 'Stop'
     if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved -or $key.Length -ne 32 -or
-        $task -cnotmatch '\A[0-9a-f]{32}\z' -or $action -cnotin 'begin','stage','check','inspect' -or
+        $task -cnotmatch '\A[0-9a-f]{32}\z' -or $action -cnotin 'begin','stage','check','inspect','commit' -or
         $group -lt 0 -or $index -lt 0) { throw '迁移日志参数无效。' }
     $folder = Get-CheckedDownloadPath $directory
     $plan = $ticket.Json | ConvertFrom-Json
@@ -6644,8 +6658,18 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         $leaf = $intent.Substring($header.Length)
         $prefix = $stageHeader + (Get-MigrationJournalTag $key $intent) + [char]10
         if ($leaf -cnotmatch '\A\.vd-[0-9a-f]{32}\.part\z') { throw '无效的暂存名。' }
+        $commitPath = [IO.Path]::Combine($folder,"$stem.commit")
+        $receiptPath = [IO.Path]::Combine($folder,"$stem.committed")
+        $entries = [IO.Directory]::GetFileSystemEntries($folder)
+        $publishing = $entries -contains $commitPath
+        $done = $entries -contains $receiptPath
+        if (($done -and !$publishing) -or ($publishing -and $action -cne 'inspect')) {
+            throw '已有提交记录，请先核对。'
+        }
+        $targetLeaf = [IO.Path]::GetFileName($item.Target)
+        $allowed = if ($publishing) { $targetLeaf } else { '' }
         $sources = [Collections.Generic.List[object]]::new()
-        $current = Open-MigrationFamily $plan $family $pins $sources
+        $current = Open-MigrationFamily $plan $family $pins $sources -PublishedLeaf $allowed
         if ($current.SourceChain -cne $family.SourceChain -or $current.TargetChain -cne $family.TargetChain) {
             throw '目录已变化。'
         }
@@ -6656,7 +6680,7 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         try { $body = Read-MigrationJournalRecord $record $key 1024 }
         catch {
             $fault = $_.Exception.GetBaseException()
-            if ($action -cne 'inspect' -or $fault -isnot [ComponentModel.Win32Exception] -or
+            if ($publishing -or $action -cne 'inspect' -or $fault -isnot [ComponentModel.Win32Exception] -or
                 $fault.NativeErrorCode -ne 2) { throw }
             return [PSCustomObject]@{Status='manual'; Path=$path
                 Message='缺少已认证回执。保留原文件和暂存文件，人工核对后重新确认并新建任务。'}
@@ -6664,7 +6688,10 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         if (!$body.StartsWith($prefix + "$leaf|",[StringComparison]::Ordinal)) { throw '暂存记录不匹配。' }
         $h = [VdMigrationIO]::Open($path,$false)
         $pins.Add($h)
-        $id = [VdMigrationIO]::Id($h,$false,$item.Bytes,0)
+        $targetPath = [IO.Path]::Combine($current.Directory,$targetLeaf)
+        $linked = $publishing -and ([IO.Directory]::GetFileSystemEntries($current.Directory) -ccontains $targetPath)
+        $links = if ($linked) { 2 } else { 1 }
+        $id = [VdMigrationIO]::Id($h,$false,$item.Bytes,0,$links)
         if (!$body.StartsWith($prefix + "$leaf|$id|$($item.Bytes)|",[StringComparison]::Ordinal)) {
             throw '暂存身份不匹配。'
         }
@@ -6674,8 +6701,44 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         try { $digest = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
         finally { $hash.Dispose() }
         if (!$body.Equals($prefix + "$leaf|$id|$($item.Bytes)|$digest")) { throw '暂存身份或内容不匹配。' }
-        if ($action -ceq 'inspect') { return [PSCustomObject]@{Status='verified'; Path=$path} }
-        return [PSCustomObject]@{Path=$path; Size=$item.Bytes; Sha256=$digest; Id=$id}
+        if ($action -ceq 'check') {
+            return [PSCustomObject]@{Path=$path; Size=$item.Bytes; Sha256=$digest; Id=$id}
+        }
+        # The authenticated stage binds the intent, task, exact member and approved parent chains.
+        $commitBody = "VDJ2|$stem|commit|" + (Get-MigrationJournalTag $key $body)
+        $receipt = "VDJ2|$stem|committed|" + (Get-MigrationJournalTag $key $commitBody) +
+            [char]10 + "$leaf|$id|$($item.Bytes)|$digest"
+        if ($publishing -and !$commitBody.Equals((Read-MigrationJournalRecord $commitPath $key 1024))) {
+            throw '提交意图不匹配。'
+        }
+        if ($done -and (!$linked -or !$receipt.Equals((Read-MigrationJournalRecord $receiptPath $key 1024)))) {
+            throw '提交回执或最终文件不匹配。'
+        }
+        $sourceStream = [IO.FileStream]::new($sources[$index],[IO.FileAccess]::Read)
+        $pins.Add($sourceStream)
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $sourceDigest = [BitConverter]::ToString($hash.ComputeHash($sourceStream)).Replace('-','').ToLowerInvariant() }
+        finally { $hash.Dispose() }
+        if ($sourceDigest -cne $digest) { throw '源文件内容已变化。' }
+        if ($action -ceq 'commit') {
+            Write-MigrationJournalRecord $commitPath $key $commitBody
+            New-MigrationFinalLink $path $targetPath
+        } elseif (!$publishing) {
+            return [PSCustomObject]@{Status='verified'; Path=$path}
+        } elseif (!$linked) {
+            return [PSCustomObject]@{Status='pending'; Path=$targetPath}
+        }
+        # Stage remains pinned against writes and deletion until after receipt readback.
+        $final = [VdMigrationIO]::Open($targetPath,$false)
+        $pins.Add($final)
+        if ([VdMigrationIO]::Id($h,$false,$item.Bytes,0,2) -cne $id -or
+            [VdMigrationIO]::Id($final,$false,$item.Bytes,0,2) -cne $id) { throw '最终文件身份不匹配。' }
+        if ($action -ceq 'commit') {
+            Write-MigrationJournalRecord $receiptPath $key $receipt
+            $done = $true
+        }
+        $status = if ($done) { 'committed' } else { 'linked' }
+        return [PSCustomObject]@{Status=$status; Path=$targetPath}
     } finally {
         for ($i = $pins.Count-1; $i -ge 0; $i--) { $pins[$i].Dispose() }
     }
@@ -6683,11 +6746,11 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
 
 function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$action,
         [string]$task, $ticket, [int]$group=0, [int]$index=0) {
-    # Only inspect can reconstruct a snapshot. A task ID alone never authorizes staging.
+    # Only inspect can reconstruct a snapshot. A task ID alone never authorizes staging or publication.
     $ErrorActionPreference = 'Stop'
     Initialize-MigrationHandles
     Add-Type -AssemblyName System.Security
-    if ($action -cnotin 'begin','stage','inspect') { throw '不支持此迁移操作。' }
+    if ($action -cnotin 'begin','stage','inspect','commit') { throw '不支持此迁移操作。' }
     $logs = Get-CheckedDownloadPath $directory
     $store = Get-CheckedDownloadPath $vault
     if ($logs.StartsWith("$store\",[StringComparison]::OrdinalIgnoreCase) -or
