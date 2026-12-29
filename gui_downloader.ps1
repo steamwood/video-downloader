@@ -2893,6 +2893,7 @@ function Enqueue-CurrentDraft {
     if (-not $script:App.DraftJob) { return }
 
     Stop-DraftProbe
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     $script:App.ProbeBar.Visibility = 'Collapsed'
 
     $selMode     = Get-SelectedMode
@@ -3154,6 +3155,9 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
     } catch {
         $task.Status = 'error'; $task.ErrorMsg = "启动下载失败：$($_.Exception.Message)"
         $script:App.ActiveTask = $null
+        $script:App.QueueUiDirty = $true
+        Pump-TaskQueue
+        return
     }
     $script:App.QueueUiDirty = $true
     Refresh-LayoutVisibility
@@ -3246,7 +3250,7 @@ function Stop-TaskById([int]$tid) {
     if ($t.Status -eq 'burning' -and $t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
         Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
-    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $t.BurnCurrent.IsDirectRaw) {
+    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $null -ne $t.BurnCurrent -and $t.BurnCurrent.PSObject.Properties['IsDirectRaw'] -and $t.BurnCurrent.IsDirectRaw) {
         Save-RawDirectEntryWithoutBurn $t $t.BurnCurrent -StreamsOnly
     }
     if ($t.Status -ne 'error') {
@@ -3258,21 +3262,54 @@ function Stop-TaskById([int]$tid) {
     Pump-TaskQueue
 }
 
+function Reset-TaskForRetry($t) {
+    $t.Status            = 'waiting'
+    $t.Stage             = '排队等待中'
+    $t.Detail            = ''
+    $t.ErrorMsg          = ''
+    $t.SubWarning        = ''
+    $t.Pct               = 0.0
+    $t.RetriedNative     = $false
+    $t.StreamLabel       = ''
+    $t.PriHit429         = $false
+    $t.PriAutoTranslated = $false
+    $t.PriSrtPath        = ''
+    $t.SecSrtPath        = ''
+    $t.SubSrcTrack       = $null
+    $t.SubUsedCurl       = $false
+    $t.SubRetriedYt      = $false
+    $t.SubTransProgFile  = ''
+    $t.SubTransOutSrt    = ''
+    $t.SubTransCleanSrc  = ''
+    $t.SubTransErrFile   = ''
+    if ($t.BurnQueue) { $t.BurnQueue.Clear() }
+    $t.BurnCurrent       = $null
+    $t.BurnOutPath       = ''
+    $t.BurnFinalOutPath  = ''
+    $t.ForceCpuFallback  = $false
+}
+
 function Remove-WaitingTaskById([int]$tid) {
+    $removed = $null
     for ($i = $script:App.Tasks.Count - 1; $i -ge 0; $i--) {
         if ($script:App.Tasks[$i].Id -eq $tid -and $script:App.Tasks[$i].Status -eq 'waiting') {
+            $removed = $script:App.Tasks[$i]
             $script:App.Tasks.RemoveAt($i)
             break
         }
+    }
+    if ($removed -and $removed.WorkDir -and (Test-Path -LiteralPath $removed.WorkDir)) {
+        Remove-Item -LiteralPath $removed.WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     $script:App.QueueUiDirty = $true
     Refresh-LayoutVisibility
 }
 
 function Retry-TaskById([int]$tid) {
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     foreach ($t in $script:App.Tasks) {
         if ($t.Id -eq $tid -and $t.Status -in @('error','cancelled')) {
-            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+            Reset-TaskForRetry $t
             break
         }
     }
@@ -3817,6 +3854,9 @@ function Receive-IncomingInboxJob($inJob) {
     # Check if already present in pending draft or active/waiting queue
     if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey -ceq $inJob.canonicalKey) {
         if ($inJob.mode -eq 'window') { return }
+        # Quick-mode click on the same video promotes the pending draft cleanly into the queue without duplication
+        Stop-DraftProbe
+        $script:App.HasPendingDraft = $false
     }
     foreach ($t in $script:App.Tasks) {
         if ($t.CanonicalKey -ceq $inJob.canonicalKey -and $t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
@@ -3825,6 +3865,8 @@ function Receive-IncomingInboxJob($inJob) {
             return
         }
     }
+
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
 
     # If all prior tasks were already finished and a new URL arrives, clear old finished history cleanly
     if (-not (Has-RunningOrWaitingTasks) -and -not $script:App.HasPendingDraft) {
@@ -3842,7 +3884,7 @@ function Receive-IncomingInboxJob($inJob) {
 
 function Poll-InboxFiles {
     if (-not (Test-Path -LiteralPath $InboxDir)) { return }
-    $files = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
+    $files = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object Name)
     foreach ($f in $files) {
         if ($f.Name -notmatch '^\d+_[a-f0-9]{8}\.json$') { continue }
         try {
@@ -4238,9 +4280,10 @@ $script:App.StopBtn.Add_Click({
 })
 
 $script:App.RetryBtn.Add_Click({
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     foreach ($t in $script:App.Tasks) {
         if ($t.Status -in @('error','cancelled')) {
-            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+            Reset-TaskForRetry $t
         }
     }
     $script:App.QueueUiDirty = $true
@@ -4343,7 +4386,7 @@ $window.Add_Closing({
             if (Test-Path -LiteralPath $InstanceFile) {
                 try {
                     $curI = [System.IO.File]::ReadAllText($InstanceFile, $utf8NoBom) | ConvertFrom-Json
-                    if ($curI -and [int]$curI.pid -eq $PID) {
+                    if ($curI -and [int]$curI.pid -eq $PID -and (-not $curI.processStartUtc -or [long]$curI.processStartUtc -eq $script:ProcessStartUtcTicks)) {
                         Remove-Item -LiteralPath $InstanceFile -Force -ErrorAction SilentlyContinue
                     }
                 } catch {}
@@ -4351,10 +4394,12 @@ $window.Add_Closing({
             return $true
         }
         if (-not $canClose) {
+            $wasAuto = [bool]$script:App.AutoClosing
             $script:App.AutoClosing = $false
             $cancelEv.Cancel = $true
+            if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
             Poll-InboxFiles
-            if ($null -eq $canClose -and $script:App.CloseTimer -and -not $script:App.HasPendingDraft -and -not (Has-RunningOrWaitingTasks)) {
+            if (($null -eq $canClose -or $wasAuto) -and $script:App.CloseTimer -and -not $script:App.HasPendingDraft -and -not (Has-RunningOrWaitingTasks)) {
                 $script:App.CountdownSec = 1
                 $script:App.CloseTimer.Start()
             }
@@ -4369,7 +4414,7 @@ $window.Add_Closing({
     if ($active -and $active.BurnOutPath) {
         Remove-Item -LiteralPath $active.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
-    if ($active -and $active.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $active.BurnCurrent.IsDirectRaw) {
+    if ($active -and $active.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $null -ne $active.BurnCurrent -and $active.BurnCurrent.PSObject.Properties['IsDirectRaw'] -and $active.BurnCurrent.IsDirectRaw) {
         Save-RawDirectEntryWithoutBurn $active $active.BurnCurrent -StreamsOnly
     }
     if (Test-Path -LiteralPath $script:App.RootWorkDir) {

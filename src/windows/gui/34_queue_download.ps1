@@ -105,6 +105,7 @@ function Enqueue-CurrentDraft {
     if (-not $script:App.DraftJob) { return }
 
     Stop-DraftProbe
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     $script:App.ProbeBar.Visibility = 'Collapsed'
 
     $selMode     = Get-SelectedMode
@@ -366,6 +367,9 @@ function Start-TaskDownloadProcess($task, [bool]$forceNative = $false) {
     } catch {
         $task.Status = 'error'; $task.ErrorMsg = "启动下载失败：$($_.Exception.Message)"
         $script:App.ActiveTask = $null
+        $script:App.QueueUiDirty = $true
+        Pump-TaskQueue
+        return
     }
     $script:App.QueueUiDirty = $true
     Refresh-LayoutVisibility
@@ -458,7 +462,7 @@ function Stop-TaskById([int]$tid) {
     if ($t.Status -eq 'burning' -and $t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
         Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
-    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $t.BurnCurrent.IsDirectRaw) {
+    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $null -ne $t.BurnCurrent -and $t.BurnCurrent.PSObject.Properties['IsDirectRaw'] -and $t.BurnCurrent.IsDirectRaw) {
         Save-RawDirectEntryWithoutBurn $t $t.BurnCurrent -StreamsOnly
     }
     if ($t.Status -ne 'error') {
@@ -470,21 +474,54 @@ function Stop-TaskById([int]$tid) {
     Pump-TaskQueue
 }
 
+function Reset-TaskForRetry($t) {
+    $t.Status            = 'waiting'
+    $t.Stage             = '排队等待中'
+    $t.Detail            = ''
+    $t.ErrorMsg          = ''
+    $t.SubWarning        = ''
+    $t.Pct               = 0.0
+    $t.RetriedNative     = $false
+    $t.StreamLabel       = ''
+    $t.PriHit429         = $false
+    $t.PriAutoTranslated = $false
+    $t.PriSrtPath        = ''
+    $t.SecSrtPath        = ''
+    $t.SubSrcTrack       = $null
+    $t.SubUsedCurl       = $false
+    $t.SubRetriedYt      = $false
+    $t.SubTransProgFile  = ''
+    $t.SubTransOutSrt    = ''
+    $t.SubTransCleanSrc  = ''
+    $t.SubTransErrFile   = ''
+    if ($t.BurnQueue) { $t.BurnQueue.Clear() }
+    $t.BurnCurrent       = $null
+    $t.BurnOutPath       = ''
+    $t.BurnFinalOutPath  = ''
+    $t.ForceCpuFallback  = $false
+}
+
 function Remove-WaitingTaskById([int]$tid) {
+    $removed = $null
     for ($i = $script:App.Tasks.Count - 1; $i -ge 0; $i--) {
         if ($script:App.Tasks[$i].Id -eq $tid -and $script:App.Tasks[$i].Status -eq 'waiting') {
+            $removed = $script:App.Tasks[$i]
             $script:App.Tasks.RemoveAt($i)
             break
         }
+    }
+    if ($removed -and $removed.WorkDir -and (Test-Path -LiteralPath $removed.WorkDir)) {
+        Remove-Item -LiteralPath $removed.WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     $script:App.QueueUiDirty = $true
     Refresh-LayoutVisibility
 }
 
 function Retry-TaskById([int]$tid) {
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     foreach ($t in $script:App.Tasks) {
         if ($t.Id -eq $tid -and $t.Status -in @('error','cancelled')) {
-            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+            Reset-TaskForRetry $t
             break
         }
     }

@@ -12,6 +12,9 @@ function Receive-IncomingInboxJob($inJob) {
     # Check if already present in pending draft or active/waiting queue
     if ($script:App.HasPendingDraft -and $script:App.DraftJob -and $script:App.DraftJob.canonicalKey -ceq $inJob.canonicalKey) {
         if ($inJob.mode -eq 'window') { return }
+        # Quick-mode click on the same video promotes the pending draft cleanly into the queue without duplication
+        Stop-DraftProbe
+        $script:App.HasPendingDraft = $false
     }
     foreach ($t in $script:App.Tasks) {
         if ($t.CanonicalKey -ceq $inJob.canonicalKey -and $t.Status -in @('waiting','downloading','sub_pri','sub_sec','sub_src','sub_trans','burning')) {
@@ -20,6 +23,8 @@ function Receive-IncomingInboxJob($inJob) {
             return
         }
     }
+
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
 
     # If all prior tasks were already finished and a new URL arrives, clear old finished history cleanly
     if (-not (Has-RunningOrWaitingTasks) -and -not $script:App.HasPendingDraft) {
@@ -37,7 +42,7 @@ function Receive-IncomingInboxJob($inJob) {
 
 function Poll-InboxFiles {
     if (-not (Test-Path -LiteralPath $InboxDir)) { return }
-    $files = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
+    $files = @(Get-ChildItem -LiteralPath $InboxDir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object Name)
     foreach ($f in $files) {
         if ($f.Name -notmatch '^\d+_[a-f0-9]{8}\.json$') { continue }
         try {
@@ -433,9 +438,10 @@ $script:App.StopBtn.Add_Click({
 })
 
 $script:App.RetryBtn.Add_Click({
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
     foreach ($t in $script:App.Tasks) {
         if ($t.Status -in @('error','cancelled')) {
-            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+            Reset-TaskForRetry $t
         }
     }
     $script:App.QueueUiDirty = $true
@@ -538,7 +544,7 @@ $window.Add_Closing({
             if (Test-Path -LiteralPath $InstanceFile) {
                 try {
                     $curI = [System.IO.File]::ReadAllText($InstanceFile, $utf8NoBom) | ConvertFrom-Json
-                    if ($curI -and [int]$curI.pid -eq $PID) {
+                    if ($curI -and [int]$curI.pid -eq $PID -and (-not $curI.processStartUtc -or [long]$curI.processStartUtc -eq $script:ProcessStartUtcTicks)) {
                         Remove-Item -LiteralPath $InstanceFile -Force -ErrorAction SilentlyContinue
                     }
                 } catch {}
@@ -546,10 +552,12 @@ $window.Add_Closing({
             return $true
         }
         if (-not $canClose) {
+            $wasAuto = [bool]$script:App.AutoClosing
             $script:App.AutoClosing = $false
             $cancelEv.Cancel = $true
+            if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
             Poll-InboxFiles
-            if ($null -eq $canClose -and $script:App.CloseTimer -and -not $script:App.HasPendingDraft -and -not (Has-RunningOrWaitingTasks)) {
+            if (($null -eq $canClose -or $wasAuto) -and $script:App.CloseTimer -and -not $script:App.HasPendingDraft -and -not (Has-RunningOrWaitingTasks)) {
                 $script:App.CountdownSec = 1
                 $script:App.CloseTimer.Start()
             }
@@ -564,7 +572,7 @@ $window.Add_Closing({
     if ($active -and $active.BurnOutPath) {
         Remove-Item -LiteralPath $active.BurnOutPath -Force -ErrorAction SilentlyContinue
     }
-    if ($active -and $active.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $active.BurnCurrent.IsDirectRaw) {
+    if ($active -and $active.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $null -ne $active.BurnCurrent -and $active.BurnCurrent.PSObject.Properties['IsDirectRaw'] -and $active.BurnCurrent.IsDirectRaw) {
         Save-RawDirectEntryWithoutBurn $active $active.BurnCurrent -StreamsOnly
     }
     if (Test-Path -LiteralPath $script:App.RootWorkDir) {
