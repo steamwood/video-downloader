@@ -6265,6 +6265,11 @@ public sealed class VdMigrationSnapshot {
 
 public static class VdMigrationIO {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool CreateDirectoryW(string name, IntPtr security);
+    public static void CreateSingleDirectory(string path) {
+        if (!CreateDirectoryW(path, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     private static extern bool MoveFileExW(string from, string to, uint flags);
     public static void PublishJournal(string from, string to) {
         // MOVEFILE_WRITE_THROUGH, without MOVEFILE_REPLACE_EXISTING or cross-volume fallback.
@@ -6313,9 +6318,11 @@ public static class VdMigrationIO {
 '@
 }
 
-function Get-MigrationDirectoryChain([string]$path, $pins) {
-    $dir = [IO.DirectoryInfo]::new((Get-CheckedDownloadPath $path))
-    if (Test-IsProtectedMigrateDir $dir.FullName) { throw '迁移目录不可用。' }
+function Get-MigrationDirectoryChain([string]$path, $pins, [switch]$Anchor) {
+    # A protected parent may anchor a checked descendant, but is never the migration target.
+    $dir = [IO.DirectoryInfo]::new($path)
+    if (!$Anchor -or $dir.Parent) { [void](Get-CheckedDownloadPath $path) }
+    if (!$Anchor -and (Test-IsProtectedMigrateDir $dir.FullName)) { throw '迁移目录不可用。' }
     $paths = [Collections.Generic.Stack[string]]::new()
     for ($part = $dir; $part; $part = $part.Parent) { $paths.Push($part.FullName) }
     $ids = foreach ($name in $paths) {
@@ -6336,7 +6343,7 @@ function Assert-MigrationTargetsFree($family) {
     }
 }
 
-function Open-MigrationFamily($plan, $family, $pins, $sources) {
+function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMissing) {
     $rel = [IO.Path]::GetDirectoryName($family.Files[0].Source)
     foreach ($item in $family.Files) {
         foreach ($path in @($item.Source,$item.Target)) {
@@ -6347,8 +6354,18 @@ function Open-MigrationFamily($plan, $family, $pins, $sources) {
     $src = [IO.Path]::Combine($plan.SourceRoot,$rel)
     $dst = [IO.Path]::Combine($plan.TargetRoot,$rel)
     $srcChain = Get-MigrationDirectoryChain $src $pins
-    $dstChain = Get-MigrationDirectoryChain $dst $pins
-    if ($srcChain.Split('/')[-1] -eq $dstChain.Split('/')[-1]) { throw '迁移目录相同。' }
+    $anchor = [IO.DirectoryInfo]::new((Get-CheckedDownloadPath $dst))
+    if (Test-IsProtectedMigrateDir $anchor.FullName) { throw '迁移目录不可用。' }
+    $missing = [Collections.Generic.Stack[string]]::new()
+    while ($AllowMissing -and $anchor.Parent) {
+        try { [void][IO.File]::GetAttributes($anchor.FullName); break }
+        catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] {
+            $missing.Push($anchor.Name)
+            $anchor = $anchor.Parent
+        }
+    }
+    $dstChain = Get-MigrationDirectoryChain $anchor.FullName $pins -Anchor:($missing.Count -gt 0)
+    if (!$missing.Count -and $srcChain.Split('/')[-1] -eq $dstChain.Split('/')[-1]) { throw '迁移目录相同。' }
     $files = foreach ($item in $family.Files) {
         $h = [VdMigrationIO]::Open([IO.Path]::Combine($plan.SourceRoot,$item.Source),$false)
         $pins.Add($h)
@@ -6357,8 +6374,9 @@ function Open-MigrationFamily($plan, $family, $pins, $sources) {
         [PSCustomObject]@{Source=$item.Source; Target=$item.Target; Bytes=$item.Bytes
             ModifiedUtcTicks=$item.ModifiedUtcTicks; Id=$id}
     }
-    $opened = [PSCustomObject]@{SourceChain=$srcChain; TargetChain=$dstChain; Directory=$dst; Files=@($files)}
-    Assert-MigrationTargetsFree $opened
+    $opened = [PSCustomObject]@{SourceChain=$srcChain; TargetChain=$dstChain; Directory=$dst
+        Missing=$missing.ToArray(); Files=@($files)}
+    if (!$missing.Count) { Assert-MigrationTargetsFree $opened }
     return $opened
 }
 
@@ -6373,7 +6391,7 @@ function New-MigrationSnapshot($plan) {
         (Test-IsProtectedMigrateDir $old) -or (Test-IsProtectedMigrateDir $new)) { throw '迁移根目录无效。' }
     $groups = foreach ($family in $plan.Families) {
         $pins = [Collections.Generic.List[IDisposable]]::new()
-        try { Open-MigrationFamily $plan $family $pins ([Collections.Generic.List[object]]::new()) }
+        try { Open-MigrationFamily $plan $family $pins ([Collections.Generic.List[object]]::new()) -AllowMissing }
         finally { foreach ($h in $pins) { $h.Dispose() } }
     }
     $copy = [PSCustomObject]@{SourceRoot=$old; TargetRoot=$new; Families=@($groups); Skipped=$plan.Skipped}
@@ -6382,6 +6400,46 @@ function New-MigrationSnapshot($plan) {
 
 function Confirm-MigrationSnapshot($snapshot, [switch]$Approve) {
     if ($Approve -and $snapshot -is [VdMigrationSnapshot]) { return $snapshot.Confirm() }
+}
+
+function Initialize-MigrationDirectories($ticket) {
+    # Execution only, before journal begin. Reopen the frozen members, never rescan the source.
+    $ErrorActionPreference = 'Stop'
+    if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved) { throw '未确认迁移。' }
+    $plan = $ticket.Json | ConvertFrom-Json
+    if (!$plan.Families.Count -or !$ticket.Json.Equals((New-MigrationSnapshot $plan).Json)) {
+        throw '确认后目录或文件已变化。'
+    }
+    $created = @{}
+    $pins = [Collections.Generic.List[IDisposable]]::new()
+    try {
+        foreach ($family in $plan.Families) {
+            if (!$family.Missing.Count) { continue }
+            $anchor = [IO.DirectoryInfo]::new($family.Directory)
+            foreach ($leaf in $family.Missing) { $anchor = $anchor.Parent }
+            $parent = $anchor.FullName
+            $chain = Get-MigrationDirectoryChain $parent $pins -Anchor
+            if ($chain -cne $family.TargetChain) { throw '目标父目录已变化。' }
+            foreach ($leaf in $family.Missing) {
+                $parent = [IO.Path]::Combine($parent,$leaf)
+                if (!$created.ContainsKey($parent)) {
+                    # Create one component only. Never adopt an existing directory or junction.
+                    [VdMigrationIO]::CreateSingleDirectory($parent)
+                    $handle = [VdMigrationIO]::Open($parent,$true)
+                    $pins.Add($handle)
+                    $created[$parent] = [VdMigrationIO]::Id($handle,$true,0,0)
+                }
+                $chain += '/' + $created[$parent]
+            }
+            $family.TargetChain = $chain
+            $family.Missing = @()
+        }
+        $ready = New-MigrationSnapshot $plan
+        if (!$ready.Json.Equals(($plan | ConvertTo-Json -Depth 8 -Compress))) { throw '创建目录时文件或路径已变化。' }
+        return $ready.Confirm()
+    } finally {
+        foreach ($h in $pins) { $h.Dispose() }
+    }
 }
 
 function New-MigrationStageName { return '.vd-' + [Guid]::NewGuid().ToString('N') + '.part' }
@@ -6415,6 +6473,7 @@ function New-MigrationStage($ticket, [int]$familyIndex, [int]$fileIndex) {
     $plan = $ticket.Json | ConvertFrom-Json
     if ($familyIndex -ge $plan.Families.Count) { throw '无此文件组。' }
     $family = $plan.Families[$familyIndex]
+    if ($family.Missing.Count) { throw '尚未准备确认的目标目录。' }
     if ($fileIndex -ge $family.Files.Count) { throw '无此文件。' }
     $pins = [Collections.Generic.List[IDisposable]]::new()
     $sources = [Collections.Generic.List[object]]::new()
@@ -6509,6 +6568,7 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         $chain = Get-MigrationDirectoryChain $folder $pins
         $folderId = $chain.Split('/')[-1]
         foreach ($f in $plan.Families) {
+            if ($f.Missing.Count) { throw '请在开始日志前准备确认的目标目录。' }
             if ($folderId -in $f.SourceChain.Split('/')[-1],$f.TargetChain.Split('/')[-1]) {
                 throw '日志目录与迁移目录重合。'
             }
