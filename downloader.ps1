@@ -6172,6 +6172,198 @@ function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir) {
     }
 }
 
+# S4a only. The settings menu must stay on the read-only S3 path.
+function Initialize-MigrationHandles {
+    if ('VdMigrationIO' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class VdMigrationSnapshot {
+    public readonly string Json;
+    public readonly bool Approved;
+    public VdMigrationSnapshot(string json) { Json = json; }
+    private VdMigrationSnapshot(string json, bool approved) { Json = json; Approved = approved; }
+    public VdMigrationSnapshot Confirm() { return new VdMigrationSnapshot(Json, true); }
+}
+
+public static class VdMigrationIO {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Info {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle h, out Info info);
+
+    // OPEN_EXISTING | OPEN_REPARSE_POINT. No delete sharing. Deny writers on source files.
+    public static SafeFileHandle Open(string path, bool directory) {
+        var h = CreateFileW(path, directory ? 0x80u : 0x80000000u, directory ? 3u : 1u,
+            IntPtr.Zero, 3, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
+        if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return h;
+    }
+    public static string Id(SafeFileHandle h, bool directory, long size, long ticks) {
+        Info i;
+        if (!GetFileInformationByHandle(h, out i)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if ((i.Attributes & 0x400) != 0 || ((i.Attributes & 16) != 0) != directory ||
+            (i.IndexLow == 0 && i.IndexHigh == 0)) throw new IOException("Invalid migration handle");
+        if (!directory) {
+            long written = ((long)i.Modified.dwHighDateTime << 32) | (uint)i.Modified.dwLowDateTime;
+            if (i.Links != 1 || (((long)i.SizeHigh << 32) | i.SizeLow) != size ||
+                (ticks != 0 && DateTime.FromFileTimeUtc(written).Ticks != ticks))
+                throw new IOException("Migration file changed");
+        }
+        return String.Format("{0:X8}:{1:X8}{2:X8}", i.Volume, i.IndexHigh, i.IndexLow);
+    }
+}
+'@
+}
+
+function Get-MigrationDirectoryChain([string]$path, $pins) {
+    $dir = [IO.DirectoryInfo]::new((Get-CheckedDownloadPath $path))
+    if (Test-IsProtectedMigrateDir $dir.FullName) { throw '迁移目录不可用。' }
+    $paths = [Collections.Generic.Stack[string]]::new()
+    for ($part = $dir; $part; $part = $part.Parent) { $paths.Push($part.FullName) }
+    $ids = foreach ($name in $paths) {
+        $handle = [VdMigrationIO]::Open($name,$true)
+        $pins.Add($handle)
+        [VdMigrationIO]::Id($handle,$true,0,0)
+    }
+    return ($ids -join '/')
+}
+
+function Assert-MigrationTargetsFree($family) {
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in ([IO.DirectoryInfo]::new($family.Directory)).GetFileSystemInfos()) {
+        [void]$names.Add($entry.Name.Normalize())
+    }
+    foreach ($file in $family.Files) {
+        if (!$names.Add([IO.Path]::GetFileName($file.Target).Normalize())) { throw '目标已被占用。' }
+    }
+}
+
+function Open-MigrationFamily($plan, $family, $pins, $sources) {
+    $rel = [IO.Path]::GetDirectoryName($family.Files[0].Source)
+    foreach ($item in $family.Files) {
+        foreach ($path in @($item.Source,$item.Target)) {
+            if (!$path -or [IO.Path]::IsPathRooted($path) -or $path -match '[:/]|(^|\\)\.{1,2}(\\|$)|\\$' -or
+                [IO.Path]::GetDirectoryName($path) -cne $rel) { throw '计划路径无效。' }
+        }
+    }
+    $src = [IO.Path]::Combine($plan.SourceRoot,$rel)
+    $dst = [IO.Path]::Combine($plan.TargetRoot,$rel)
+    $srcChain = Get-MigrationDirectoryChain $src $pins
+    $dstChain = Get-MigrationDirectoryChain $dst $pins
+    if ($srcChain.Split('/')[-1] -eq $dstChain.Split('/')[-1]) { throw '迁移目录相同。' }
+    $files = foreach ($item in $family.Files) {
+        $h = [VdMigrationIO]::Open([IO.Path]::Combine($plan.SourceRoot,$item.Source),$false)
+        $pins.Add($h)
+        $sources.Add($h)
+        $id = [VdMigrationIO]::Id($h,$false,$item.Bytes,$item.ModifiedUtcTicks)
+        [PSCustomObject]@{Source=$item.Source; Target=$item.Target; Bytes=$item.Bytes
+            ModifiedUtcTicks=$item.ModifiedUtcTicks; Id=$id}
+    }
+    $opened = [PSCustomObject]@{SourceChain=$srcChain; TargetChain=$dstChain; Directory=$dst; Files=@($files)}
+    Assert-MigrationTargetsFree $opened
+    return $opened
+}
+
+function New-MigrationSnapshot($plan) {
+    # Call before displaying the confirmation. Display the immutable JSON copy, never the live plan.
+    $ErrorActionPreference = 'Stop'
+    Initialize-MigrationHandles
+    $old = Get-CheckedDownloadPath $plan.SourceRoot
+    $new = Get-CheckedDownloadPath $plan.TargetRoot
+    if ($old -cne $plan.SourceRoot -or $new -cne $plan.TargetRoot -or $old -ieq $new -or
+        $old.StartsWith("$new\",[StringComparison]::OrdinalIgnoreCase) -or
+        (Test-IsProtectedMigrateDir $old) -or (Test-IsProtectedMigrateDir $new)) { throw '迁移根目录无效。' }
+    $groups = foreach ($family in $plan.Families) {
+        $pins = [Collections.Generic.List[IDisposable]]::new()
+        try { Open-MigrationFamily $plan $family $pins ([Collections.Generic.List[object]]::new()) }
+        finally { foreach ($h in $pins) { $h.Dispose() } }
+    }
+    $copy = [PSCustomObject]@{SourceRoot=$old; TargetRoot=$new; Families=@($groups); Skipped=$plan.Skipped}
+    return [VdMigrationSnapshot]::new(($copy | ConvertTo-Json -Depth 8 -Compress))
+}
+
+function Confirm-MigrationSnapshot($snapshot, [switch]$Approve) {
+    if ($Approve -and $snapshot -is [VdMigrationSnapshot]) { return $snapshot.Confirm() }
+}
+
+function New-MigrationStageName { return '.vd-' + [Guid]::NewGuid().ToString('N') + '.part' }
+function Sync-MigrationStage($handle) { $handle.Flush($true) }
+
+function Copy-MigrationBytes($source, $stage, [long]$size) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $buffer = [byte[]]::new(1048576)
+        while (($n = $source.Read($buffer,0,$buffer.Length)) -gt 0) {
+            [void]$hash.TransformBlock($buffer,0,$n,$null,0)
+            $stage.Write($buffer,0,$n)
+        }
+        [void]$hash.TransformFinalBlock($buffer,0,0)
+        $digest = [BitConverter]::ToString($hash.Hash)
+        Sync-MigrationStage $stage
+        $stage.Position = 0
+        $hash.Initialize()
+        if ($stage.Length -ne $size -or [BitConverter]::ToString($hash.ComputeHash($stage)) -cne $digest) {
+            throw '暂存文件校验失败。'
+        }
+        return $digest.Replace('-','').ToLowerInvariant()
+    } finally { $hash.Dispose() }
+}
+
+function New-MigrationStage($ticket, [int]$familyIndex, [int]$fileIndex) {
+    $ErrorActionPreference = 'Stop'
+    if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved -or $familyIndex -lt 0 -or $fileIndex -lt 0) {
+        throw '没有确认此文件。'
+    }
+    $plan = $ticket.Json | ConvertFrom-Json
+    if ($familyIndex -ge $plan.Families.Count) { throw '无此文件组。' }
+    $family = $plan.Families[$familyIndex]
+    if ($fileIndex -ge $family.Files.Count) { throw '无此文件。' }
+    $pins = [Collections.Generic.List[IDisposable]]::new()
+    $sources = [Collections.Generic.List[object]]::new()
+    try {
+        $current = Open-MigrationFamily $plan $family $pins $sources
+        if ($current.SourceChain -cne $family.SourceChain -or $current.TargetChain -cne $family.TargetChain) {
+            throw '目录已变化。'
+        }
+        for ($i = 0; $i -lt $sources.Count; $i++) {
+            if ($current.Files[$i].Id -cne $family.Files[$i].Id) { throw '源文件已变化。' }
+        }
+        $item = $family.Files[$fileIndex]
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($current.Directory))
+        if ($drive.AvailableFreeSpace -lt $item.Bytes) { throw '暂存空间不足。' }
+        $source = [IO.FileStream]::new($sources[$fileIndex],[IO.FileAccess]::Read)
+        $pins.Add($source)
+        $path = [IO.Path]::Combine($current.Directory,(New-MigrationStageName))
+        # Never delete by name on error. S4b needs a journal and a fresh no-replace commit.
+        $stage = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        $pins.Add($stage)
+        $digest = Copy-MigrationBytes $source $stage $item.Bytes
+        $stageId = [VdMigrationIO]::Id($stage.SafeFileHandle,$false,$item.Bytes,0)
+        Assert-MigrationTargetsFree $current
+        for ($i = 0; $i -lt $sources.Count; $i++) {
+            $f = $family.Files[$i]
+            if ([VdMigrationIO]::Id($sources[$i],$false,$f.Bytes,$f.ModifiedUtcTicks) -cne $f.Id) {
+                throw '复制时源文件已变化。'
+            }
+        }
+        return [PSCustomObject]@{Path=$path; Size=$item.Bytes; Sha256=$digest; Id=$stageId}
+    } finally {
+        for ($i = $pins.Count-1; $i -ge 0; $i--) { $pins[$i].Dispose() }
+    }
+}
+
 function Show-DownloadMigrationPreview($plan) {
     [long]$total = 0
     foreach ($family in $plan.Families) { foreach ($item in $family.Files) { $total += $item.Bytes } }
