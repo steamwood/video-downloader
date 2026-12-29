@@ -6058,7 +6058,9 @@ function Test-MigrationShortcut([IO.FileInfo]$link, [string]$mediaId) {
             'YouTube' {
                 if ($uri.Host.TrimEnd('.') -match '(^|\.)youtu\.be$') { return $path -ceq "/$mediaId" }
                 if ($path -ceq '/watch') {
-                    $keys = @($uri.Query.TrimStart('?').Split('&') | Where-Object { $_ -cmatch '^v(=|$)' })
+                    $params = $uri.Query.TrimStart('?').Split('&')
+                    if (@($params | Where-Object { $_.Split('=')[0].Contains('%') }).Count) { return $false }
+                    $keys = @($params | Where-Object { $_ -cmatch '^v(=|$)' })
                     return ($keys.Count -eq 1 -and $keys[0] -ceq "v=$mediaId")
                 }
                 return ($path -ceq "/shorts/$mediaId" -or $path -ceq "/live/$mediaId")

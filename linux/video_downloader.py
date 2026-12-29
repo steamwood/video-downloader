@@ -32,7 +32,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import hashlib
 from vd_common import (
@@ -473,10 +473,11 @@ def _checked_download_path(path: Path) -> Path:
 
 
 def _is_protected_migrate_dir(path: Path) -> bool:
-    if path in (Path.home(), Path("/tmp"), Path("/home"), Path("/root"), Path("/opt"), Path(__file__).parent):
+    if path in (Path.home(), Path("/tmp"), Path("/home"), Path("/root"), Path("/opt"), Path("/run"),
+                Path("/run/media"), Path("/media"), Path("/mnt"), Path(__file__).parent):
         return True
     for protected in (CONFIG_DIR, DATA_DIR, BIN_DIR, RUNTIME_DIR, Path("/usr"), Path("/etc"),
-                      Path("/var"), Path("/dev"), Path("/proc"), Path("/sys"), Path("/boot"), Path("/run")):
+                      Path("/var"), Path("/dev"), Path("/proc"), Path("/sys"), Path("/boot")):
         if protected == path or protected in path.parents:
             return True
     return False
@@ -533,7 +534,10 @@ def _migration_link_matches(link: Path, stem: str, media_id: str) -> bool:
             if host == "youtu.be" or host.endswith(".youtu.be"):
                 return parts.path.rstrip("/") == "/" + media_id
             if parts.path == "/watch":
-                return parse_qs(parts.query, keep_blank_values=True).get("v") == [media_id]
+                params = parts.query.split("&")
+                if any("%" in param.partition("=")[0] for param in params):
+                    return False
+                return [s for s in params if s.partition("=")[0] == "v"] == ["v=" + media_id]
             return parts.path.rstrip("/") in ("/shorts/" + media_id, "/live/" + media_id)
         return False  # Custom templates and unverified sites require a future ownership record.
     except (OSError, ValueError):
@@ -591,7 +595,9 @@ def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
         for entry in folder.iterdir():
             info = entry.lstat()
             if _is_download_link(info):
-                skipped += 1
+                # Its name can make an otherwise ordinary family ambiguous.
+                # _migration_candidates rejects it via lstat without opening it.
+                names.append(entry.name)
                 continue
             if stat.S_ISDIR(info.st_mode):
                 if (entry == new or entry.name.startswith(".") or _is_protected_migrate_dir(entry)

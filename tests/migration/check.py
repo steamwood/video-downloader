@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+os.environ["VD_SOURCE"] = str(ROOT)
 sys.path.insert(0, str(ROOT / "tests/phase0"))
 import linux_rules
 
@@ -104,6 +105,7 @@ def fixtures(home, windows, links):
                       ("shorts", "https://youtube.com/shorts/ExAmple1234"),
                       ("shortlink", "https://youtu.be/ExAmple1234"),
                       ("spoof", "https://youtube.com.invalid/watch?v=ExAmple1234"),
+                      ("encoded-key", "https://youtube.com/watch?v=ExAmple1234&%76=other"),
                       ("duplicate-v", "https://youtube.com/watch?v=ExAmple1234&v=other")):
         old, new = add(name, expected=int(name in ("youtube", "shorts", "shortlink")))
         family(old, "YouTube [ExAmple1234]", url)
@@ -125,6 +127,10 @@ def fixtures(home, windows, links):
                 path.symlink_to(target, target_is_directory=True)
         old, new = add("source-link", expected=0)
         redirect(old / "alias", old.parent / "outside")
+        family(old.parent / "outside")
+        old, new = add("source-root-link", "reject")
+        old.rmdir()
+        redirect(old, old.parent / "outside")
         family(old.parent / "outside")
         old, new = add("target-link", "reject")
         redirect(new, old)
