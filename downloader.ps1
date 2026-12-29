@@ -6035,6 +6035,151 @@ function Test-IsProtectedMigrateDir([string]$dirPath) {
     return $false
 }
 
+function Test-MigrationShortcut([IO.FileInfo]$link, [string]$mediaId) {
+    # Read only the small two-line .url written by this launcher. Never execute it.
+    if ($link.Length -gt 16384) { return $false }
+    try {
+        $stream = $link.OpenRead()
+        try {
+            $buffer = [byte[]]::new(16385)
+            $n = $stream.Read($buffer,0,$buffer.Length)
+            if ($n -ne $link.Length) { return $false }
+            $body = [Text.UTF8Encoding]::new($false,$true).GetString($buffer,0,$n)
+        } finally { $stream.Dispose() }
+        if ($body -cnotmatch '\A\[InternetShortcut\]\r?\nURL=([^\r\n]+)\r?\n?\z') { return $false }
+        $url = $Matches[1]
+        if (!(Test-WebUrl $url)) { return $false }
+        $uri = [Uri]$url
+        $path = $uri.AbsolutePath.TrimEnd('/')
+        switch (Detect-Site $url) {
+            'Bilibili' {
+                return ($mediaId -cmatch '^(BV[A-Za-z0-9]+|av[0-9]+)$' -and $path -ceq "/video/$mediaId")
+            }
+            'YouTube' {
+                if ($uri.Host.TrimEnd('.') -match '(^|\.)youtu\.be$') { return $path -ceq "/$mediaId" }
+                if ($path -ceq '/watch') {
+                    $keys = @($uri.Query.TrimStart('?').Split('&') | Where-Object { $_ -cmatch '^v(=|$)' })
+                    return ($keys.Count -eq 1 -and $keys[0] -ceq "v=$mediaId")
+                }
+                return ($path -ceq "/shorts/$mediaId" -or $path -ceq "/live/$mediaId")
+            }
+        }
+    } catch { return $false }
+    return $false
+}
+
+function Get-MigrationCandidates([IO.FileInfo[]]$files) {
+    $media = '^\.(mp4|mkv|webm|mov|flv|m4v|mp3|m4a|aac|flac|opus|ogg|wav)$'
+    $sub = '^(?:\.[a-z]{2}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)$'
+    $groups = @{}
+    foreach ($file in $files) {
+        if ($file.Name -cnotmatch '^(.+ \[([A-Za-z0-9_-]+)\])(?: \(migrated_([1-9][0-9]*)\))?(\..+)$') { continue }
+        $base = $Matches[1]; $mediaId = $Matches[2]; $suffix = $Matches[4]
+        if ($suffix -notmatch $media -and $suffix -notmatch $sub -and
+            $suffix -notmatch '^(\.desktop|\.url)$|\.(part|aria2|ytdl)$') { continue }
+        $stem = $file.Name.Substring(0,$file.Name.Length - $suffix.Length)
+        $key = $stem.Normalize().ToUpperInvariant()
+        if (!$groups.ContainsKey($key)) {
+            $groups[$key] = [PSCustomObject]@{
+                Stem=$stem; Base=$base; Id=$mediaId; MediaCount=0; Valid=$true; Members=@{}
+            }
+        }
+        $group = $groups[$key]
+        if ($group.Stem -cne $stem -or $group.Members.ContainsKey($suffix) -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$file.Length) {
+            $group.Valid = $false
+        }
+        if ($suffix -match $media) { $group.MediaCount++ }
+        elseif ($suffix -cne '.url' -and $suffix -notmatch $sub) { $group.Valid = $false }
+        $group.Members[$suffix] = $file
+    }
+    $keys = [string[]]@($groups.Keys)
+    [Array]::Sort($keys,[StringComparer]::Ordinal)
+    foreach ($key in $keys) {
+        $group = $groups[$key]
+        if ($group.Valid -and $group.MediaCount -eq 1 -and $group.Members.ContainsKey('.url') -and
+            (Test-MigrationShortcut $group.Members['.url'] $group.Id)) { $group }
+    }
+}
+
+function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir) {
+    $ErrorActionPreference = 'Stop'
+    $oldRoot = Get-CheckedDownloadPath $oldDir
+    $newRoot = Get-CheckedDownloadPath $newDir
+    if (![IO.Directory]::Exists($oldRoot) -or $oldRoot -ieq $newRoot -or
+        $oldRoot.StartsWith("$newRoot\",[StringComparison]::OrdinalIgnoreCase) -or
+        (Test-IsProtectedMigrateDir $oldRoot) -or (Test-IsProtectedMigrateDir $newRoot)) {
+        throw '无法预览，请检查原目录和目标目录。'
+    }
+    $families = [Collections.Generic.List[object]]::new()
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($oldRoot))
+    $skipped = 0
+    while ($pending.Count) {
+        $folder = $pending.Pop()
+        $rel = $folder.FullName.Substring($oldRoot.Length).TrimStart('\')
+        $target = Get-CheckedDownloadPath ([IO.Path]::Combine($newRoot,$rel))
+        $occupied = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        if ([IO.Directory]::Exists($target)) {
+            foreach ($existing in ([IO.DirectoryInfo]::new($target)).GetFileSystemInfos()) {
+                [void]$occupied.Add($existing.Name.Normalize())
+            }
+        }
+        foreach ($subdir in $folder.GetDirectories()) {
+            if (($subdir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $subdir.FullName -ieq $newRoot -or $subdir.Name.StartsWith('.') -or
+                (Test-IsProtectedMigrateDir $subdir.FullName)) { $skipped++; continue }
+            $pending.Push($subdir)
+        }
+        $files = $folder.GetFiles()
+        $skipped += $files.Count
+        foreach ($group in (Get-MigrationCandidates $files)) {
+            $suffixes = [string[]]@($group.Members.Keys)
+            [Array]::Sort($suffixes,[StringComparer]::Ordinal)
+            for ($idx = 0; $idx -lt 10000; $idx++) {
+                $name = if ($idx) { "$($group.Base) (migrated_$idx)" } else { $group.Stem }
+                $conflict = $false
+                $tooLong = $false
+                foreach ($suffix in $suffixes) {
+                    $leaf = $name + $suffix
+                    if ($leaf.Length -gt 255 -or [IO.Path]::Combine($target,$leaf).Length -ge 260) { $tooLong = $true; break }
+                    if ($occupied.Contains($leaf.Normalize())) { $conflict = $true; break }
+                }
+                if ($tooLong) { break }
+                if ($conflict) { continue }
+                $items = foreach ($suffix in $suffixes) {
+                    $file = $group.Members[$suffix]
+                    [void]$occupied.Add(($name + $suffix).Normalize())
+                    [PSCustomObject]@{
+                        Source=[IO.Path]::Combine($rel,$file.Name)
+                        Target=[IO.Path]::Combine($rel,$name + $suffix)
+                        Bytes=$file.Length
+                        ModifiedUtcTicks=$file.LastWriteTimeUtc.Ticks
+                    }
+                }
+                $families.Add([PSCustomObject]@{Files=[Array]::AsReadOnly([object[]]$items)})
+                $skipped -= $items.Count
+                break
+            }
+        }
+    }
+    # S4 must revalidate this snapshot, never expand it by rescanning the source.
+    return [PSCustomObject]@{
+        SourceRoot=$oldRoot; TargetRoot=$newRoot; Families=$families.AsReadOnly(); Skipped=$skipped
+    }
+}
+
+function Show-DownloadMigrationPreview($plan) {
+    [long]$total = 0
+    foreach ($family in $plan.Families) { foreach ($item in $family.Files) { $total += $item.Bytes } }
+    Write-Host "$($plan.SourceRoot) → $($plan.TargetRoot)"
+    Write-Host "可迁移 $($plan.Families.Count) 组，共 $(Format-FileSize $total)，跳过 $($plan.Skipped) 项。"
+    foreach ($family in $plan.Families) {
+        foreach ($item in $family.Files) { Write-Host "  $($item.Source) → $($item.Target)" }
+    }
+    [void](Read-Host '仅预览，未移动文件或更改目录。按回车返回')
+}
+
 function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$Interactive = $true) {
     $ErrorActionPreference = 'Stop'
     $nd = $newDirRaw.Trim().Trim('"')
@@ -6047,7 +6192,12 @@ function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$I
             return $false
         }
         if ($Interactive) {
-            $answer = Read-Host '[1] 只改保存位置（默认）  [0] 取消'
+            $answer = Read-Host '[1] 只改保存位置（默认）  [2] 预览迁移清单  [0] 取消'
+            if ($null -ne $answer -and $answer.Trim() -eq '2') {
+                $plan = New-DownloadMigrationPlan $state.DownloadDir $newFull
+                Show-DownloadMigrationPreview $plan
+                return $false
+            }
             if ($null -eq $answer -or $answer.Trim() -notin @('','1')) { return $false }
         }
         [void][IO.Directory]::CreateDirectory($newFull)

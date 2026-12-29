@@ -31,7 +31,8 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 import hashlib
 from vd_common import (
@@ -481,6 +482,157 @@ def _is_protected_migrate_dir(path: Path) -> bool:
     return False
 
 
+class MigrationFile(NamedTuple):
+    source: Path  # Relative to source_root, never an arbitrary absolute job path.
+    target: Path
+    size: int
+    mtime_ns: int
+    device: int
+    inode: int
+
+
+class MigrationFamily(NamedTuple):
+    files: Tuple[MigrationFile, ...]
+
+
+class MigrationPlan(NamedTuple):
+    source_root: Path
+    target_root: Path
+    families: Tuple[MigrationFamily, ...]
+    skipped: int
+
+
+_MIGRATION_NAME = re.compile(r"^(.+ \[([A-Za-z0-9_-]+)\])(?: \(migrated_([1-9][0-9]*)\))?(\..+)$")
+_MEDIA_PART = re.compile(r"\.(mp4|mkv|webm|mov|flv|m4v|mp3|m4a|aac|flac|opus|ogg|wav)", re.I)
+_SUB_PART = re.compile(r"(?:\.[a-z]{2}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)", re.I)
+
+
+def _migration_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _migration_link_matches(link: Path, stem: str, media_id: str) -> bool:
+    # Only the bounded, non-executable Link form produced by write_url_shortcut_for_media.
+    try:
+        with link.open("rb") as handle:
+            data = handle.read(16385)
+        lines = data.decode("utf-8").splitlines()
+        if len(data) > 16384 or len(lines) != 6 or not lines[4].startswith("URL="):
+            return False
+        if lines[:4] != ["[Desktop Entry]", "Encoding=UTF-8", "Type=Link", "Name=" + stem] or lines[5] != "Icon=text-html":
+            return False
+        url = lines[4][4:]
+        host = web_host(url)
+        if not host:
+            return False
+        parts = urlsplit(url)
+        site = detect_site(url)
+        if site == "Bilibili":
+            return parts.path.rstrip("/") == "/video/" + media_id and bool(re.fullmatch(r"BV[A-Za-z0-9]+|av[0-9]+", media_id))
+        if site == "YouTube":
+            if host == "youtu.be" or host.endswith(".youtu.be"):
+                return parts.path.rstrip("/") == "/" + media_id
+            if parts.path == "/watch":
+                return parse_qs(parts.query, keep_blank_values=True).get("v") == [media_id]
+            return parts.path.rstrip("/") in ("/shorts/" + media_id, "/live/" + media_id)
+        return False  # Custom templates and unverified sites require a future ownership record.
+    except (OSError, ValueError):
+        return False
+
+
+def _migration_candidates(folder: Path, names: List[str]):
+    groups: Dict[str, list] = {}
+    for name in names:
+        m = _MIGRATION_NAME.fullmatch(name)
+        if not m:
+            continue
+        suffix = m[4]
+        if not (_MEDIA_PART.fullmatch(suffix) or _SUB_PART.fullmatch(suffix)
+                or suffix.lower() in (".desktop", ".url") or suffix.lower().endswith((".part", ".aria2", ".ytdl"))):
+            continue
+        stem = name[:-len(suffix)]
+        groups.setdefault(_migration_key(stem), []).append((stem, m[1], m[2], suffix))
+    for key in sorted(groups):
+        members = groups[key]
+        stem, base, media_id, _ = members[0]
+        suffixes = [m[3] for m in members]
+        if (len({m[0] for m in members}) != 1 or len(set(map(_migration_key, suffixes))) != len(members)
+                or sum(bool(_MEDIA_PART.fullmatch(s)) for s in suffixes) != 1 or ".desktop" not in suffixes
+                or any(s != ".desktop" and not _MEDIA_PART.fullmatch(s) and not _SUB_PART.fullmatch(s) for s in suffixes)):
+            continue
+        files = []
+        for suffix in sorted(suffixes):
+            path = folder / (stem + suffix)
+            info = path.lstat()
+            if _is_download_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_nlink != 1:
+                break
+            files.append((path, suffix, info))
+        else:
+            if _migration_link_matches(folder / (stem + ".desktop"), stem, media_id):
+                yield stem, base, files
+
+
+def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
+    '''S3: one read-only inventory. S4 must consume this exact plan, never scan to extend it.'''
+    old, new = _checked_download_path(old_dir), _checked_download_path(new_dir)
+    if (not old.is_dir() or old == new or new in old.parents or (new.exists() and old.samefile(new))
+            or _is_protected_migrate_dir(old) or _is_protected_migrate_dir(new)):
+        raise ValueError("无法预览，请检查原目录和目标目录。")
+    families: List[MigrationFamily] = []
+    pending = [old]
+    skipped = 0
+    while pending:
+        folder = pending.pop()
+        rel = folder.relative_to(old)
+        target = _checked_download_path(new / rel)
+        # Reject links in the destination hierarchy, including broken links.
+        occupied = {_migration_key(p.name) for p in target.iterdir()} if target.exists() else set()
+        names = []
+        for entry in folder.iterdir():
+            info = entry.lstat()
+            if _is_download_link(info):
+                skipped += 1
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if (entry == new or entry.name.startswith(".") or _is_protected_migrate_dir(entry)
+                        or entry.is_mount() or any(ord(c) < 32 for c in entry.name)):
+                    skipped += 1
+                    continue
+                pending.append(entry)
+            else:
+                names.append(entry.name)
+        skipped += len(names)
+        for stem, base, members in _migration_candidates(folder, names):
+            if any(ord(c) < 32 for c in stem):
+                continue
+            for idx in range(10000):
+                proposed = stem if idx == 0 else f"{base} (migrated_{idx})"
+                targets = [proposed + suffix for _, suffix, _ in members]
+                if any(len(os.fsencode(t)) > 255 for t in targets):
+                    break
+                keys = set(map(_migration_key, targets))
+                if occupied.intersection(keys):
+                    continue
+                occupied.update(keys)
+                files = tuple(MigrationFile(rel / path.name, rel / name, info.st_size, info.st_mtime_ns,
+                                            info.st_dev, info.st_ino)
+                              for (path, _, info), name in zip(members, targets))
+                families.append(MigrationFamily(files))
+                skipped -= len(files)
+                break
+    return MigrationPlan(old, new, tuple(families), skipped)
+
+
+def _preview_download_migration(plan: MigrationPlan) -> None:
+    print(f"{plan.source_root} → {plan.target_root}")
+    total = sum(f.size for family in plan.families for f in family.files)
+    print(f"可迁移 {len(plan.families)} 组，共 {format_size(total)}，跳过 {plan.skipped} 项。")
+    for family in plan.families:
+        for item in family.files:
+            print(f"  {item.source} → {item.target}")
+    input("仅预览，未移动文件或更改目录。按回车返回。")
+
+
 def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bool = True) -> bool:
     nd = new_dir_raw.strip().strip('"').strip("'")
     if not nd:
@@ -493,7 +645,10 @@ def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bo
             cprint("请选择其他下载文件夹。", C.YELLOW)
             return False
         if interactive:
-            answer = input("[1] 只改保存位置（默认）  [0] 取消：").strip()
+            answer = input("[1] 只改保存位置（默认）  [2] 预览迁移清单  [0] 取消：").strip()
+            if answer == "2":
+                _preview_download_migration(plan_download_migration(old_dir, new_dir))
+                return False
             if answer not in ("", "1"):
                 return False
         new_dir.mkdir(parents=True, exist_ok=True)
