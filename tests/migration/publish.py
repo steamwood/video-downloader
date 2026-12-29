@@ -17,9 +17,11 @@ from check import snapshot
 STATES = dict(complete="committed", collision="committed", occupied="refused", race="refused",
               source="refused", parent="refused", substitute="refused", unsupported="pending",
               corrupt="refused", swapped="refused", damaged="refused", intent_flush="verified",
-              receipt_flush="linked", before="pending", after="linked")
+              receipt_flush="linked", before="pending", after="linked", wrong_intent="refused",
+              extra="refused", moved_parent="refused", lost_target="refused")
 CRASH = ("before", "after")
-SUCCESS = ("complete", "collision", "corrupt", "swapped", "damaged")
+SUCCESS = ("complete", "collision", "corrupt", "swapped", "damaged",
+           "wrong_intent", "extra", "moved_parent", "lost_target")
 MEDIA = staging.MEDIA
 RENAMED = staging.STEM + " (migrated_1).mp4"
 
@@ -163,9 +165,24 @@ def run(engine):
             if case == "corrupt":
                 receipt, = logs.glob("*.committed")
                 receipt.write_bytes(receipt.read_bytes()[:-1])
-            if case == "swapped":
+            if case == "wrong_intent":
+                # Authenticated with the right key, but belongs to a different step.
+                pending, = logs.glob("*.commit")
+                signed_stage, = logs.glob("*.stage")
+                pending.write_bytes(signed_stage.read_bytes())
+            if case == "extra":
+                os.link(part, base / "extra-link")
+            if case == "moved_parent":
+                # Preserve both original file IDs and link count. Only the directory ID changes.
+                moved = new.rename(base / "parent")
+                new.mkdir()
+                (moved / part.name).rename(part)
+                (moved / target.name).rename(target)
+                assert part.samefile(target) and target.stat().st_nlink == 2
+            if case in ("swapped", "lost_target"):
                 target.rename(base / "saved")
-                shutil.copyfile(base / "saved", target)
+                if case == "swapped":
+                    shutil.copyfile(base / "saved", target)
             if case == "damaged":
                 target.write_bytes(b"!" + staging.DATA[1:])
         before = {case: snapshot(home / case) for case in STATES}
