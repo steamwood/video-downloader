@@ -1022,6 +1022,80 @@ def _journal_reader(folder, fd, leaf, limit):
             raise ValueError("读取时文件已变化。")
 
 
+def _private_migration_store(info, directory):
+    # No permissive fallback on platforms without POSIX ownership and mode checks.
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if (os.name != "posix" or not expected(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077 or (not directory and info.st_nlink != 1)):
+        raise PermissionError("恢复目录须归当前用户独占，目录权限 0700，文件权限 0600。")
+
+
+def _read_journal_record(folder, fd, leaf, key, limit):
+    import hmac
+    with _journal_reader(folder, fd, leaf, limit) as (stream, _):
+        raw = stream.read(limit + 1)
+    tag, sep, body = raw.partition(b"\n")
+    expected = hmac.new(key, body, hashlib.sha256).hexdigest().encode("ascii")
+    if not sep or len(raw) > limit or not hmac.compare_digest(tag, expected):
+        raise ValueError("迁移日志认证失败。")
+    return body
+
+
+def _inspection_ticket(folder, task, key):
+    # Decode only a trusted begin. Re-encoding must match exactly in migration_journal.
+    identity = _migration_dir_id(folder.lstat())
+    with _migration_directory(folder, identity) as fd:
+        raw = _read_journal_record(folder, fd, task + ".begin", key, 8 * 1024 * 1024)
+    header = f"VDJ2|{task}|begin|{identity[0]}:{identity[1]}\n".encode()
+    if not raw.startswith(header):
+        raise ValueError("任务或日志目录不匹配。")
+    data, roots, parents = json.loads(raw[len(header):])
+    old, new, groups, skipped = data
+    families = tuple(MigrationFamily(tuple(MigrationFile(Path(src), Path(dst), size, stamp, dev, ino)
+                                           for src, dst, size, stamp, dev, ino in files))
+                     for files, in groups)
+    plan = MigrationPlan(Path(old), Path(new), families, skipped)
+
+    def dirs(row):
+        return _MigrationDirs(*(tuple(part) for part in row))
+
+    return _ConfirmedMigration(_MigrationSnapshot(plan, dirs(roots), tuple(map(dirs, parents))))
+
+
+def migration_task(directory, vault, action, *, task=None, ticket=None, group=0, index=0):
+    """Caller supplies independent private storage. Reopening by ID grants inspection only."""
+    if action not in ("begin", "stage", "inspect"):
+        raise ValueError("不支持此迁移操作。")
+    logs, store = _checked_download_path(directory), _checked_download_path(vault)
+    store_id = _migration_dir_id(store.lstat())
+    if (store_id == _migration_dir_id(logs.lstat()) or store in logs.parents or logs in store.parents):
+        raise ValueError("恢复目录必须与日志目录分开。")
+    if action != "inspect":
+        if not isinstance(ticket, _ConfirmedMigration):
+            raise ValueError("未确认迁移。")
+        plan = ticket.snapshot.plan
+        if any(p == store or p in store.parents for p in (plan.source_root, plan.target_root)):
+            raise ValueError("请使用独立的恢复目录。")
+    with _migration_directory(store, store_id) as fd:
+        _private_migration_store(os.fstat(fd) if fd is not None else store.lstat(), True)
+        if action == "begin":
+            task, key = os.urandom(16).hex(), os.urandom(32)
+            migration_journal(logs, task, key, ticket, "begin", group, index)
+            _journal_publish(store, fd, task + ".key", key)
+        elif not isinstance(task, str) or not re.fullmatch("[0-9a-f]{32}", task):
+            raise ValueError("缺少有效的任务编号。")
+        with _journal_reader(store, fd, task + ".key", 32) as (stream, info):
+            _private_migration_store(info, False)
+            saved = stream.read(33)
+        if len(saved) != 32 or (action == "begin" and saved != key):
+            raise ValueError("恢复凭据异常。请保留文件并人工核对。")
+        if action == "begin":
+            return task
+        if action == "inspect":
+            ticket = _inspection_ticket(logs, task, saved)
+        return migration_journal(logs, task, saved, ticket, action, group, index)
+
+
 def migration_journal(directory, task, key, ticket, action, group, index):
     """Read or append one authenticated record. No action publishes or removes media."""
     import hmac
@@ -1049,12 +1123,7 @@ def migration_journal(directory, task, key, ticket, action, group, index):
             raise ValueError("迁移日志回读不匹配。")
 
     def read(leaf, limit):
-        with _journal_reader(folder, fd, leaf, limit) as (stream, _):
-            raw = stream.read(limit + 1)
-        tag, _, body = raw.partition(b"\n")
-        if len(raw) > limit or not hmac.compare_digest(tag, sign(body)):
-            raise ValueError("迁移日志认证失败。")
-        return body
+        return _read_journal_record(folder, fd, leaf, key, limit)
 
     with _migration_directory(folder, folder_id) as fd:
         begin = (f"VDJ2|{task}|begin|{folder_id[0]}:{folder_id[1]}\n" + json.dumps(snap, default=os.fspath,
