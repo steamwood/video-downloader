@@ -2962,39 +2962,6 @@ function Fetch-YtDlpJson($ctx, [string[]]$extraArgs, [string]$url) {
     }
 }
 
-function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$prefix, [string]$url, [string]$playlistItem = '') {
-    $dl = [System.Collections.Generic.List[string]]::new()
-    $dl.AddRange($ctx.BaseArgs)
-    if (-not [string]::IsNullOrEmpty($playlistItem)) {
-        $dl.AddRange([string[]]@('--yes-playlist', '-I', $playlistItem))
-    } else {
-        $dl.Add('--no-playlist')
-    }
-    $dl.AddRange([string[]]@('--skip-download', '--no-embed-thumbnail', '--no-write-thumbnail'))
-    $prefix += '_' + [guid]::NewGuid().ToString('N')
-    if ($track.Source -eq 'official') { $dl.Add('--write-subs') } else { $dl.Add('--write-auto-subs') }
-    $dl.AddRange([string[]]@('--sub-langs', $track.Code, '--convert-subs', 'srt', '-P', "home:$workDir", '-P', "subtitle:$workDir", '-o', "$prefix.%(ext)s", $url))
-    & $YtDlpExe @dl 2>&1 | ForEach-Object {
-        $l = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
-        if ($l -match '^ERROR:')          { Write-Host $l -ForegroundColor Red }
-        elseif ($l -match '^WARNING:')    { Write-Host $l -ForegroundColor Yellow }
-        elseif ($l -match 'Downloading subtitles:|Writing video subtitles') { Write-Host $l -ForegroundColor DarkGray }
-    }
-    if ($LASTEXITCODE -ne 0) { return $null }
-    $found = Get-ChildItem -LiteralPath $workDir -Filter "$prefix*.srt" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { return $found.FullName }
-    return $null
-}
-
-function Get-VideoDurationSeconds([string]$videoPath) {
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', $videoPath)
-    $val = 0.0
-    if ([double]::TryParse($r.FirstLine, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and $val -gt 0) {
-        return $val
-    }
-    return 0.0
-}
-
 function Set-TerminalProgressState([int]$stateCode, [int]$percent, [string]$titleText = '') {
     if ([Console]::IsOutputRedirected) { return }
     if ($env:WT_SESSION) {
@@ -3560,6 +3527,39 @@ function Read-YesNoPrompt([string]$promptText, [bool]$defaultYes = $true) {
     try { $ans = (Read-Host "$promptText $suffix").Trim() } catch { return $defaultYes }
     if ([string]::IsNullOrWhiteSpace($ans)) { return $defaultYes }
     return ($ans -match '^(?i)(y|yes|1|是)$')
+}
+
+function Invoke-SubtitleTrackFetch($ctx, $track, [string]$workDir, [string]$prefix, [string]$url, [string]$playlistItem = '') {
+    $dl = [System.Collections.Generic.List[string]]::new()
+    $dl.AddRange($ctx.BaseArgs)
+    if (-not [string]::IsNullOrEmpty($playlistItem)) {
+        $dl.AddRange([string[]]@('--yes-playlist', '-I', $playlistItem))
+    } else {
+        $dl.Add('--no-playlist')
+    }
+    $dl.AddRange([string[]]@('--skip-download', '--no-embed-thumbnail', '--no-write-thumbnail'))
+    $prefix += '_' + [guid]::NewGuid().ToString('N')
+    if ($track.Source -eq 'official') { $dl.Add('--write-subs') } else { $dl.Add('--write-auto-subs') }
+    $dl.AddRange([string[]]@('--sub-langs', $track.Code, '--convert-subs', 'srt', '-P', "home:$workDir", '-P', "subtitle:$workDir", '-o', "$prefix.%(ext)s", $url))
+    & $YtDlpExe @dl 2>&1 | ForEach-Object {
+        $l = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+        if ($l -match '^ERROR:')          { Write-Host $l -ForegroundColor Red }
+        elseif ($l -match '^WARNING:')    { Write-Host $l -ForegroundColor Yellow }
+        elseif ($l -match 'Downloading subtitles:|Writing video subtitles') { Write-Host $l -ForegroundColor DarkGray }
+    }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $found = Get-ChildItem -LiteralPath $workDir -Filter "$prefix*.srt" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.FullName }
+    return $null
+}
+
+function Get-VideoDurationSeconds([string]$videoPath) {
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', $videoPath)
+    $val = 0.0
+    if ([double]::TryParse($r.FirstLine, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and $val -gt 0) {
+        return $val
+    }
+    return 0.0
 }
 
 function Get-AudioArgsForVideo([string]$videoPath) {

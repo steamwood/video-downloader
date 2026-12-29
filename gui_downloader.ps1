@@ -3235,6 +3235,66 @@ function Parse-DownloadTailProgress([string]$tail, [string]$priorStreamLabel = '
 }
 
 # ---- Non-Blocking 3-Tier Subtitle Acquisition (0ms Embedded -> Direct Signed URL -> yt-dlp Fallback) ----
+
+
+# ---- Queue Action Helpers ----
+function Stop-TaskById([int]$tid) {
+    $t = $script:App.ActiveTask
+    if ($null -eq $t -or $t.Id -ne $tid) { return }
+    if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc; $script:App.ActiveProc = $null }
+    # Other jobs can write to the same folder. Keep partial files for resume.
+    if ($t.Status -eq 'burning' -and $t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
+        Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $t.BurnCurrent.IsDirectRaw) {
+        Save-RawDirectEntryWithoutBurn $t $t.BurnCurrent -StreamsOnly
+    }
+    if ($t.Status -ne 'error') {
+        $t.Status   = 'cancelled'
+        $t.ErrorMsg = '已停止，未下完的文件已保留，可重试续传。'
+    }
+    $script:App.ActiveTask   = $null
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+}
+
+function Remove-WaitingTaskById([int]$tid) {
+    for ($i = $script:App.Tasks.Count - 1; $i -ge 0; $i--) {
+        if ($script:App.Tasks[$i].Id -eq $tid -and $script:App.Tasks[$i].Status -eq 'waiting') {
+            $script:App.Tasks.RemoveAt($i)
+            break
+        }
+    }
+    $script:App.QueueUiDirty = $true
+    Refresh-LayoutVisibility
+}
+
+function Retry-TaskById([int]$tid) {
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Id -eq $tid -and $t.Status -in @('error','cancelled')) {
+            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
+            break
+        }
+    }
+    $script:App.QueueUiDirty = $true
+    Pump-TaskQueue
+    Refresh-LayoutVisibility
+}
+
+function Open-TaskFolderById([int]$tid) {
+    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
+    foreach ($t in $script:App.Tasks) {
+        if ($t.Id -eq $tid) {
+            if ($t.LastSavedFile -and (Test-Path -LiteralPath $t.LastSavedFile)) {
+                Start-Process explorer.exe -ArgumentList "/select,`"$($t.LastSavedFile)`""
+            } elseif (Test-Path -LiteralPath $t.EffDir) {
+                Start-Process explorer.exe -ArgumentList "`"$($t.EffDir)`""
+            }
+            return
+        }
+    }
+}
+
 function Publish-DirectRemux($arguments, $destination) {
     $tmp = Join-Path (Split-Path -Parent $destination) ("_tmp_remux_{0}{1}" -f [guid]::NewGuid().ToString('N'), [IO.Path]::GetExtension($destination))
     try {
@@ -3743,65 +3803,6 @@ function Start-TaskFfmpegBurn($task) {
         -workDir $task.SubDir -stdoutFile (Join-Path $task.SubDir "ffout_$tag.txt") -stderrFile $task.BurnErrFile
     Sync-ActiveProgressUi -task $task -flushQueueNow $true
 }
-
-# ---- Queue Action Helpers ----
-function Stop-TaskById([int]$tid) {
-    $t = $script:App.ActiveTask
-    if ($null -eq $t -or $t.Id -ne $tid) { return }
-    if ($script:App.ActiveProc) { Stop-ProcessTree $script:App.ActiveProc; $script:App.ActiveProc = $null }
-    # Other jobs can write to the same folder. Keep partial files for resume.
-    if ($t.Status -eq 'burning' -and $t.BurnOutPath -and (Test-Path -LiteralPath $t.BurnOutPath)) {
-        Remove-Item -LiteralPath $t.BurnOutPath -Force -ErrorAction SilentlyContinue
-    }
-    if ($t.Status -in @('burning','sub_pri','sub_sec','sub_src','sub_trans') -and $t.BurnCurrent.IsDirectRaw) {
-        Save-RawDirectEntryWithoutBurn $t $t.BurnCurrent -StreamsOnly
-    }
-    if ($t.Status -ne 'error') {
-        $t.Status   = 'cancelled'
-        $t.ErrorMsg = '已停止，未下完的文件已保留，可重试续传。'
-    }
-    $script:App.ActiveTask   = $null
-    $script:App.QueueUiDirty = $true
-    Pump-TaskQueue
-}
-
-function Remove-WaitingTaskById([int]$tid) {
-    for ($i = $script:App.Tasks.Count - 1; $i -ge 0; $i--) {
-        if ($script:App.Tasks[$i].Id -eq $tid -and $script:App.Tasks[$i].Status -eq 'waiting') {
-            $script:App.Tasks.RemoveAt($i)
-            break
-        }
-    }
-    $script:App.QueueUiDirty = $true
-    Refresh-LayoutVisibility
-}
-
-function Retry-TaskById([int]$tid) {
-    foreach ($t in $script:App.Tasks) {
-        if ($t.Id -eq $tid -and $t.Status -in @('error','cancelled')) {
-            $t.Status = 'waiting'; $t.ErrorMsg = ''; $t.SubWarning = ''; $t.Pct = 0.0; $t.RetriedNative = $false
-            break
-        }
-    }
-    $script:App.QueueUiDirty = $true
-    Pump-TaskQueue
-    Refresh-LayoutVisibility
-}
-
-function Open-TaskFolderById([int]$tid) {
-    if ($script:App.CloseTimer) { $script:App.CloseTimer.Stop(); $script:App.AutoCloseRow.Visibility = 'Collapsed' }
-    foreach ($t in $script:App.Tasks) {
-        if ($t.Id -eq $tid) {
-            if ($t.LastSavedFile -and (Test-Path -LiteralPath $t.LastSavedFile)) {
-                Start-Process explorer.exe -ArgumentList "/select,`"$($t.LastSavedFile)`""
-            } elseif (Test-Path -LiteralPath $t.EffDir) {
-                Start-Process explorer.exe -ArgumentList "`"$($t.EffDir)`""
-            }
-            return
-        }
-    }
-}
-
 # ============================================================================
 # 8. Live IPC Inbox Receiver (Single-Instance Queue Injection)
 # ============================================================================
