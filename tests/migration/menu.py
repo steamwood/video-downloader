@@ -199,7 +199,10 @@ def smoke_execute(work, tools):
         output = text.getvalue()
 
     ext = ".url" if tools else ".desktop"
-    assert "已迁移 2 组并改为" in output, output
+    if tools:
+        assert "已迁移 2 组并改为" in output, output
+    else:
+        assert "已安全复制 2 组到" in output and "保留原目录文件" in output, output
     after = json.loads(config.read_text(encoding="utf-8-sig"))
     assert Path(after["DownloadDir"]) == dest, after
     # Rival preserved; collided root family renamed cleanly with unified (migrated_1)
@@ -218,8 +221,11 @@ def smoke_execute(work, tools):
         assert f.read_bytes() == content and f.stat().st_nlink == 1
     assert (ep_dst / f"P02 [BV1khCRzQE3E_p2] [双语字幕]{ext}").is_file()
     assert not list(dest.rglob("*.part")), "stray .part left behind"
-    # Migrated sources cleaned; unrelated/legacy files stayed completely untouched!
-    assert not media.exists() and not episode.exists()
+    # Windows cleans verified migrated sources; Linux copy-keep preserves originals; unrelated/legacy files always untouched!
+    if tools:
+        assert not media.exists() and not episode.exists()
+    else:
+        assert media.read_bytes() == b"synthetic-main" and episode.read_bytes() == b"episode-data"
     assert (old / "personal.doc").read_bytes() == b"keep-doc"
     assert legacy.read_bytes() == b"legacy-data"
     assert legacy.with_suffix(".eng.vtt").read_bytes() == b"WEBVTT\n"
@@ -249,15 +255,22 @@ def smoke_execute(work, tools):
             if app.main() != 0:
                 raise AssertionError("main option 3 execute failed")
         out3 = text3.getvalue()
-    assert "已迁移 1 组并改为" in out3, out3
+    if tools:
+        assert "已迁移 1 组并改为" in out3, out3
+    else:
+        assert "已安全复制 1 组到" in out3 and "保留原目录文件" in out3, out3
     m_dst = manual_dest / "Bilibili" / "合集2025~2026"
     assert (m_dst / legacy.name).read_bytes() == b"legacy-data"
     assert (m_dst / legacy.with_suffix(".eng.vtt").name).read_bytes() == b"WEBVTT\n"
-    assert not legacy.exists() and not legacy.with_suffix(".eng.vtt").exists()
+    if tools:
+        assert not legacy.exists() and not legacy.with_suffix(".eng.vtt").exists()
+    else:
+        assert legacy.read_bytes() == b"legacy-data" and legacy.with_suffix(".eng.vtt").read_bytes() == b"WEBVTT\n"
     assert (series / "unselected.mp4").read_bytes() == b"keep-unselected"
     assert (old / "personal.doc").read_bytes() == b"keep-doc"
     print("PASS", "Windows BAT" if tools else "Python main (mocked dependencies/input)",
-          "D -> 2/3 -> y confirmed migration, collision rename, verified cleanup, unrelated intact")
+          "D -> 2/3 -> y confirmed migration, collision rename, verified",
+          "cleanup" if tools else "safe copy-keep", "unrelated intact")
 
 
 if __name__ == "__main__":

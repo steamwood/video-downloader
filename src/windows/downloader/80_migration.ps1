@@ -334,14 +334,35 @@ public static class VdMigrationIO {
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool ReadFile(SafeFileHandle h, byte[] buf, uint toRead, out uint read, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool SetFilePointerEx(SafeFileHandle h, long dist, out long newPos, uint method);
+    [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, ref byte deleteFile, uint size);
 
-    // OPEN_EXISTING | OPEN_REPARSE_POINT. No delete sharing. Deny writers on source files.
+    // OPEN_EXISTING | OPEN_REPARSE_POINT. No delete sharing. Deny writers on source/target files.
     public static SafeFileHandle Open(string path, bool directory) {
         var h = CreateFileW(path, directory ? 0x80u : 0x80000000u, directory ? 3u : 1u,
             IntPtr.Zero, 3, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
         if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         return h;
+    }
+    public static string Sha256KeepOpen(SafeFileHandle h, long expectedSize) {
+        long pos;
+        if (!SetFilePointerEx(h, 0, out pos, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (var sha = System.Security.Cryptography.SHA256.Create()) {
+            var buf = new byte[1048576];
+            long total = 0;
+            uint got;
+            while (true) {
+                if (!ReadFile(h, buf, (uint)buf.Length, out got, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (got == 0) break;
+                sha.TransformBlock(buf, 0, (int)got, null, 0);
+                total += got;
+            }
+            sha.TransformFinalBlock(buf, 0, 0);
+            if (total != expectedSize) throw new IOException("Migration digest length mismatch");
+            return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+        }
     }
     public static void UnlinkVerified(string path, string expectedId, long size, long ticks, uint links, string expectedDigest) {
         // Exclusive DELETE | GENERIC_READ handle with OPEN_REPARSE_POINT -> verify identity (+ optional SHA256) -> FileDispositionInfo(1).
@@ -861,49 +882,50 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
                     Message='目标文件已写入，部分暂存别名未能清理；已保留全部原文件，请人工核对。'
                 }
             }
-            # Phase B: re-verify ALL targets intact at nlink==1 before removing ANY source!
-            for ($i = 0; $i -lt $family.Files.Count; $i++) {
-                $m = $metas[$i]; $tPath = $verifiedTargets[$i]
-                $th = [VdMigrationIO]::Open($tPath,$false)
-                try {
-                    if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件复核失败，已保留全部原文件。' }
-                    if ((Get-FileSha256FromHandle $th) -cne $m.Digest) { throw '目标文件复核失败，已保留全部原文件。' }
-                } finally { $th.Dispose() }
-            }
-            # Phase C: unlink verified sources one-by-one; never touch any committed target on failure.
-            for ($i = 0; $i -lt $family.Files.Count; $i++) {
-                $m = $metas[$i]; $f = $family.Files[$i]
-                $tPath = $verifiedTargets[$i]
-                $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
-                try {
+            # Phase B..D: pin ALL target handles with FILE_SHARE_READ (denying write & delete/rename)
+            # across full digest re-verification, source unlinks, final checks, and .cleaned receipt!
+            $lockedTargets = [Collections.Generic.List[IDisposable]]::new()
+            try {
+                # Phase B: lock & re-verify ALL targets intact at nlink==1 (ID + full SHA-256) before touching ANY source!
+                for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                    $m = $metas[$i]; $tPath = $verifiedTargets[$i]
                     $th = [VdMigrationIO]::Open($tPath,$false)
-                    try { if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件状态异常。' } }
-                    finally { $th.Dispose() }
-                    Remove-MigrationVerifiedFile $sPath $f.Id $f.Bytes $f.ModifiedUtcTicks 1 $m.Digest
-                } catch { $retainedSources.Add($sPath) }
-            }
-            if ($retainedSources.Count -gt 0) {
-                return [PSCustomObject]@{
-                    Status='cleanup_incomplete'; Group=$group
-                    RetainedParts=@(); RetainedSources=@($retainedSources)
-                    VerifiedTargets=$verifiedTargets
-                    Message='目标文件已安全写入，部分原文件未能自动清理，请人工核对处理。'
+                    $lockedTargets.Add($th)
+                    if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件复核失败，目标已不可信，已保留全部原文件。' }
+                    if ([VdMigrationIO]::Sha256KeepOpen($th,$m.Size) -cne $m.Digest) { throw '目标文件内容校验失败，目标已不可信，已保留全部原文件。' }
                 }
+                # Phase C: unlink verified sources one-by-one while holding all target no-write/no-delete locks.
+                for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                    $m = $metas[$i]; $f = $family.Files[$i]
+                    $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
+                    if ([VdMigrationIO]::Id($lockedTargets[$i],$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件状态异常，停止清理。' }
+                    try {
+                        Remove-MigrationVerifiedFile $sPath $f.Id $f.Bytes $f.ModifiedUtcTicks 1 $m.Digest
+                    } catch { $retainedSources.Add($sPath) }
+                }
+                if ($retainedSources.Count -gt 0) {
+                    return [PSCustomObject]@{
+                        Status='cleanup_incomplete'; Group=$group
+                        RetainedParts=@(); RetainedSources=@($retainedSources)
+                        VerifiedTargets=$verifiedTargets
+                        Message='目标文件已安全写入并校验通过，部分原文件未能自动清理，请人工核对处理。'
+                    }
+                }
+                # Phase D: confirm all pinned targets remain intact and no source/.part remains before writing .cleaned.
+                $destAfter = [IO.Directory]::GetFileSystemEntries($dstDir)
+                $srcAfter = [IO.Directory]::GetFileSystemEntries($srcDir)
+                for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                    $m = $metas[$i]; $f = $family.Files[$i]
+                    $pPath = [IO.Path]::Combine($dstDir,$m.Leaf)
+                    $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
+                    if ($destAfter -contains $pPath -or $srcAfter -contains $sPath) { throw '清理后仍有残留文件，请人工核对。' }
+                    if ([VdMigrationIO]::Id($lockedTargets[$i],$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件复核失败。' }
+                }
+                $doneBody = "VDJ2|$task.$group|cleaned|" + (Get-MigrationJournalTag $key $clnBody)
+                Write-MigrationJournalRecord $donePath $key $doneBody
+            } finally {
+                foreach ($lh in $lockedTargets) { try { $lh.Dispose() } catch {} }
             }
-            # Phase D: confirm all targets remain intact and no source/.part remains.
-            $destAfter = [IO.Directory]::GetFileSystemEntries($dstDir)
-            $srcAfter = [IO.Directory]::GetFileSystemEntries($srcDir)
-            for ($i = 0; $i -lt $family.Files.Count; $i++) {
-                $m = $metas[$i]; $f = $family.Files[$i]
-                $pPath = [IO.Path]::Combine($dstDir,$m.Leaf)
-                $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
-                if ($destAfter -contains $pPath -or $srcAfter -contains $sPath) { throw '清理后仍有残留文件，请人工核对。' }
-                $th = [VdMigrationIO]::Open($verifiedTargets[$i],$false)
-                try { if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件复核失败。' } }
-                finally { $th.Dispose() }
-            }
-            $doneBody = "VDJ2|$task.$group|cleaned|" + (Get-MigrationJournalTag $key $clnBody)
-            Write-MigrationJournalRecord $donePath $key $doneBody
             return [PSCustomObject]@{
                 Status='cleaned'; Group=$group
                 RetainedParts=@(); RetainedSources=@(); VerifiedTargets=$verifiedTargets
@@ -961,9 +983,14 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
                         $retainedParts.Add($pPath)
                     }
                     if ($srcExists) {
-                        $sh = [VdMigrationIO]::Open($sPath,$false)
-                        try { if ([VdMigrationIO]::Id($sh,$false,$f.Bytes,$f.ModifiedUtcTicks,1) -cne $f.Id) { throw '源文件身份不匹配。' } }
-                        finally { $sh.Dispose() }
+                        # Source may remain because it was locked or swapped by the user; never touch it, just record for review.
+                        try {
+                            $sh = [VdMigrationIO]::Open($sPath,$false)
+                            try { [void]([VdMigrationIO]::Id($sh,$false,$f.Bytes,$f.ModifiedUtcTicks,1)) }
+                            finally { $sh.Dispose() }
+                        } catch {
+                            if ($hasDone) { throw '源文件身份不匹配。' }
+                        }
                         $retainedSources.Add($sPath)
                     }
                     $mSt = if (!$partExists -and !$srcExists) { 'cleaned' } else { 'cleanup_incomplete' }
@@ -1276,8 +1303,8 @@ function Invoke-ConfirmedDownloadMigration($approvedSnapshot) {
                     foreach ($s in $cln.RetainedSources) { $retainedSources.Add($s) }
                 }
             } catch {
-                $incomplete++
-                $errors.Add("第 $($g + 1) 组目标已写入，但清理失败：$($_.Exception.Message)")
+                $failed++
+                $errors.Add("第 $($g + 1) 组目标核验或清理失败：$($_.Exception.Message)")
             }
         }
         return [PSCustomObject]@{
@@ -1331,6 +1358,7 @@ function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$I
                 if ($run.Incomplete -gt 0) {
                     Write-Host "已改为 $newFull，全部 $($run.Total) 组已写入目标，但有 $($run.Incomplete) 组原文件或临时文件未自动清理（任务 $($run.TaskId)），请人工核对：" -ForegroundColor Yellow
                     foreach ($p in ($run.RetainedParts + $run.RetainedSources)) { Write-Host "  - $p" -ForegroundColor Yellow }
+                    foreach ($e in $run.Errors) { Write-Host "  - $e" -ForegroundColor Yellow }
                 } else {
                     Write-Host "已迁移 $($run.Cleaned) 组并改为 $newFull，其余无关文件留在原处。" -ForegroundColor Green
                 }

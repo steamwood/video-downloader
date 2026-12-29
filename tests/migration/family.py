@@ -89,9 +89,9 @@ def python_phase(home: Path, phase: str, cases):
                         continue
                     raise AssertionError(f"{case}: inspect-family should fail closed")
                 res = task_call("inspect-family", task=task, group=0)
-                if case in ("complete", "collision_desktop"):
-                    assert res["status"] == "cleaned", (case, res)
-                    assert not res["retained_parts"] and not res["retained_sources"]
+                if case in ("complete", "collision_desktop", "cleanup_source_blocked"):
+                    assert res["status"] == "copied_sources_retained", (case, res)
+                    assert not res["retained_parts"] and len(res["retained_sources"]) == 4, (case, res)
                 elif case in ("partial_before", "partial_after", "partial_unsupported"):
                     assert res["status"] == "partial", (case, res)
                     sts = [m["status"] for m in res["members"]]
@@ -104,11 +104,9 @@ def python_phase(home: Path, phase: str, cases):
                         assert sts[1] == "pending", sts
                 elif case == "cleanup_refused_uncommitted":
                     assert res["status"] == "staged", (case, res)
-                elif case in ("cleanup_part_blocked", "cleanup_source_blocked", "cleanup_crash"):
+                elif case in ("cleanup_part_blocked", "cleanup_crash"):
                     assert res["status"] == "cleanup_incomplete", (case, res)
-                    assert len(res["retained_sources"]) >= 1, (case, res)
-                    if case == "cleanup_part_blocked":
-                        assert len(res["retained_parts"]) >= 1 and len(res["retained_sources"]) == 4, res
+                    assert len(res["retained_parts"]) >= 1 and len(res["retained_sources"]) == 4, (case, res)
                 else:
                     raise AssertionError(f"unhandled case {case}")
             continue
@@ -153,9 +151,12 @@ def python_phase(home: Path, phase: str, cases):
             unlink_calls[0] += 1
             if case == "cleanup_part_blocked" and unlink_calls[0] == 2:
                 raise OSError("simulated part unlink blocked")
-            if case == "cleanup_source_blocked" and unlink_calls[0] == 6:
-                raise PermissionError("simulated source locked")
-            if case == "cleanup_crash" and unlink_calls[0] == 6:
+            if case == "cleanup_source_blocked":
+                # Linux copy-keep mode must NEVER attempt to unlink any user source path (only .part aliases)!
+                target_dir = args[0] if args else None
+                if target_dir is not None and Path(target_dir).resolve() == sub_old.resolve():
+                    raise AssertionError("Linux copy-keep mode must never unlink source files!")
+            if case == "cleanup_crash" and unlink_calls[0] == 2:
                 os._exit(76)
             return orig_unlink(*args, **kwargs)
 
@@ -208,9 +209,10 @@ def python_phase(home: Path, phase: str, cases):
                 raise AssertionError("damaged target must block cleanup-family")
 
             cln = task_call("cleanup-family", task=task, ticket=ready, group=0)
-            if case in ("complete", "collision_desktop"):
-                assert cln["status"] == "cleaned", (case, cln)
-            elif case in ("cleanup_part_blocked", "cleanup_source_blocked"):
+            if case in ("complete", "collision_desktop", "cleanup_source_blocked"):
+                assert cln["status"] == "copied_sources_retained", (case, cln)
+                assert len(cln["retained_sources"]) == 4 and not cln["retained_parts"], (case, cln)
+            elif case == "cleanup_part_blocked":
                 assert cln["status"] == "cleanup_incomplete", (case, cln)
 
         # Collision desktop 2nd-round re-migration check!
@@ -260,20 +262,40 @@ def run(engine: str):
                         "cleanup_part_blocked", "tampered_sibling", "forged_family"):
                 assert snapshot(old) == before_old[case], f"{case}: source modified or deleted prematurely!"
             if case == "complete":
-                assert list(sub_old.iterdir()) == [], "complete: old family files should be cleaned"
+                if engine == "python":
+                    # Linux safe copy-keep mode retains all user originals untouched.
+                    assert snapshot(old) == before_old[case], "complete(linux): sources must be retained"
+                else:
+                    assert list(sub_old.iterdir()) == [], "complete: old family files should be cleaned"
                 assert len(list(sub_new.glob("*.part"))) == 0, "complete: .part aliases should be cleaned"
                 assert len(list(sub_new.iterdir())) == 4, "complete: 4 targets expected"
                 for f in sub_new.iterdir():
                     assert f.stat().st_nlink == 1, f"{f} should have nlink=1"
             if case == "collision_desktop":
-                assert list(sub_old.iterdir()) == [], "collision_desktop: old family files should be cleaned"
+                if engine == "python":
+                    assert snapshot(old) == before_old[case], "collision_desktop(linux): sources must be retained"
+                else:
+                    assert list(sub_old.iterdir()) == [], "collision_desktop: old family files should be cleaned"
                 assert (sub_new / MEDIA).read_bytes() == b"rival-existing", "rival overwritten!"
                 assert len(list(sub_new.glob("*.part"))) == 0
                 assert len(list(sub_new.glob("*(migrated_1)*"))) == 4
-            if case in ("cleanup_source_blocked", "cleanup_crash"):
-                assert len(list(sub_new.glob("*.part"))) == 0, f"{case}: .part should be unlinked before source phase"
+            if case == "cleanup_source_blocked":
+                assert len(list(sub_new.glob("*.part"))) == 0, f"{case}: .part should be unlinked"
                 assert len(list(sub_new.iterdir())) == 4, f"{case}: all 4 targets must survive"
-                assert len(list(sub_old.iterdir())) >= 1, f"{case}: remaining source must survive"
+                if engine == "python":
+                    assert snapshot(old) == before_old[case], "cleanup_source_blocked(linux): sources must stay untouched"
+                else:
+                    assert len(list(sub_old.iterdir())) >= 1, f"{case}: remaining source must survive"
+            if case == "cleanup_crash":
+                if engine == "python":
+                    # Crashed during .part unlink #2: sources all untouched, >= 1 .part remains, all 4 targets survive
+                    assert snapshot(old) == before_old[case], "cleanup_crash(linux): sources must stay untouched"
+                    assert len(list(sub_new.glob("*.part"))) >= 1, "cleanup_crash(linux): expected leftover .part"
+                    assert len([f for f in sub_new.iterdir() if not f.name.endswith(".part")]) == 4
+                else:
+                    assert len(list(sub_new.glob("*.part"))) == 0, f"{case}: .part should be unlinked before source phase"
+                    assert len(list(sub_new.iterdir())) == 4, f"{case}: all 4 targets must survive"
+                    assert len(list(sub_old.iterdir())) >= 1, f"{case}: remaining source must survive"
 
         # Fresh read-only recovery verification across ALL cases (zero disk mutation allowed!)
         pre_read = {c: snapshot(home / c) for c in CASES}
