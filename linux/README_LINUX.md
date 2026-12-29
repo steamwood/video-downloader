@@ -67,7 +67,7 @@ sudo apt install ./video-downloader_1.6.3_all.deb
 
 - 配置文件与 Cookie：`~/.config/video-downloader/`（导入的 Cookie 自动设 `chmod 600` 保护隐私）
 - 自动管理的最新二进制：`~/.local/share/video-downloader/bin/`
-- 默认下载目录：`~/Videos/VideoDownloader/`（可在主界面按 `[D]` 或 `[S] → [4]` 修改，修改后会自动询问是否将原目录已下载文件同步迁移到新目录，支持跨分区移动与防覆盖）
+- 默认下载目录为 `~/Videos/VideoDownloader/`。按 `[D]` 或 `[S] → [4]` 修改。当前开发版默认只改保存位置，原文件留在原处。选 `[2]` 只预览迁移清单，`[0]` 取消。
 - **卸载软件包**（不会删除你的下载视频与个人配置）：
   ```bash
   sudo apt remove video-downloader
