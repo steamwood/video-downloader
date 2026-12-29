@@ -46,7 +46,7 @@ class Rules(unittest.TestCase):
                     args = ctx["args"]
                     self.assertNotIn("--cookies", args)
                     self.assertNotIn("--cookies-from-browser", args)
-                    for key, value in dict(CASES["options"], **{"-P": str(ctx["out_dir"])}).items():
+                    for key, value in {**CASES["options"], "-P": str(ctx["out_dir"])}.items():
                         self.assertEqual(args.count(key), 1)
                         self.assertEqual(args[args.index(key) + 1], value)
                     n = r["connections"]
@@ -61,6 +61,28 @@ class Rules(unittest.TestCase):
                 self.assertNotIn("--downloader", ctx["args"])
         for url in CASES["invalid"]:
             self.assertFalse(app.web_host(url))
+
+    def test_quick_dispatch(self):
+        state = dict(app.default_state(), DownloadDir=str(home / "out"))
+        with patch.object(app, "cprint"), patch.object(app, "sync_background_maintenance"), \
+                patch.object(app, "get_system_proxy", return_value=""), \
+                patch.object(app, "find_tool", return_value=None), \
+                patch.object(app, "run_ytdlp_with_progress", return_value=1) as download:
+            for r in CASES["routes"]:
+                if "watch?" not in r["url"]:
+                    continue
+                url = r["url"]
+                prefix = app.build_ytdlp_context("YouTube", state, url)["args"]
+                for mode, options in CASES["quick"].items():
+                    download.reset_mock()
+                    with patch("builtins.input", return_value=mode):
+                        self.assertEqual(app.invoke_download(url, state), 1)
+                    download.assert_called_once()
+                    args = download.call_args[0][0]
+                    radio = ["--no-playlist"] if r.get("radio") and mode != "5" else []
+                    self.assertEqual(args[:-2], prefix + radio + options +
+                                     ["--print-to-file", "after_move:[%(filepath|null)j,%(webpage_url|null)j]"])
+                    self.assertEqual(args[-1], url)
 
     def test_ranges_and_tracks(self):
         for case in CASES["ranges"]:
@@ -107,6 +129,21 @@ def isolate(folder):
     for path in (app.CONFIG_DIR, app.DATA_DIR, app.BIN_DIR, app.RUNTIME_DIR, app.STATE_FILE, app.LOCAL_CONF):
         path.resolve().relative_to(home)
     app.SYSTEM_CONF = ROOT / "linux" / "yt-dlp.conf"
+
+
+def load_tests(loader, tests, pattern):
+    if os.name != "nt":
+        return tests  # Native Linux replay runs the entire existing suite separately.
+    sys.path.insert(0, str(HERE.parent))
+    names = ["test_boundaries.Boundaries.test_" + case for case in (
+        "sites", "folder", "external_file_survives", "noninteractive_cleanup", "guest_preserves_login",
+        "stale_subtitle", "ranges", "configuration", "record_with_separator", "disabled_updates",
+        "native_headless", "single_probe")]
+    names.extend(["test_linux_ytdlp.LinuxYtdlpCoreTests.test_parse_apt_simulate_remove_single_and_reverse_deps",
+                  "test_linux_ytdlp.LinuxYtdlpCoreTests.test_inspect_apt_removal_blocks_reverse_deps_and_never_uses_autoremove",
+                  "test_linux_titles_proxy_migrate"])
+    tests.addTests(loader.loadTestsFromNames(names))
+    return tests
 
 
 if __name__ == "__main__":

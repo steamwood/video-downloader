@@ -30,6 +30,13 @@
     {"format_id":"skip","ext":"webm","vcodec":"none","acodec":"none"}
   ],
   "options":{"--encoding":"utf-8","--http-chunk-size":"10M","--concurrent-fragments":"8","--retries":"6","--fragment-retries":"6","--socket-timeout":"15","-S":"res,fps,proto:https"},
+  "quick":{
+    "1":[],
+    "3":["-f","bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"],
+    "4":["-x","--audio-format","mp3","--audio-quality","0"],
+    "5":["--no-playlist"],
+    "6":["--replace-in-metadata","title","\\Z"," [VideoOnly]","-f","bv*[acodec=none]/bv*"]
+  },
   "modes":["window","best_mp4","best_1080","video_only","audio_mp3"],
   "host":"com.steamwood.videodownloader"
 }

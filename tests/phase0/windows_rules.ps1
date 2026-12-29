@@ -103,6 +103,30 @@ function Test-EntryContract([string]$file, [string]$BaseDir) {
             $expected = if ($r.windows) { $r.windows } else { $r.out }
             Assert-Value ((Parse-RangeExpression $r.text $r.max) -join ',') ($expected -join ',') $r.text
         }
+        # Exercise actual dispatch. Intercept only menu input, maintenance and the process launch.
+        $assignment = @($ast.EndBlock.Statements | Where-Object {
+            $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$VideoOnlyTitle'
+        })
+        Assert-Value $assignment.Count 1 'video title assignment'
+        . ([scriptblock]::Create($assignment[0].Extent.Text))
+        function Sync-BackgroundMaintenance($state, $WaitMs) {}
+        function Read-Host { $selectedMode }
+        function Invoke-YtDlpWithProgress($ytArgs, $barLabel) { $captured.Add($ytArgs); return 1 }
+        foreach ($r in $cases.routes | Where-Object { $_.url.Contains('watch?') }) {
+            $prefix = (New-YtDlpContext 'YouTube' $cfg -url $r.url).BaseArgs.ToArray()
+            foreach ($pair in $cases.quick.PSObject.Properties) {
+                $selectedMode = $pair.Name
+                $captured = [Collections.Generic.List[object]]::new()
+                $null = Invoke-Download $r.url $cfg 6>$null
+                Assert-Value $captured.Count 1 'dispatch count'
+                $expected = @($prefix)
+                if ($r.radio -and $selectedMode -ne '5') { $expected += '--no-playlist' }
+                $expected += @($pair.Value)
+                $expected += @('--print-to-file','after_move:[%(filepath|null)j,%(webpage_url|null)j]',(Join-Path $BaseDir "_dl_rec_$PID.txt"),$r.url)
+                Assert-Value ($captured[0] -join '|') ($expected -join '|') "quick $selectedMode"
+            }
+        }
+        'PASS CLI quick dispatch / 5 modes x RD and standard playlist, downloader stubbed'
     }
     "PASS $file / $($cases.routes.Count) routes + entry-specific cases"
 }

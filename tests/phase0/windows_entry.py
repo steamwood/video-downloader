@@ -2,6 +2,7 @@
 import hashlib
 import http.server
 import json
+import math
 import os
 import shutil
 import statistics
@@ -16,11 +17,40 @@ from package_probe import ROOT, check
 HERE = Path(__file__).resolve().parent
 
 
-def call(cmd, src, env, stdin=b"", timeout=45):
+def call(cmd, src, env, stdin=b"", timeout=45, prompt_samples=None):
+    start = time.perf_counter()
     p = subprocess.Popen(cmd, cwd=src, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
     try:
-        out, err = p.communicate(stdin, timeout=timeout)
+        if prompt_samples is None:
+            out, err = p.communicate(stdin, timeout=timeout)
+        else:
+            # Timestamp the first prompt before providing input. Bound the wait even on a broken build.
+            output = bytearray()
+            ready = threading.Event()
+
+            def reader():
+                while True:
+                    chunk = p.stdout.read1(8192)
+                    if not chunk:
+                        return
+                    output.extend(chunk)
+                    if not ready.is_set() and "请粘贴视频链接".encode() in output:
+                        prompt_samples.append(round(1000 * (time.perf_counter() - start)))
+                        ready.set()
+
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            if not ready.wait(timeout):
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            p.stdin.write(stdin)
+            p.stdin.close()
+            p.wait(timeout=timeout)
+            thread.join(timeout=5)
+            check(not thread.is_alive(), "menu output did not close")
+            out, err = bytes(output), p.stderr.read()
+            p.stdout.close()
+            p.stderr.close()
     except subprocess.TimeoutExpired:
         # Only the disposable process tree started by this invocation.
         if p.poll() is None:
@@ -61,12 +91,11 @@ def bat_check(src, env, runs):
     bat = [Path(env["SystemRoot"]) / "System32/cmd.exe", "/d", "/c", "启动下载器.bat"]
     durations = []
     for _ in range(runs):
-        start = time.perf_counter()
-        menu = call(bat, src, env, b"q\r\n").decode("utf8", "replace")
-        durations.append(round(1000 * (time.perf_counter() - start)))
+        menu = call(bat, src, env, b"q\r\n", prompt_samples=durations).decode("utf8", "replace")
         check(all("[" + k + "]" in menu for k in "HBKSODLPUACQ"), "menu keys")
         check("首次运行自动部署" not in menu and "剪贴板链接" not in menu, "unexpected bootstrap or clipboard")
-    print("BAT menu + q whole process ms", durations, "median", statistics.median(durations))
+    print("BAT to prompt ms", durations, "median", statistics.median(durations),
+          "p95 nearest rank", sorted(durations)[math.ceil(0.95 * runs) - 1])
     media = src / "fixture.mp4"
     call([src / "ffmpeg.exe", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
           "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "1.5", "-c:v", "libx264",
@@ -123,7 +152,7 @@ def bat_check(src, env, runs):
 
 def desktop(base, src, env, evidence):
     result = call([*base, "-File", HERE / "forms.ps1", "-Evidence", evidence], src, env)
-    print(result.decode("utf8", "replace").strip())
+    print(result.decode("utf8", "replace").replace("\r\n", "\n").strip())
     for theme, options in (("dark", ["-ExpandForScreenshot"]), ("light", ["-PreviewQueue"])):
         dest = evidence / ("wpf-" + theme + ".png")
         start = time.perf_counter()
