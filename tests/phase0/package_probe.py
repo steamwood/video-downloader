@@ -20,6 +20,7 @@ EXT = [family + "-extension/" + name for family in ("chrome", "firefox")
                     "icons/icon48.png", "icons/icon128.png")]
 LINUX = ["linux/" + f for f in ("video_downloader.py", "native_host.py", "vd_common.py",
                                   "vd_console.py", "vd_media.py", "vd_subtitles.py", "vd_migration.py",
+                                  "vd_download.py", "vd_transcode.py",
                                   "build_deb.py", "yt-dlp.conf", "README_LINUX.md")]
 
 

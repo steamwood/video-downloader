@@ -208,6 +208,8 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
     media_src = to_lf_bytes((linux_dir / "vd_media.py").read_text(encoding="utf-8"))
     subtitles_src = to_lf_bytes((linux_dir / "vd_subtitles.py").read_text(encoding="utf-8"))
     migration_src = to_lf_bytes((linux_dir / "vd_migration.py").read_text(encoding="utf-8"))
+    download_src = to_lf_bytes((linux_dir / "vd_download.py").read_text(encoding="utf-8"))
+    transcode_src = to_lf_bytes((linux_dir / "vd_transcode.py").read_text(encoding="utf-8"))
     conf_src = to_lf_bytes((linux_dir / "yt-dlp.conf").read_text(encoding="utf-8"))
     readme_src = to_lf_bytes((linux_dir / "README_LINUX.md").read_text(encoding="utf-8"))
     license_src = (repo_root / "LICENSE").read_text(encoding="utf-8")
@@ -285,6 +287,8 @@ def build_deb(repo_root: Path, output_path: Path) -> Path:
         ("usr/share/video-downloader/vd_media.py", media_src, 0o644),
         ("usr/share/video-downloader/vd_subtitles.py", subtitles_src, 0o644),
         ("usr/share/video-downloader/vd_migration.py", migration_src, 0o644),
+        ("usr/share/video-downloader/vd_download.py", download_src, 0o644),
+        ("usr/share/video-downloader/vd_transcode.py", transcode_src, 0o644),
         ("usr/share/video-downloader/yt-dlp.conf", conf_src, 0o644),
         (f"etc/opt/chrome/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
         (f"etc/chromium/native-messaging-hosts/{NATIVE_HOST_NAME}.json", native_manifest_bytes, 0o644),
