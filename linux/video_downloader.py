@@ -1129,7 +1129,7 @@ def migration_task(directory, vault, action, *, task=None, ticket=None, group=0,
 
 
 def _migration_task(directory, vault, action, task, ticket, group, index):
-    if action not in ("begin", "stage", "inspect", "commit", "commit-family", "inspect-family"):
+    if action not in ("begin", "stage", "inspect", "commit", "commit-family", "inspect-family", "cleanup-family"):
         raise ValueError("不支持此迁移操作。")
     logs, store = _checked_download_path(directory), _checked_download_path(vault)
     store_id = _migration_dir_id(store.lstat())
@@ -1243,10 +1243,76 @@ def _verified_sibling_targets(folder, fd, dst, dest_fd, task, key, begin_tag, fa
     return tuple(exempt)
 
 
-def migration_journal(directory, task, key, ticket, action, group, index):
-    """Read or append authenticated member/family records. All source files remain intact."""
+def _unlink_migration_verified(folder, fd, leaf, expected_dev_ino, expected_size, *, links=1, expected_mtime=None,
+                               expected_digest=None, item=None):
+    """Unlink one verified regular file inside a pinned directory; never unlink links or swapped files."""
+    name = leaf if fd is not None else folder / leaf
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if (_is_download_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != links
+            or info.st_size != expected_size or f"{info.st_dev}:{info.st_ino}" != expected_dev_ino
+            or (expected_mtime is not None and info.st_mtime_ns != expected_mtime)):
+        raise ValueError("待清理文件身份不匹配。")
+    if expected_digest is not None:
+        with _journal_reader(folder, fd, leaf, expected_size, links=links) as (stream, opened):
+            if f"{opened.st_dev}:{opened.st_ino}" != expected_dev_ino:
+                raise ValueError("待清理文件身份已变化。")
+            if item is not None:
+                _, actual_digest = _stage_expected_for_source(stream, item)
+            else:
+                actual_digest = _migration_digest(stream)
+            if actual_digest != expected_digest:
+                raise ValueError("待清理文件内容不匹配。")
+    after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not os.path.samestat(info, after) or after.st_nlink != links:
+        raise ValueError("待清理文件已变化。")
+    os.unlink(name, dir_fd=fd)
+    if fd is not None:
+        os.fsync(fd)
+
+
+def _auth_committed_member_meta(folder, fd, task, key, begin_tag, group, idx):
+    """Authenticate full VDJ2 chain (intent->stage->commit->committed) for one member and return metadata."""
     import hmac
-    valid_actions = ("begin", "stage", "check", "inspect", "commit", "commit-family", "inspect-family")
+    stem = f"{task}.{group}.{idx}"
+    i_hdr = f"VDJ2|{stem}|intent|".encode() + begin_tag + b"\n"
+    intent = _read_journal_record(folder, fd, stem + ".intent", key, 1024)
+    if not intent.startswith(i_hdr):
+        raise ValueError("成员意图不匹配。")
+    leaf = intent[len(i_hdr):].decode("ascii")
+    if not re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", leaf):
+        raise ValueError("成员暂存名无效。")
+    i_tag = hmac.new(key, intent, hashlib.sha256).hexdigest().encode("ascii")
+    s_pfx = f"VDJ2|{stem}|stage|".encode() + i_tag + b"\n"
+    stage_rec = _read_journal_record(folder, fd, stem + ".stage", key, 1024)
+    if not stage_rec.startswith(s_pfx + leaf.encode("ascii") + b"|"):
+        raise ValueError("成员暂存回执不匹配。")
+    s_tag = hmac.new(key, stage_rec, hashlib.sha256).hexdigest().encode("ascii")
+    commit_exp = f"VDJ2|{stem}|commit|".encode() + s_tag
+    if _read_journal_record(folder, fd, stem + ".commit", key, 1024) != commit_exp:
+        raise ValueError("成员提交意图不匹配。")
+    c_tag = hmac.new(key, commit_exp, hashlib.sha256).hexdigest().encode("ascii")
+    payload = stage_rec[len(s_pfx):]
+    rec_exp = f"VDJ2|{stem}|committed|".encode() + c_tag + b"\n" + payload
+    committed_rec = _read_journal_record(folder, fd, stem + ".committed", key, 1024)
+    if committed_rec != rec_exp:
+        raise ValueError("成员提交回执不匹配。")
+    parts = payload.decode("ascii").split("|")
+    if len(parts) != 4:
+        raise ValueError("成员提交回执格式无效。")
+    return {
+        "leaf": leaf,
+        "dev_ino": parts[1],
+        "size": int(parts[2]),
+        "digest": parts[3],
+        "committed_tag": hmac.new(key, committed_rec, hashlib.sha256).hexdigest(),
+    }
+
+
+def migration_journal(directory, task, key, ticket, action, group, index):
+    """Read or append authenticated member/family records."""
+    import hmac
+    valid_actions = ("begin", "stage", "check", "inspect", "commit",
+                     "commit-family", "inspect-family", "cleanup-family")
     if (not isinstance(ticket, _ConfirmedMigration) or not isinstance(key, bytes) or len(key) != 32
             or not re.fullmatch("[0-9a-f]{32}", task) or action not in valid_actions
             or type(group) is not int or type(index) is not int or min(group, index) < 0):
@@ -1312,9 +1378,181 @@ def migration_journal(directory, task, key, ticket, action, group, index):
                 "members": [{"index": i, "path": plan.target_root / family.files[i].target, "status": "committed"}
                             for i in range(len(family.files))],
             }
+        if action == "cleanup-family":
+            logs_now = set(os.listdir(folder if fd is None else fd))
+            fam_leaf = f"{task}.{group}.family"
+            cln_leaf = f"{task}.{group}.cleanup"
+            done_leaf = f"{task}.{group}.cleaned"
+            if fam_leaf not in logs_now:
+                raise ValueError("整组尚未完成提交核验，禁止清理原文件。")
+            if cln_leaf in logs_now or done_leaf in logs_now:
+                raise ValueError("已有清理记录，请先核对状态。")
+            metas = [_auth_committed_member_meta(folder, fd, task, key, begin_tag, group, i)
+                     for i in range(len(family.files))]
+            fam_exp = (f"VDJ2|{task}.{group}|family|" + "|".join(m["committed_tag"] for m in metas)).encode("ascii")
+            fam_rec = read(fam_leaf, 4096)
+            if fam_rec != fam_exp:
+                raise ValueError("整组提交回执不匹配，禁止清理原文件。")
+            src = (plan.source_root / family.files[0].source).parent
+            dst = (plan.target_root / family.files[0].target).parent
+            ids = snap.parents[group]
+            if _migration_dirs(plan.source_root, plan.target_root) != snap.roots or _migration_dirs(src, dst) != ids:
+                raise ValueError("迁移目录已变化，停止清理并保留原文件。")
+            # Full pre-cleanup verification of EVERY target, .part alias, and source before any unlink.
+            with _migration_directory(src, ids.source) as src_fd, _migration_directory(dst, ids.target) as dest_fd:
+                for i, member in enumerate(family.files):
+                    m = metas[i]
+                    with _journal_reader(dst, dest_fd, member.target.name, m["size"], links=2) as (t_st, t_inf):
+                        if f"{t_inf.st_dev}:{t_inf.st_ino}" != m["dev_ino"] or _migration_digest(t_st) != m["digest"]:
+                            raise ValueError("目标文件校验失败，停止清理并保留原文件。")
+                    with _journal_reader(dst, dest_fd, m["leaf"], m["size"], links=2) as (_, p_inf):
+                        if f"{p_inf.st_dev}:{p_inf.st_ino}" != m["dev_ino"]:
+                            raise ValueError("暂存别名身份不匹配，停止清理并保留原文件。")
+                    with _journal_reader(src, src_fd, member.source.name, member.size, links=1) as (s_st, s_inf):
+                        _check_migration_file(s_inf, member)
+                        exp_sz, exp_dg = _stage_expected_for_source(s_st, member)
+                        if exp_sz != m["size"] or exp_dg != m["digest"]:
+                            raise ValueError("源文件校验失败，停止清理并保留原文件。")
+                cln_body = f"VDJ2|{task}.{group}|cleanup|".encode() + sign(fam_rec)
+                publish(cln_leaf, cln_body)
+
+                retained_parts = []
+                retained_sources = []
+                # Phase A: unlink verified .part hard-link aliases first (sources stay 100% untouched).
+                for i, member in enumerate(family.files):
+                    m = metas[i]
+                    try:
+                        _unlink_migration_verified(dst, dest_fd, m["leaf"], m["dev_ino"], m["size"], links=2)
+                    except (OSError, ValueError):
+                        retained_parts.append(dst / m["leaf"])
+                if retained_parts:
+                    retained_sources = [src / member.source.name for member in family.files]
+                    return {
+                        "status": "cleanup_incomplete",
+                        "group": group,
+                        "retained_parts": retained_parts,
+                        "retained_sources": retained_sources,
+                        "verified_targets": [dst / member.target.name for member in family.files],
+                        "message": "目标文件已写入，部分暂存别名未能清理；已保留全部原文件，请人工核对。",
+                    }
+                # Phase B: re-verify ALL targets intact at nlink==1 before removing ANY source!
+                for i, member in enumerate(family.files):
+                    m = metas[i]
+                    with _journal_reader(dst, dest_fd, member.target.name, m["size"], links=1) as (t_st, t_inf):
+                        if f"{t_inf.st_dev}:{t_inf.st_ino}" != m["dev_ino"] or _migration_digest(t_st) != m["digest"]:
+                            raise ValueError("目标文件复核失败，已保留全部原文件。")
+                # Phase C: unlink verified sources one-by-one; never remove any target on failure.
+                for i, member in enumerate(family.files):
+                    m = metas[i]
+                    try:
+                        t_now = os.stat(member.target.name if dest_fd is not None else dst / member.target.name,
+                                        dir_fd=dest_fd, follow_symlinks=False)
+                        if (not stat.S_ISREG(t_now.st_mode) or t_now.st_nlink != 1
+                                or f"{t_now.st_dev}:{t_now.st_ino}" != m["dev_ino"] or t_now.st_size != m["size"]):
+                            raise ValueError("目标文件状态异常。")
+                        _unlink_migration_verified(
+                            src, src_fd, member.source.name, f"{member.device}:{member.inode}", member.size,
+                            links=1, expected_mtime=member.mtime_ns, expected_digest=m["digest"], item=member)
+                    except (OSError, ValueError):
+                        retained_sources.append(src / member.source.name)
+                if retained_sources:
+                    return {
+                        "status": "cleanup_incomplete",
+                        "group": group,
+                        "retained_parts": [],
+                        "retained_sources": retained_sources,
+                        "verified_targets": [dst / member.target.name for member in family.files],
+                        "message": "目标文件已安全写入，部分原文件未能自动清理，请人工核对处理。",
+                    }
+                # Phase D: final check that all targets remain intact and no source/.part remains.
+                dest_after = set(os.listdir(dst if dest_fd is None else dest_fd))
+                src_after = set(os.listdir(src if src_fd is None else src_fd))
+                for i, member in enumerate(family.files):
+                    m = metas[i]
+                    if m["leaf"] in dest_after or member.source.name in src_after:
+                        raise ValueError("清理后仍有残留文件，请人工核对。")
+                    with _journal_reader(dst, dest_fd, member.target.name, m["size"], links=1) as (_, t_inf):
+                        if f"{t_inf.st_dev}:{t_inf.st_ino}" != m["dev_ino"]:
+                            raise ValueError("目标文件复核失败。")
+            cleaned_body = f"VDJ2|{task}.{group}|cleaned|".encode() + sign(cln_body)
+            publish(done_leaf, cleaned_body)
+            return {
+                "status": "cleaned",
+                "group": group,
+                "retained_parts": [],
+                "retained_sources": [],
+                "verified_targets": [dst / member.target.name for member in family.files],
+            }
         if action == "inspect-family":
             logs_now = set(os.listdir(folder if fd is None else fd))
             fam_leaf = f"{task}.{group}.family"
+            cln_leaf = f"{task}.{group}.cleanup"
+            done_leaf = f"{task}.{group}.cleaned"
+            if done_leaf in logs_now and cln_leaf not in logs_now:
+                raise ValueError("清理回执缺少清理意图。")
+            if cln_leaf in logs_now:
+                if fam_leaf not in logs_now:
+                    raise ValueError("清理记录缺少整组提交回执。")
+                metas = [_auth_committed_member_meta(folder, fd, task, key, begin_tag, group, i)
+                         for i in range(len(family.files))]
+                fam_exp = (f"VDJ2|{task}.{group}|family|" + "|".join(m["committed_tag"] for m in metas)).encode("ascii")
+                fam_rec = read(fam_leaf, 4096)
+                if fam_rec != fam_exp:
+                    raise ValueError("整组提交回执不匹配。")
+                cln_exp = f"VDJ2|{task}.{group}|cleanup|".encode() + sign(fam_rec)
+                cln_rec = read(cln_leaf, 1024)
+                if cln_rec != cln_exp:
+                    raise ValueError("清理意图不匹配。")
+                has_done = done_leaf in logs_now
+                if has_done:
+                    done_exp = f"VDJ2|{task}.{group}|cleaned|".encode() + sign(cln_rec)
+                    if read(done_leaf, 1024) != done_exp:
+                        raise ValueError("清理完成回执不匹配。")
+                src = (plan.source_root / family.files[0].source).parent
+                dst = (plan.target_root / family.files[0].target).parent
+                ids = snap.parents[group]
+                if _migration_dirs(plan.source_root, plan.target_root) != snap.roots or _migration_dirs(src, dst) != ids:
+                    raise ValueError("迁移目录已变化。")
+                retained_parts = []
+                retained_sources = []
+                member_rows = []
+                with _migration_directory(src, ids.source) as src_fd, _migration_directory(dst, ids.target) as dest_fd:
+                    dest_entries = set(os.listdir(dst if dest_fd is None else dest_fd))
+                    src_entries = set(os.listdir(src if src_fd is None else src_fd))
+                    for i, member in enumerate(family.files):
+                        m = metas[i]
+                        part_exists = m["leaf"] in dest_entries
+                        src_exists = member.source.name in src_entries
+                        exp_links = 2 if part_exists else 1
+                        with _journal_reader(dst, dest_fd, member.target.name, m["size"], links=exp_links) as (t_st, t_inf):
+                            if f"{t_inf.st_dev}:{t_inf.st_ino}" != m["dev_ino"] or _migration_digest(t_st) != m["digest"]:
+                                raise ValueError("目标文件身份或内容不匹配。")
+                        if part_exists:
+                            with _journal_reader(dst, dest_fd, m["leaf"], m["size"], links=2) as (_, p_inf):
+                                if f"{p_inf.st_dev}:{p_inf.st_ino}" != m["dev_ino"]:
+                                    raise ValueError("暂存别名身份不匹配。")
+                            retained_parts.append(dst / m["leaf"])
+                        if src_exists:
+                            s_inf = os.stat(member.source.name if src_fd is not None else src / member.source.name,
+                                            dir_fd=src_fd, follow_symlinks=False)
+                            _check_migration_file(s_inf, member)
+                            retained_sources.append(src / member.source.name)
+                        m_st = "cleaned" if (not part_exists and not src_exists) else "cleanup_incomplete"
+                        member_rows.append({"index": i, "source": member.source, "target": member.target,
+                                            "status": m_st, "path": dst / member.target.name})
+                if has_done:
+                    if retained_parts or retained_sources:
+                        raise ValueError("清理完成回执与残留文件不匹配。")
+                    return {"status": "cleaned", "group": group, "members": member_rows,
+                            "retained_parts": [], "retained_sources": []}
+                return {
+                    "status": "cleanup_incomplete",
+                    "group": group,
+                    "members": member_rows,
+                    "retained_parts": retained_parts,
+                    "retained_sources": retained_sources,
+                    "message": "目标文件已安全写入，清理尚未完成，请人工核对残留文件。",
+                }
             member_rows = []
             committed_tags = []
             for i, member in enumerate(family.files):

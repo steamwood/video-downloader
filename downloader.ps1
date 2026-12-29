@@ -6331,6 +6331,10 @@ public static class VdMigrationIO {
         IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle h, out Info info);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool ReadFile(SafeFileHandle h, byte[] buf, uint toRead, out uint read, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, ref byte deleteFile, uint size);
 
     // OPEN_EXISTING | OPEN_REPARSE_POINT. No delete sharing. Deny writers on source files.
     public static SafeFileHandle Open(string path, bool directory) {
@@ -6338,6 +6342,36 @@ public static class VdMigrationIO {
             IntPtr.Zero, 3, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
         if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         return h;
+    }
+    public static void UnlinkVerified(string path, string expectedId, long size, long ticks, uint links, string expectedDigest) {
+        // Exclusive DELETE | GENERIC_READ handle with OPEN_REPARSE_POINT -> verify identity (+ optional SHA256) -> FileDispositionInfo(1).
+        var h = CreateFileW(path, 0x80010000u, 0u, IntPtr.Zero, 3, 0x00200000u, IntPtr.Zero);
+        if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (h) {
+            if (!String.Equals(Id(h, false, size, ticks, links), expectedId, StringComparison.Ordinal))
+                throw new IOException("Unlink identity mismatch");
+            if (!String.IsNullOrEmpty(expectedDigest)) {
+                using (var sha = System.Security.Cryptography.SHA256.Create()) {
+                    var buf = new byte[1048576];
+                    long total = 0;
+                    uint got;
+                    while (true) {
+                        if (!ReadFile(h, buf, (uint)buf.Length, out got, IntPtr.Zero))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        if (got == 0) break;
+                        sha.TransformBlock(buf, 0, (int)got, null, 0);
+                        total += got;
+                    }
+                    sha.TransformFinalBlock(buf, 0, 0);
+                    string actual = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+                    if (total != size || !String.Equals(actual, expectedDigest, StringComparison.Ordinal))
+                        throw new IOException("Unlink digest mismatch");
+                }
+            }
+            byte del = 1;
+            if (!SetFileInformationByHandle(h, 4, ref del, 1))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
     }
     public static string Id(SafeFileHandle h, bool directory, long size, long ticks) {
         return Id(h, directory, size, ticks, 1);
@@ -6604,6 +6638,45 @@ function New-MigrationFinalLink([string]$from, [string]$to) {
     [VdMigrationIO]::Link($from,$to)
 }
 
+function Remove-MigrationVerifiedFile([string]$path, [string]$expectedId, [long]$size, [long]$ticks, [uint32]$links, [string]$expectedDigest = '') {
+    [VdMigrationIO]::UnlinkVerified($path, $expectedId, $size, $ticks, $links, $expectedDigest)
+}
+
+function Get-AuthenticatedCommittedMember([string]$folder, [string]$task, [byte[]]$key, [string]$beginTag, [int]$group, [int]$idx) {
+    $stem = "$task.$group.$idx"
+    $iHdr = "VDJ2|$stem|intent|$beginTag" + [char]10
+    $iBody = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$stem.intent")) $key 1024
+    if (!$iBody.StartsWith($iHdr,[StringComparison]::Ordinal)) { throw '成员意图不匹配。' }
+    $leaf = $iBody.Substring($iHdr.Length)
+    if ($leaf -cnotmatch '\A\.vd-[0-9a-f]{32}\.part\z') { throw '成员暂存名无效。' }
+    $sPfx = "VDJ2|$stem|stage|" + (Get-MigrationJournalTag $key $iBody) + [char]10
+    $sBody = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$stem.stage")) $key 1024
+    if (!$sBody.StartsWith($sPfx + "$leaf|",[StringComparison]::Ordinal)) { throw '成员暂存回执不匹配。' }
+    $cExp = "VDJ2|$stem|commit|" + (Get-MigrationJournalTag $key $sBody)
+    if (!$cExp.Equals((Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$stem.commit")) $key 1024))) {
+        throw '成员提交意图不匹配。'
+    }
+    $payload = $sBody.Substring($sPfx.Length)
+    $dExp = "VDJ2|$stem|committed|" + (Get-MigrationJournalTag $key $cExp) + [char]10 + $payload
+    $dBody = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$stem.committed")) $key 1024
+    if (!$dExp.Equals($dBody)) { throw '成员提交回执不匹配。' }
+    $parts = $payload.Split('|')
+    if ($parts.Count -ne 4) { throw '成员提交回执格式无效。' }
+    return [PSCustomObject]@{
+        Leaf=$leaf; Id=$parts[1]; Size=[long]$parts[2]; Digest=$parts[3]
+        CommittedTag=(Get-MigrationJournalTag $key $dBody)
+    }
+}
+
+function Get-FileSha256FromHandle($handle) {
+    $stream = [IO.FileStream]::new($handle,[IO.FileAccess]::Read)
+    try {
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+        finally { $hash.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Get-AuthenticatedSiblingTargets([string]$folder, [string]$task, [byte[]]$key, [string]$beginTag,
         $family, [int]$group, [int]$excludeIndex, $entries, $pins) {
     $exempt = [Collections.Generic.List[string]]::new()
@@ -6663,7 +6736,7 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
     $ErrorActionPreference = 'Stop'
     if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved -or $key.Length -ne 32 -or
         $task -cnotmatch '\A[0-9a-f]{32}\z' -or
-        $action -cnotin 'begin','stage','check','inspect','commit','commit-family','inspect-family' -or
+        $action -cnotin 'begin','stage','check','inspect','commit','commit-family','inspect-family','cleanup-family' -or
         $group -lt 0 -or $index -lt 0) { throw '迁移日志参数无效。' }
     $folder = Get-CheckedDownloadPath $directory
     $plan = $ticket.Json | ConvertFrom-Json
@@ -6720,9 +6793,192 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
             }
             return [PSCustomObject]@{Status='committed'; Group=$group; Members=@($mRows)}
         }
+        if ($action -ceq 'cleanup-family') {
+            $entriesNow = [IO.Directory]::GetFileSystemEntries($folder)
+            $famPath = [IO.Path]::Combine($folder,"$task.$group.family")
+            $clnPath = [IO.Path]::Combine($folder,"$task.$group.cleanup")
+            $donePath = [IO.Path]::Combine($folder,"$task.$group.cleaned")
+            if ($entriesNow -notcontains $famPath) { throw '整组尚未完成提交核验，禁止清理原文件。' }
+            if ($entriesNow -contains $clnPath -or $entriesNow -contains $donePath) { throw '已有清理记录，请先核对状态。' }
+            $metas = for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                Get-AuthenticatedCommittedMember $folder $task $key $beginTag $group $i
+            }
+            $famExp = "VDJ2|$task.$group|family|" + (($metas | ForEach-Object { $_.CommittedTag }) -join '|')
+            $famRec = Read-MigrationJournalRecord $famPath $key 4096
+            if (!$famExp.Equals($famRec)) { throw '整组提交回执不匹配，禁止清理原文件。' }
+            $rel = [IO.Path]::GetDirectoryName($family.Files[0].Source)
+            $srcDir = [IO.Path]::Combine($plan.SourceRoot,$rel)
+            $dstDir = [IO.Path]::Combine($plan.TargetRoot,$rel)
+            $srcChain = Get-MigrationDirectoryChain $srcDir $pins
+            $dstChain = Get-MigrationDirectoryChain $dstDir $pins
+            if ($srcChain -cne $family.SourceChain -or $dstChain -cne $family.TargetChain) {
+                throw '迁移目录已变化，停止清理并保留原文件。'
+            }
+            # Full pre-cleanup verification of EVERY target, .part alias, and source (file handles closed after check).
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $m = $metas[$i]; $f = $family.Files[$i]
+                $tPath = [IO.Path]::Combine($dstDir,[IO.Path]::GetFileName($f.Target))
+                $pPath = [IO.Path]::Combine($dstDir,$m.Leaf)
+                $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
+                $th = [VdMigrationIO]::Open($tPath,$false)
+                try {
+                    if ([VdMigrationIO]::Id($th,$false,$m.Size,0,2) -cne $m.Id) { throw '目标文件身份不匹配。' }
+                    if ((Get-FileSha256FromHandle $th) -cne $m.Digest) { throw '目标文件内容不匹配。' }
+                } finally { $th.Dispose() }
+                $ph = [VdMigrationIO]::Open($pPath,$false)
+                try {
+                    if ([VdMigrationIO]::Id($ph,$false,$m.Size,0,2) -cne $m.Id) { throw '暂存别名身份不匹配。' }
+                } finally { $ph.Dispose() }
+                $sh = [VdMigrationIO]::Open($sPath,$false)
+                try {
+                    if ([VdMigrationIO]::Id($sh,$false,$f.Bytes,$f.ModifiedUtcTicks,1) -cne $f.Id) { throw '源文件身份不匹配。' }
+                    if ((Get-FileSha256FromHandle $sh) -cne $m.Digest) { throw '源文件内容不匹配。' }
+                } finally { $sh.Dispose() }
+            }
+            $clnBody = "VDJ2|$task.$group|cleanup|" + (Get-MigrationJournalTag $key $famRec)
+            Write-MigrationJournalRecord $clnPath $key $clnBody
+
+            $retainedParts = [Collections.Generic.List[string]]::new()
+            $retainedSources = [Collections.Generic.List[string]]::new()
+            $verifiedTargets = @(for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                [IO.Path]::Combine($dstDir,[IO.Path]::GetFileName($family.Files[$i].Target))
+            })
+            # Phase A: unlink verified .part hard-link aliases first (sources stay 100% untouched).
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $m = $metas[$i]
+                $pPath = [IO.Path]::Combine($dstDir,$m.Leaf)
+                try { Remove-MigrationVerifiedFile $pPath $m.Id $m.Size 0 2 }
+                catch { $retainedParts.Add($pPath) }
+            }
+            if ($retainedParts.Count -gt 0) {
+                for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                    $retainedSources.Add([IO.Path]::Combine($plan.SourceRoot,$family.Files[$i].Source))
+                }
+                return [PSCustomObject]@{
+                    Status='cleanup_incomplete'; Group=$group
+                    RetainedParts=@($retainedParts); RetainedSources=@($retainedSources)
+                    VerifiedTargets=$verifiedTargets
+                    Message='目标文件已写入，部分暂存别名未能清理；已保留全部原文件，请人工核对。'
+                }
+            }
+            # Phase B: re-verify ALL targets intact at nlink==1 before removing ANY source!
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $m = $metas[$i]; $tPath = $verifiedTargets[$i]
+                $th = [VdMigrationIO]::Open($tPath,$false)
+                try {
+                    if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件复核失败，已保留全部原文件。' }
+                    if ((Get-FileSha256FromHandle $th) -cne $m.Digest) { throw '目标文件复核失败，已保留全部原文件。' }
+                } finally { $th.Dispose() }
+            }
+            # Phase C: unlink verified sources one-by-one; never touch any committed target on failure.
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $m = $metas[$i]; $f = $family.Files[$i]
+                $tPath = $verifiedTargets[$i]
+                $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
+                try {
+                    $th = [VdMigrationIO]::Open($tPath,$false)
+                    try { if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件状态异常。' } }
+                    finally { $th.Dispose() }
+                    Remove-MigrationVerifiedFile $sPath $f.Id $f.Bytes $f.ModifiedUtcTicks 1 $m.Digest
+                } catch { $retainedSources.Add($sPath) }
+            }
+            if ($retainedSources.Count -gt 0) {
+                return [PSCustomObject]@{
+                    Status='cleanup_incomplete'; Group=$group
+                    RetainedParts=@(); RetainedSources=@($retainedSources)
+                    VerifiedTargets=$verifiedTargets
+                    Message='目标文件已安全写入，部分原文件未能自动清理，请人工核对处理。'
+                }
+            }
+            # Phase D: confirm all targets remain intact and no source/.part remains.
+            $destAfter = [IO.Directory]::GetFileSystemEntries($dstDir)
+            $srcAfter = [IO.Directory]::GetFileSystemEntries($srcDir)
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $m = $metas[$i]; $f = $family.Files[$i]
+                $pPath = [IO.Path]::Combine($dstDir,$m.Leaf)
+                $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
+                if ($destAfter -contains $pPath -or $srcAfter -contains $sPath) { throw '清理后仍有残留文件，请人工核对。' }
+                $th = [VdMigrationIO]::Open($verifiedTargets[$i],$false)
+                try { if ([VdMigrationIO]::Id($th,$false,$m.Size,0,1) -cne $m.Id) { throw '目标文件复核失败。' } }
+                finally { $th.Dispose() }
+            }
+            $doneBody = "VDJ2|$task.$group|cleaned|" + (Get-MigrationJournalTag $key $clnBody)
+            Write-MigrationJournalRecord $donePath $key $doneBody
+            return [PSCustomObject]@{
+                Status='cleaned'; Group=$group
+                RetainedParts=@(); RetainedSources=@(); VerifiedTargets=$verifiedTargets
+            }
+        }
         if ($action -ceq 'inspect-family') {
             $entriesNow = [IO.Directory]::GetFileSystemEntries($folder)
             $famPath = [IO.Path]::Combine($folder,"$task.$group.family")
+            $clnPath = [IO.Path]::Combine($folder,"$task.$group.cleanup")
+            $donePath = [IO.Path]::Combine($folder,"$task.$group.cleaned")
+            if ($entriesNow -contains $donePath -and $entriesNow -notcontains $clnPath) { throw '清理回执缺少清理意图。' }
+            if ($entriesNow -contains $clnPath) {
+                if ($entriesNow -notcontains $famPath) { throw '清理记录缺少整组提交回执。' }
+                $metas = for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                    Get-AuthenticatedCommittedMember $folder $task $key $beginTag $group $i
+                }
+                $famExp = "VDJ2|$task.$group|family|" + (($metas | ForEach-Object { $_.CommittedTag }) -join '|')
+                $famRec = Read-MigrationJournalRecord $famPath $key 4096
+                if (!$famExp.Equals($famRec)) { throw '整组提交回执不匹配。' }
+                $clnExp = "VDJ2|$task.$group|cleanup|" + (Get-MigrationJournalTag $key $famRec)
+                $clnRec = Read-MigrationJournalRecord $clnPath $key 1024
+                if (!$clnExp.Equals($clnRec)) { throw '清理意图不匹配。' }
+                $hasDone = ($entriesNow -contains $donePath)
+                if ($hasDone) {
+                    $doneExp = "VDJ2|$task.$group|cleaned|" + (Get-MigrationJournalTag $key $clnRec)
+                    if (!$doneExp.Equals((Read-MigrationJournalRecord $donePath $key 1024))) { throw '清理完成回执不匹配。' }
+                }
+                $rel = [IO.Path]::GetDirectoryName($family.Files[0].Source)
+                $srcDir = [IO.Path]::Combine($plan.SourceRoot,$rel)
+                $dstDir = [IO.Path]::Combine($plan.TargetRoot,$rel)
+                if ((Get-MigrationDirectoryChain $srcDir $pins) -cne $family.SourceChain -or
+                    (Get-MigrationDirectoryChain $dstDir $pins) -cne $family.TargetChain) { throw '迁移目录已变化。' }
+                $destEntries = [IO.Directory]::GetFileSystemEntries($dstDir)
+                $srcEntries = [IO.Directory]::GetFileSystemEntries($srcDir)
+                $retainedParts = [Collections.Generic.List[string]]::new()
+                $retainedSources = [Collections.Generic.List[string]]::new()
+                $mRows = [Collections.Generic.List[object]]::new()
+                for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                    $m = $metas[$i]; $f = $family.Files[$i]
+                    $tPath = [IO.Path]::Combine($dstDir,[IO.Path]::GetFileName($f.Target))
+                    $pPath = [IO.Path]::Combine($dstDir,$m.Leaf)
+                    $sPath = [IO.Path]::Combine($plan.SourceRoot,$f.Source)
+                    $partExists = ($destEntries -ccontains $pPath)
+                    $srcExists = ($srcEntries -ccontains $sPath)
+                    $expLinks = if ($partExists) { 2 } else { 1 }
+                    $th = [VdMigrationIO]::Open($tPath,$false)
+                    try {
+                        if ([VdMigrationIO]::Id($th,$false,$m.Size,0,$expLinks) -cne $m.Id) { throw '目标文件身份不匹配。' }
+                        if ((Get-FileSha256FromHandle $th) -cne $m.Digest) { throw '目标文件内容不匹配。' }
+                    } finally { $th.Dispose() }
+                    if ($partExists) {
+                        $ph = [VdMigrationIO]::Open($pPath,$false)
+                        try { if ([VdMigrationIO]::Id($ph,$false,$m.Size,0,2) -cne $m.Id) { throw '暂存别名身份不匹配。' } }
+                        finally { $ph.Dispose() }
+                        $retainedParts.Add($pPath)
+                    }
+                    if ($srcExists) {
+                        $sh = [VdMigrationIO]::Open($sPath,$false)
+                        try { if ([VdMigrationIO]::Id($sh,$false,$f.Bytes,$f.ModifiedUtcTicks,1) -cne $f.Id) { throw '源文件身份不匹配。' } }
+                        finally { $sh.Dispose() }
+                        $retainedSources.Add($sPath)
+                    }
+                    $mSt = if (!$partExists -and !$srcExists) { 'cleaned' } else { 'cleanup_incomplete' }
+                    $mRows.Add([PSCustomObject]@{Index=$i; Source=$f.Source; Target=$f.Target; Status=$mSt; Path=$tPath})
+                }
+                if ($hasDone) {
+                    if ($retainedParts.Count -gt 0 -or $retainedSources.Count -gt 0) { throw '清理完成回执与残留文件不匹配。' }
+                    return [PSCustomObject]@{Status='cleaned'; Group=$group; Members=@($mRows); RetainedParts=@(); RetainedSources=@()}
+                }
+                return [PSCustomObject]@{
+                    Status='cleanup_incomplete'; Group=$group; Members=@($mRows)
+                    RetainedParts=@($retainedParts); RetainedSources=@($retainedSources)
+                    Message='目标文件已安全写入，清理尚未完成，请人工核对残留文件。'
+                }
+            }
             $mRows = [Collections.Generic.List[object]]::new()
             $cTags = [Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt $family.Files.Count; $i++) {
@@ -6887,7 +7143,7 @@ function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$actio
     $ErrorActionPreference = 'Stop'
     Initialize-MigrationHandles
     Add-Type -AssemblyName System.Security
-    if ($action -cnotin 'begin','stage','inspect','commit','commit-family','inspect-family') { throw '不支持此迁移操作。' }
+    if ($action -cnotin 'begin','stage','inspect','commit','commit-family','inspect-family','cleanup-family') { throw '不支持此迁移操作。' }
     $logs = Get-CheckedDownloadPath $directory
     $store = Get-CheckedDownloadPath $vault
     if ($logs.StartsWith("$store\",[StringComparison]::OrdinalIgnoreCase) -or
