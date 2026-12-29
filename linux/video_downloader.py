@@ -1002,16 +1002,16 @@ def _journal_publish(folder, fd, leaf, data):
 
 
 @contextmanager
-def _journal_reader(folder, fd, leaf, limit):
+def _journal_reader(folder, fd, leaf, limit, *, links=1):
     name = folder / leaf if fd is None else leaf
     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    if (_is_download_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+    if (_is_download_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != links
             or not 0 < info.st_size <= limit):
         raise ValueError("迁移记录或暂存文件无效。")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        if not os.path.samestat(info, opened) or opened.st_nlink != 1 or opened.st_size != info.st_size:
+        if not os.path.samestat(info, opened) or opened.st_nlink != links or opened.st_size != info.st_size:
             raise ValueError("文件已被替换。")
         yield stream, opened
         after = os.fstat(stream.fileno())
@@ -1073,7 +1073,7 @@ def migration_task(directory, vault, action, *, task=None, ticket=None, group=0,
 
 
 def _migration_task(directory, vault, action, task, ticket, group, index):
-    if action not in ("begin", "stage", "inspect"):
+    if action not in ("begin", "stage", "inspect", "commit"):
         raise ValueError("不支持此迁移操作。")
     logs, store = _checked_download_path(directory), _checked_download_path(vault)
     store_id = _migration_dir_id(store.lstat())
@@ -1105,11 +1105,38 @@ def _migration_task(directory, vault, action, task, ticket, group, index):
         return migration_journal(logs, task, saved, ticket, action, group, index)
 
 
+def _link_migration_member(dst, fd, leaf, target, verified):
+    """Keep both names. Link the verified descriptor, never replace a target or unlink by path."""
+    name = leaf if fd is not None else dst / leaf
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stage:
+        info = os.fstat(stage.fileno())
+        if (not os.path.samestat(info, verified) or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode)
+                or info.st_size != verified.st_size or info.st_mtime_ns != verified.st_mtime_ns
+                or info.st_ctime_ns != verified.st_ctime_ns):
+            raise ValueError("落盘前暂存文件已变化。")
+        if fd is None:  # Windows test adapter. The open handle excludes deletion.
+            os.link(name, dst / target, follow_symlinks=False)
+        else:
+            # Linux linkat(AT_SYMLINK_FOLLOW) from our own pinned FD. Missing procfs or hard-link
+            # support must fail; never fall back to moving a possibly substituted path.
+            os.link(f"/proc/self/fd/{stage.fileno()}", target, dst_dir_fd=fd, follow_symlinks=True)
+            os.fsync(stage.fileno())
+            os.fsync(fd)
+
+
+def _migration_digest(stream):
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 def migration_journal(directory, task, key, ticket, action, group, index):
-    """Read or append one authenticated record. No action publishes or removes media."""
+    """Read or append one authenticated member record. All source files remain intact."""
     import hmac
     if (not isinstance(ticket, _ConfirmedMigration) or not isinstance(key, bytes) or len(key) != 32
-            or not re.fullmatch("[0-9a-f]{32}", task) or action not in ("begin", "stage", "check", "inspect")
+            or not re.fullmatch("[0-9a-f]{32}", task) or action not in ("begin", "stage", "check", "inspect", "commit")
             or type(group) is not int or type(index) is not int or min(group, index) < 0):
         raise ValueError("迁移日志参数无效。")
     snap = ticket.snapshot
@@ -1174,32 +1201,78 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         src = (plan.source_root / item.source).parent
         dst = (plan.target_root / item.target).parent
         ids = snap.parents[group]
-        if _migration_dirs(plan.source_root, plan.target_root) != snap.roots or _migration_dirs(src, dst) != ids:
-            raise ValueError("迁移目录已变化。")
-        for member in family.files:
-            _check_migration_file((plan.source_root / member.source).lstat(), member)
+        def check_members():
+            if _migration_dirs(plan.source_root, plan.target_root) != snap.roots or _migration_dirs(src, dst) != ids:
+                raise ValueError("迁移目录已变化。")
+            for member in family.files:
+                _check_migration_file((plan.source_root / member.source).lstat(), member)
+
+        check_members()
         with _migration_directory(dst, ids.target) as dest_fd:
-            occupied = {_migration_key(n) for n in os.listdir(dst if dest_fd is None else dest_fd)}
-            if any(_migration_key(f.target.name) in occupied for f in family.files):
+            pending, done = stem + ".commit", stem + ".committed"
+            logs = os.listdir(folder if fd is None else fd)
+            publishing = pending in logs
+            if (done in logs and not publishing) or (publishing and action != "inspect"):
+                raise ValueError("已有提交记录，请先核对。")
+            target = dst / item.target.name
+            occupied = os.listdir(dst if dest_fd is None else dest_fd)
+            linked = publishing and target.name in occupied
+            if linked:
+                occupied.remove(target.name)  # Only this exact name can be justified by the receipt below.
+            keys = {_migration_key(n) for n in occupied}
+            if any(_migration_key(f.target.name) in keys for f in family.files):
                 raise FileExistsError("目标已被占用。")
             try:
                 record = read(stem + ".stage", 1024)
             except FileNotFoundError:
-                if action != "inspect":
+                if action != "inspect" or publishing:
                     raise
                 return {"status": "manual", "path": dst / leaf,
                         "message": "缺少已认证回执。保留原文件和暂存文件，人工核对后重新确认并新建任务。"}
-            with _journal_reader(dst, dest_fd, leaf, item.size) as (stream, info):
+            # stage -> intent -> begin binds the exact target, parent IDs, task and member.
+            commit = f"VDJ2|{stem}|commit|".encode() + sign(record)
+            if publishing and read(pending, 1024) != commit:
+                raise ValueError("提交意图不匹配。")
+            with _journal_reader(dst, dest_fd, leaf, item.size, links=2 if linked else 1) as (stream, info):
                 identity = f"{leaf}|{info.st_dev}:{info.st_ino}|{item.size}|".encode("ascii")
                 if info.st_size != item.size or not record.startswith(prefix + identity):
                     raise ValueError("暂存身份不匹配。")
-                digest = hashlib.sha256()
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-                result = MigrationStage(dst / leaf, info.st_size, digest.hexdigest(), info.st_dev, info.st_ino)
-                if record != prefix + identity + result.sha256.encode("ascii"):
+                digest = _migration_digest(stream)
+                if record != prefix + identity + digest.encode("ascii"):
                     raise ValueError("暂存身份或内容不匹配。")
-                return {"status": "verified", "path": result.path} if action == "inspect" else result
+            if action == "check":
+                return MigrationStage(dst / leaf, info.st_size, digest, info.st_dev, info.st_ino)
+
+            receipt = f"VDJ2|{stem}|committed|".encode() + sign(commit) + b"\n" + identity + digest.encode("ascii")
+            if done in logs and (not linked or read(done, 1024) != receipt):
+                raise ValueError("提交回执或最终文件不匹配。")
+            with _migration_directory(src, ids.source) as src_fd:
+                with _journal_reader(src, src_fd, item.source.name, item.size) as (source, original):
+                    _check_migration_file(original, item)
+                    if _migration_digest(source) != digest:
+                        raise ValueError("源文件内容已变化。")
+                    if action == "inspect" and not publishing:
+                        return {"status": "verified", "path": dst / leaf}
+                    if action == "commit":
+                        if target.suffix.lower() == ".desktop" and item.source.name != target.name:
+                            raise ValueError("改名的原链需先核对内部名称。")
+                        publish(pending, commit)
+                        check_members()
+                        _link_migration_member(dst, dest_fd, leaf, target.name, info)
+                        linked = True
+                    if not linked:
+                        return {"status": "pending", "path": target}
+                    with _journal_reader(dst, dest_fd, target.name, item.size, links=2) as (final, landed):
+                        if not os.path.samestat(info, landed) or _migration_digest(final) != digest:
+                            raise ValueError("最终文件身份或内容不匹配。")
+                    other = os.stat(leaf if dest_fd is not None else dst / leaf, dir_fd=dest_fd, follow_symlinks=False)
+                    if not os.path.samestat(info, other) or other.st_nlink != 2:
+                        raise ValueError("暂存名称已变化。")
+            check_members()
+            if action == "commit":
+                publish(done, receipt)
+            status = "committed" if action == "commit" or done in logs else "linked"
+            return {"status": status, "path": target}
 
 
 def _preview_download_migration(plan: MigrationPlan) -> None:
