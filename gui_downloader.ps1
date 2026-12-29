@@ -3263,6 +3263,50 @@ function Stop-TaskById([int]$tid) {
 }
 
 function Reset-TaskForRetry($t) {
+    if ($t.WorkDir -and $null -ne $script:RecoveryFiles -and $script:RecoveryFiles.Count -gt 0 -and (Test-Path -LiteralPath $t.WorkDir)) {
+        $protectedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $hasProtected = $false
+        try {
+            $normDir = [IO.Path]::GetFullPath($t.WorkDir).TrimEnd('\') + '\'
+            foreach ($rf in $script:RecoveryFiles) {
+                if ([string]::IsNullOrWhiteSpace($rf)) { continue }
+                $rfFull = try { [IO.Path]::GetFullPath($rf) } catch { $rf }
+                [void]$protectedSet.Add($rfFull)
+                if ($rfFull.StartsWith($normDir, [StringComparison]::OrdinalIgnoreCase)) { $hasProtected = $true }
+            }
+        } catch { $hasProtected = $true }
+        if ($hasProtected) {
+            $oldWorkDir = $t.WorkDir
+            $rootBase = if ($script:App -and $script:App.RootWorkDir) { $script:App.RootWorkDir } else { Split-Path -Parent $oldWorkDir }
+            $newDir = Join-Path $rootBase ("task_$($t.Id)_r$([Guid]::NewGuid().ToString('N').Substring(0,6))")
+            $newSub = Join-Path $newDir 'subs'
+            [void](New-Item -ItemType Directory -Path $newSub -Force)
+            if ($t.TempCookieFile -and (Test-Path -LiteralPath $t.TempCookieFile)) {
+                $newCk = Join-Path $newDir 'session_cookie.txt'
+                Copy-Item -LiteralPath $t.TempCookieFile -Destination $newCk -Force
+                $t.TempCookieFile = $newCk
+            } else {
+                $t.TempCookieFile = ''
+            }
+            # Preserve RecoveryFiles-protected raw streams; delete only unprotected temp files/cookies/logs.
+            Get-ChildItem -LiteralPath $oldWorkDir -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                if (-not $protectedSet.Contains($_.FullName) -and -not $script:RecoveryFiles.Contains($_.FullName)) {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+            foreach ($d in @(Get-ChildItem -LiteralPath $oldWorkDir -Directory -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)) {
+                if (@(Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                    Remove-Item -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+            $t.WorkDir   = $newDir
+            $t.SubDir    = $newSub
+            $t.DlLogOut  = (Join-Path $newDir 'dl.out')
+            $t.DlLogErr  = (Join-Path $newDir 'dl.err')
+            $t.DlRecFile = (Join-Path $newDir 'downloaded_paths.txt')
+            $t.RuntimeCk = ''
+        }
+    }
     $t.Status            = 'waiting'
     $t.Stage             = '排队等待中'
     $t.Detail            = ''
@@ -3299,7 +3343,34 @@ function Remove-WaitingTaskById([int]$tid) {
         }
     }
     if ($removed -and $removed.WorkDir -and (Test-Path -LiteralPath $removed.WorkDir)) {
-        Remove-Item -LiteralPath $removed.WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        $protectedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $hasProtected = $false
+        if ($null -ne $script:RecoveryFiles -and $script:RecoveryFiles.Count -gt 0) {
+            try {
+                $normDir = [IO.Path]::GetFullPath($removed.WorkDir).TrimEnd('\') + '\'
+                foreach ($rf in $script:RecoveryFiles) {
+                    if ([string]::IsNullOrWhiteSpace($rf)) { continue }
+                    $rfFull = try { [IO.Path]::GetFullPath($rf) } catch { $rf }
+                    [void]$protectedSet.Add($rfFull)
+                    if ($rfFull.StartsWith($normDir, [StringComparison]::OrdinalIgnoreCase)) { $hasProtected = $true }
+                }
+            } catch { $hasProtected = $true }
+        }
+        if (-not $hasProtected) {
+            Remove-Item -LiteralPath $removed.WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            # Preserve RecoveryFiles-protected raw streams; delete only unprotected temp files/cookies/logs.
+            Get-ChildItem -LiteralPath $removed.WorkDir -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                if (-not $protectedSet.Contains($_.FullName) -and -not $script:RecoveryFiles.Contains($_.FullName)) {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+            foreach ($d in @(Get-ChildItem -LiteralPath $removed.WorkDir -Directory -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)) {
+                if (@(Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                    Remove-Item -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
     }
     $script:App.QueueUiDirty = $true
     Refresh-LayoutVisibility
