@@ -6681,6 +6681,80 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
     }
 }
 
+function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$action,
+        [string]$task, $ticket, [int]$group=0, [int]$index=0) {
+    # Only inspect can reconstruct a snapshot. A task ID alone never authorizes staging.
+    $ErrorActionPreference = 'Stop'
+    Initialize-MigrationHandles
+    Add-Type -AssemblyName System.Security
+    if ($action -cnotin 'begin','stage','inspect') { throw '不支持此迁移操作。' }
+    $logs = Get-CheckedDownloadPath $directory
+    $store = Get-CheckedDownloadPath $vault
+    if ($logs.StartsWith("$store\",[StringComparison]::OrdinalIgnoreCase) -or
+        $store.StartsWith("$logs\",[StringComparison]::OrdinalIgnoreCase)) { throw '恢复目录必须与日志目录分开。' }
+    if ($action -cne 'inspect') {
+        if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved) { throw '未确认迁移。' }
+        $plan = $ticket.Json | ConvertFrom-Json
+        foreach ($root in @($plan.SourceRoot,$plan.TargetRoot)) {
+            if ($store -ieq $root -or $store.StartsWith("$root\",[StringComparison]::OrdinalIgnoreCase)) {
+                throw '请使用独立的恢复目录。'
+            }
+        }
+    }
+    $key = $saved = $null
+    $pins = [Collections.Generic.List[IDisposable]]::new()
+    try {
+        $chain = Get-MigrationDirectoryChain $logs $pins
+        $privateChain = Get-MigrationDirectoryChain $store $pins
+        if ($chain.Split('/')[-1] -eq $privateChain.Split('/')[-1]) { throw '请使用独立的恢复目录。' }
+        if ($action -ceq 'begin') { $task = [guid]::NewGuid().ToString('N') }
+        if ($task -cnotmatch '\A[0-9a-f]{32}\z') { throw '缺少有效的任务编号。' }
+        $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+        $entropy = [Text.Encoding]::UTF8.GetBytes("VDJ2|$task|$chain|$privateChain")
+        $path = [IO.Path]::Combine($store,"$task.key")
+        if ($action -ceq 'begin') {
+            $key = [byte[]]::new(32)
+            $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $rng.GetBytes($key) } finally { $rng.Dispose() }
+            $protected = [Security.Cryptography.ProtectedData]::Protect($key,$entropy,$scope)
+            Invoke-MigrationJournal $logs $task $key $ticket begin $group $index
+            $tmp = [IO.Path]::Combine($store,('.vd-' + [guid]::NewGuid().ToString('N') + '.tmp'))
+            $stream = [IO.FileStream]::new($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try { $stream.Write($protected,0,$protected.Length); $stream.Flush($true) }
+            finally { $stream.Dispose() }
+            [VdMigrationIO]::PublishJournal($tmp,$path)
+        }
+        $h = [VdMigrationIO]::Open($path,$false)
+        $pins.Add($h)
+        $reader = [IO.FileStream]::new($h,[IO.FileAccess]::Read)
+        $pins.Add($reader)
+        if ($reader.Length -le 0 -or $reader.Length -gt 4096) { throw '恢复凭据长度异常。' }
+        [void][VdMigrationIO]::Id($h,$false,$reader.Length,0)
+        $data = [byte[]]::new($reader.Length)
+        if ($reader.Read($data,0,$data.Length) -ne $data.Length) { throw '恢复凭据读取不完整。' }
+        $saved = [Security.Cryptography.ProtectedData]::Unprotect($data,$entropy,$scope)
+        if ($saved.Length -ne 32) { throw '恢复凭据异常。请保留文件并人工核对。' }
+        if ($action -ceq 'begin') {
+            if (![Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($key,$saved)) {
+                throw '恢复凭据回读不匹配。'
+            }
+            return $task
+        }
+        if ($action -ceq 'inspect') {
+            $begin = Read-MigrationJournalRecord ([IO.Path]::Combine($logs,"$task.begin")) $saved 8MB
+            $header = "VDJ2|$task|begin|$chain" + [char]10
+            if (!$begin.StartsWith($header,[StringComparison]::Ordinal)) { throw '任务或日志目录不匹配。' }
+            $ticket = [VdMigrationSnapshot]::new($begin.Substring($header.Length)).Confirm()
+        }
+        return Invoke-MigrationJournal $logs $task $saved $ticket $action $group $index
+    } finally {
+        foreach ($secret in @($key,$saved)) {
+            if ($null -ne $secret) { [Array]::Clear($secret,0,$secret.Length) }
+        }
+        for ($i = $pins.Count-1; $i -ge 0; $i--) { $pins[$i].Dispose() }
+    }
+}
+
 function Show-DownloadMigrationPreview($plan) {
     [long]$total = 0
     foreach ($family in $plan.Families) { foreach ($item in $family.Files) { $total += $item.Bytes } }
