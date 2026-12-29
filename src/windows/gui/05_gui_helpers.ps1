@@ -511,42 +511,10 @@ function Select-BestEncoderArgs($cfg) {
 
 function Build-YtDlpBaseArgs($cfg, [string]$site, [string]$u, [string]$tempCookieFile, [bool]$cookieSynced, [string]$taskWorkDir, [bool]$forceNative = $false) {
     $effDir = Get-EffectiveDownloadDir -site $site -cfg $cfg -u $u
-    $argsList = [System.Collections.Generic.List[string]]::new()
-    $argsList.Add('--encoding');            $argsList.Add('utf-8')
-    $argsList.Add('--ffmpeg-location');     $argsList.Add($BaseDir)
-    $argsList.Add('--embed-metadata')
-    $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
-    $argsList.Add('--http-chunk-size');     $argsList.Add('10M')
-    $argsList.Add('--socket-timeout');      $argsList.Add('15')
-    $argsList.Add('--retries');             $argsList.Add('6')
-    $argsList.Add('--fragment-retries');    $argsList.Add('6')
-    $argsList.Add('-S');                    $argsList.Add('res,fps,proto:https')
-    $argsList.Add('-P');                    $argsList.Add($effDir)
-
-    $manualProxy = if (-not [string]::IsNullOrWhiteSpace($cfg.Proxy)) { $cfg.Proxy.Trim() } else { '' }
-    if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
-
-    $usedAria2 = $false
-    $engineNote = '普通下载'
-    if ($forceNative) {
-        $engineNote = '普通下载'
-    } elseif ($site -eq 'YouTube') {
-        $engineNote = '普通下载'
-    } elseif ($cfg.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
-        $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
-        $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
-        $proxySafeForAria2 = ([string]::IsNullOrEmpty($effProxy) -or ($effProxy -notmatch '(?i)^socks' -and $effProxy -notmatch '[\s\x00-\x1f\x7f"''`]'))
-        if ($proxySafeForAria2) {
-            $conn = if ($site -eq 'Bilibili') { 4 } else { 8 }
-            $aria2Opts = "-x $conn -s $conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
-            if (-not $manualProxy -and $sysProxy) { $aria2Opts += " --all-proxy=$sysProxy" }
-            $argsList.Add('--downloader');      $argsList.Add('http:aria2c')
-            $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
-            $argsList.Add('--downloader-args'); $argsList.Add("aria2c:$aria2Opts")
-            $usedAria2 = $true
-            $engineNote = "多线程(${conn})"
-        }
-    }
+    $core = New-YtDlpCoreArgs -site $site -effectiveDir $effDir -cfg $cfg -aria2Connections 0 -forceNative $forceNative
+    $argsList   = $core.BaseArgs
+    $usedAria2  = $core.Aria2Active
+    $engineNote = if ($usedAria2) { "多线程($($core.Aria2Connections))" } else { '普通下载' }
 
     $runtimeCk = ''
     if (-not [string]::IsNullOrWhiteSpace($tempCookieFile) -and (Test-Path -LiteralPath $tempCookieFile)) {

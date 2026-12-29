@@ -1087,9 +1087,8 @@ function Start-TaskFfmpegBurn($task) {
     $task.Detail        = '准备中...'
     Sync-ActiveProgressUi -task $task -flushQueueNow $true
 
-    $dimR = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','csv=p=0:s=x',$rawFile)
-    $vw = 1920; $vh = 1080
-    if ($dimR.FirstLine -match '^(\d+)x(\d+)$') { $vw = [int]$Matches[1]; $vh = [int]$Matches[2] }
+    $dims = Get-VideoDimensions $rawFile
+    $vw = $dims.Width; $vh = $dims.Height
 
     # 4-tier duration resolution so % bar NEVER fails on raw DASH / WebM streams where format=duration is N/A!
     $totSec = 0.0

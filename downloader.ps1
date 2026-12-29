@@ -232,6 +232,70 @@ function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') 
 }
 
 # ============================================================================
+# Shared Windows Helpers: Unified yt-dlp Transport, Proxy & Smart Aria2 Policy
+# ============================================================================
+function New-YtDlpCoreArgs {
+    param(
+        [string]$site,
+        [string]$effectiveDir,
+        $cfg,
+        [int]$aria2Connections = 0,
+        [bool]$forceNative = $false
+    )
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('--encoding');           $argsList.Add('utf-8')
+    $argsList.Add('--ffmpeg-location');    $argsList.Add($BaseDir)
+    $argsList.Add('--embed-metadata')
+    $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
+    $argsList.Add('--http-chunk-size');    $argsList.Add('10M')
+    $argsList.Add('--socket-timeout');     $argsList.Add('15')
+    $argsList.Add('--retries');            $argsList.Add('6')
+    $argsList.Add('--fragment-retries');   $argsList.Add('6')
+    $argsList.Add('-S');                   $argsList.Add('res,fps,proto:https')
+    $argsList.Add('-P');                   $argsList.Add($effectiveDir)
+
+    $manualProxy = if ($cfg -and -not [string]::IsNullOrWhiteSpace([string]$cfg.Proxy)) { ([string]$cfg.Proxy).Trim() } else { '' }
+    if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
+
+    $aria2Active = $false
+    $aria2Conn   = 0
+    $fallbackKey = 'native'
+    if ($forceNative) {
+        $fallbackKey = 'force_native'
+    } elseif ($site -eq 'YouTube') {
+        # Google googlevideo.com throttles parallel HTTP Range headers from aria2c;
+        # yt-dlp native + 10M chunking sustains full edge throughput.
+        $fallbackKey = 'youtube'
+    } elseif ($cfg -and $cfg.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
+        $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
+        $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
+        if ($effProxy -match '(?i)^socks') {
+            $fallbackKey = 'socks'
+        } elseif ($effProxy -and $effProxy -match '[\s\x00-\x1f\x7f"''`]') {
+            $fallbackKey = 'bad_proxy'
+        } else {
+            $aria2Conn = if ($aria2Connections -gt 0) { $aria2Connections } elseif ($site -eq 'Bilibili') { 4 } else { 8 }
+            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
+            if (-not $manualProxy -and $sysProxy) {
+                $aria2Opts += " --all-proxy=$sysProxy"
+            }
+            $argsList.Add('--downloader');      $argsList.Add('http:aria2c')
+            $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
+            $argsList.Add('--downloader-args'); $argsList.Add("aria2c:$aria2Opts")
+            $aria2Active = $true
+            $fallbackKey = 'aria2'
+        }
+    }
+
+    return [PSCustomObject]@{
+        BaseArgs         = $argsList
+        Aria2Active      = $aria2Active
+        Aria2Connections = $aria2Conn
+        FallbackKey      = $fallbackKey
+    }
+}
+
+# ============================================================================
 # Shared Windows Helpers: Formatting, Process Control & Media Validation
 # ============================================================================
 function Format-Duration($seconds) {
@@ -288,6 +352,12 @@ function Read-SharedTextTail([string]$path, [int]$maxBytes = 16384) {
 function Get-AudioCodecName([string]$videoPath) {
     $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', $videoPath)
     return $r.FirstLine.ToLowerInvariant()
+}
+
+function Get-VideoDimensions([string]$videoPath) {
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', $videoPath)
+    if ($r.FirstLine -match '^(\d+)x(\d+)$') { return [PSCustomObject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] } }
+    return [PSCustomObject]@{ Width = 1920; Height = 1080 }
 }
 
 function Test-ValidVideoOutput([string]$path) {
@@ -2036,12 +2106,6 @@ function Get-AvailableSubtitleTracks($infoJson) {
     return @($tracks | Sort-Object Priority, Code)
 }
 
-function Get-VideoDimensions([string]$videoPath) {
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', $videoPath)
-    if ($r.FirstLine -match '^(\d+)x(\d+)$') { return [PSCustomObject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] } }
-    return [PSCustomObject]@{ Width = 1920; Height = 1080 }
-}
-
 function Test-HasDualNvenc {
     return (@(Get-AvailableEncoders | Where-Object { $_.Id -eq 'hevc_nvenc_dual' }).Count -gt 0)
 }
@@ -2699,45 +2763,16 @@ function Show-DownloadStudioGui($parsed, $tracks, $entries, [string]$playlistTit
 # ============================================================================
 function New-YtDlpContext([string]$site, $state, [string]$workerSuffix = '', [string]$url = '', [object]$overrideSiteSubfolder = $null, [int]$aria2Connections = 0) {
     $effectiveDir = Get-EffectiveDownloadDir -site $site -state $state -url $url -overrideSiteSubfolder $overrideSiteSubfolder
-    $argsList = [System.Collections.Generic.List[string]]::new()
-    $argsList.Add('--encoding');           $argsList.Add('utf-8')
-    $argsList.Add('--ffmpeg-location');    $argsList.Add($BaseDir)
-    $argsList.Add('--embed-metadata')
-    $argsList.Add('--concurrent-fragments'); $argsList.Add('8')
-    $argsList.Add('--http-chunk-size');    $argsList.Add('10M')
-    $argsList.Add('--socket-timeout');     $argsList.Add('15')
-    $argsList.Add('--retries');            $argsList.Add('6')
-    $argsList.Add('--fragment-retries');   $argsList.Add('6')
-    $argsList.Add('-S');                   $argsList.Add('res,fps,proto:https')
-    $argsList.Add('-P');                   $argsList.Add($effectiveDir)
-
-    $manualProxy = if (-not [string]::IsNullOrWhiteSpace($state.Proxy)) { $state.Proxy.Trim() } else { '' }
-    if ($manualProxy) { $argsList.Add('--proxy'); $argsList.Add($manualProxy) }
-
-    $aria2Active = $false; $aria2Conn = 0; $aria2Note = 'yt-dlp 原生 10M 分块'
-    if ($site -eq 'YouTube') {
-        # Google googlevideo.com throttles parallel HTTP Range headers from aria2c down to ~50 KiB/s/conn;
-        # yt-dlp native + 10M chunking consistently sustains 20-25 MiB/s on the same edge.
-        $aria2Note = 'yt-dlp 原生 10M 分块（YouTube 自动规避 aria2c 限速）'
-    } elseif ($state.UseAria2 -and (Test-Path -LiteralPath $Aria2Exe)) {
-        $sysProxy = if (-not $manualProxy) { Get-SystemProxyAddress } else { '' }
-        $effProxy = if ($manualProxy) { $manualProxy } else { $sysProxy }
-        if ($effProxy -match '(?i)^socks') {
-            $aria2Note = 'yt-dlp 原生 10M 分块（SOCKS 代理自动回退）'
-        } elseif ($effProxy -and $effProxy -match '[\s\x00-\x1f\x7f"''`]') {
-            $aria2Note = 'yt-dlp 原生 10M 分块（代理格式不兼容 aria2c，自动回退）'
-        } else {
-            $aria2Conn = if ($aria2Connections -gt 0) { $aria2Connections } elseif ($site -eq 'Bilibili') { 4 } else { 8 }
-            $aria2Opts = "-x $aria2Conn -s $aria2Conn -k 1M --min-split-size=1M --file-allocation=none --check-certificate=true --connect-timeout=10 --timeout=15 --lowest-speed-limit=80K --max-tries=5 --retry-wait=1 --console-log-level=warn --summary-interval=0 --show-console-readout=true --human-readable=true --enable-color=false"
-            if (-not $manualProxy -and $sysProxy) {
-                $aria2Opts += " --all-proxy=$sysProxy"
-            }
-            $argsList.Add('--downloader');      $argsList.Add('http:aria2c')
-            $argsList.Add('--downloader');      $argsList.Add('https:aria2c')
-            $argsList.Add('--downloader-args'); $argsList.Add("aria2c:$aria2Opts")
-            $aria2Active = $true
-            $aria2Note   = "aria2c 多线程加速 ($aria2Conn 线程) + 10M 分块"
-        }
+    $core = New-YtDlpCoreArgs -site $site -effectiveDir $effectiveDir -cfg $state -aria2Connections $aria2Connections -forceNative $false
+    $argsList    = $core.BaseArgs
+    $aria2Active = $core.Aria2Active
+    $aria2Conn   = $core.Aria2Connections
+    $aria2Note   = switch ($core.FallbackKey) {
+        'youtube'   { 'yt-dlp 原生 10M 分块（YouTube 自动规避 aria2c 限速）' }
+        'socks'     { 'yt-dlp 原生 10M 分块（SOCKS 代理自动回退）' }
+        'bad_proxy' { 'yt-dlp 原生 10M 分块（代理格式不兼容 aria2c，自动回退）' }
+        'aria2'     { "aria2c 多线程加速 ($aria2Conn 线程) + 10M 分块" }
+        default     { 'yt-dlp 原生 10M 分块' }
     }
 
     $tempCookie = $null; $cookieLabel = '无'

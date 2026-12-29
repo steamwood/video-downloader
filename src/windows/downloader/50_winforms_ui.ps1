@@ -190,12 +190,6 @@ function Get-AvailableSubtitleTracks($infoJson) {
     return @($tracks | Sort-Object Priority, Code)
 }
 
-function Get-VideoDimensions([string]$videoPath) {
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', $videoPath)
-    if ($r.FirstLine -match '^(\d+)x(\d+)$') { return [PSCustomObject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] } }
-    return [PSCustomObject]@{ Width = 1920; Height = 1080 }
-}
-
 function Test-HasDualNvenc {
     return (@(Get-AvailableEncoders | Where-Object { $_.Id -eq 'hevc_nvenc_dual' }).Count -gt 0)
 }

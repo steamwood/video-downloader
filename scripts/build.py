@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 WINDOWS_SHARED_PARTS: List[str] = [
     "src/windows/shared/10_network_paths.ps1",
+    "src/windows/shared/15_download_policy.ps1",
     "src/windows/shared/20_process_media.ps1",
     "src/windows/shared/30_subtitles_ass.ps1",
 ]
