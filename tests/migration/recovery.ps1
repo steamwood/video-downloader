@@ -20,7 +20,10 @@ function Invoke-Case([string]$case) {
     $vault = Join-Path $BaseDir vault
     $idFile = Join-Path $BaseDir id
     function Assert-Refused([scriptblock]$operation) {
-        try { $null = & $operation } catch { return }
+        try { $null = & $operation } catch {
+            if ($Phase -eq 'read' -and $_.Exception -isnot [IO.InvalidDataException]) { throw }
+            return
+        }
         throw "unexpected success $case"
     }
     if ($Phase -eq 'write') {

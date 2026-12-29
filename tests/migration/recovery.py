@@ -41,7 +41,9 @@ def python_phase(home, phase):
         def refused(action, **kwargs):
             try:
                 call(action, **kwargs)
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError) as exc:
+                if action == "inspect":
+                    assert "人工核对" in str(exc)
                 return
             raise AssertionError(f"{case}: unexpected success {action}")
 
@@ -79,6 +81,13 @@ def python_phase(home, phase):
                 call("stage", ticket=ticket)
                 assert call("inspect")["status"] == "verified"
             continue
+        if os.name == "posix" and case == "verified":
+            for entry, unsafe, private in ((vault, 0o755, 0o700), (next(vault.iterdir()), 0o644, 0o600)):
+                entry.chmod(unsafe)
+                try:
+                    refused("inspect")
+                finally:
+                    entry.chmod(private)
         with patch.object(app, "plan_download_migration", side_effect=AssertionError("reader rescanned source")):
             if case in ("verified", "family"):
                 assert call("inspect")["status"] == "verified"

@@ -6747,6 +6747,9 @@ function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$actio
             $ticket = [VdMigrationSnapshot]::new($begin.Substring($header.Length)).Confirm()
         }
         return Invoke-MigrationJournal $logs $task $saved $ticket $action $group $index
+    } catch {
+        if ($action -cne 'inspect') { throw }
+        throw [IO.InvalidDataException]::new('无法核实暂存记录。保留原文件和所有副本，人工核对后重新确认并新建任务。',$_.Exception)
     } finally {
         foreach ($secret in @($key,$saved)) {
             if ($null -ne $secret) { [Array]::Clear($secret,0,$secret.Length) }

@@ -1064,6 +1064,15 @@ def _inspection_ticket(folder, task, key):
 
 def migration_task(directory, vault, action, *, task=None, ticket=None, group=0, index=0):
     """Caller supplies independent private storage. Reopening by ID grants inspection only."""
+    try:
+        return _migration_task(directory, vault, action, task, ticket, group, index)
+    except (OSError, ValueError, TypeError, IndexError) as exc:
+        if action != "inspect":
+            raise
+        raise ValueError("无法核实暂存记录。保留原文件和所有副本，人工核对后重新确认并新建任务。") from exc
+
+
+def _migration_task(directory, vault, action, task, ticket, group, index):
     if action not in ("begin", "stage", "inspect"):
         raise ValueError("不支持此迁移操作。")
     logs, store = _checked_download_path(directory), _checked_download_path(vault)
