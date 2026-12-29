@@ -260,11 +260,12 @@ class LinuxTkAndHostUiTests(unittest.TestCase):
         if str(ROOT / "linux") not in sys.path:
             sys.path.insert(0, str(ROOT / "linux"))
         import native_host as lnh
+        import vd_common
         with tempfile.TemporaryDirectory(prefix="vd-lin-nh-") as td:
             home = Path(td).resolve()
-            orig_cfg, orig_rt, orig_rd_fn = lnh.CONFIG_DIR, lnh.RUNTIME_DIR, lnh.runtime_dir
+            orig_cfg, orig_rt, orig_rd_fn, orig_vc_rt = lnh.CONFIG_DIR, lnh.RUNTIME_DIR, lnh.runtime_dir, vd_common.RUNTIME_DIR
             lnh.CONFIG_DIR = home / "cfg"
-            lnh.RUNTIME_DIR = home / "run"
+            lnh.RUNTIME_DIR = vd_common.RUNTIME_DIR = home / "run"
             lnh.CONFIG_DIR.mkdir(mode=0o700, parents=True)
             lnh.RUNTIME_DIR.mkdir(mode=0o700, parents=True)
             if os.name == "nt":
@@ -283,7 +284,7 @@ class LinuxTkAndHostUiTests(unittest.TestCase):
                 self.assertEqual(r_gen["syncedFile"], "session")
                 self.assertTrue(Path(r_gen["tempCookieFile"]).is_file())
             finally:
-                lnh.CONFIG_DIR, lnh.RUNTIME_DIR, lnh.runtime_dir = orig_cfg, orig_rt, orig_rd_fn
+                lnh.CONFIG_DIR, lnh.RUNTIME_DIR, lnh.runtime_dir, vd_common.RUNTIME_DIR = orig_cfg, orig_rt, orig_rd_fn, orig_vc_rt
 
 
 @unittest.skipUnless(os.name == "nt", "Windows WPF/WinForms PowerShell 5.1 only")

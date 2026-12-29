@@ -10,11 +10,11 @@ dpkg-query -W -f='${Status}\t${Version}\n' yt-dlp
 APT_VER="$(/usr/bin/yt-dlp --version)"
 echo "APT yt-dlp version: ${APT_VER}"
 
-echo "=== [2] Install v1.6.2 .deb then upgrade to v1.6.3 .deb ==="
-apt-get install -y /debs/video-downloader_1.6.2_all.deb
-dpkg-query -W -f='${Status}\t${Version}\n' video-downloader
+echo "=== [2] Install v1.6.3 .deb then upgrade to v1.7.0 .deb ==="
 apt-get install -y /debs/video-downloader_1.6.3_all.deb
-dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.3"
+dpkg-query -W -f='${Status}\t${Version}\n' video-downloader
+apt-get install -y /debs/video-downloader_1.7.0_all.deb
+dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.7.0"
 grep -q -- "--windows-filenames" /usr/share/video-downloader/yt-dlp.conf
 ! grep -q -- "--restrict-filenames" /usr/share/video-downloader/yt-dlp.conf
 
@@ -58,7 +58,7 @@ n = struct.unpack("<I", raw[:4])[0]
 ping = json.loads(raw[4:4+n])
 print("Native host ping:", ping)
 assert ping["ok"] is True
-assert ping["version"] == "v1.6.3"
+assert ping["version"] == "v1.7.0"
 assert ping["ytdlpManaged"] is True
 assert ping["ytdlpPath"] == str(managed)
 
@@ -154,9 +154,9 @@ PY
 video-downloader --version | grep -q "(managed:"
 '
 
-echo "=== [7] Test D: Downgrade / rollback v1.6.3 .deb -> v1.6.2 .deb ==="
-apt-get install -y --allow-downgrades /debs/video-downloader_1.6.2_all.deb
-dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.2"
+echo "=== [7] Test D: Downgrade / rollback v1.7.0 .deb -> v1.6.3 .deb ==="
+apt-get install -y --allow-downgrades /debs/video-downloader_1.6.3_all.deb
+dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.6.3"
 test -x /home/tester/.local/share/video-downloader/bin/yt-dlp
 test -f /home/tester/.config/video-downloader/launcher.json
 

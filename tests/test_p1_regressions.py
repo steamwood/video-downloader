@@ -44,34 +44,52 @@ for _p in (str(LINUX), str(PHASE0), str(MIGRATION)):
         sys.path.insert(0, _p)
 
 
-_ISOLATED_APP = None
-_ISOLATED_ROOT = None
-
-
 @contextlib.contextmanager
 def _isolated_linux_app(home: Path):
-    global _ISOLATED_APP, _ISOLATED_ROOT
-    import linux_rules
+    if os.name == "nt" and "fcntl" not in sys.modules:
+        sys.modules["fcntl"] = types.ModuleType("fcntl")
+    import vd_common
+    import video_downloader as app
+
     saved_tempdir = tempfile.tempdir
     env_keys = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "TMP", "TEMP", "TMPDIR")
     saved_env = {k: os.environ.get(k) for k in env_keys}
+    saved_app = {
+        k: getattr(app, k)
+        for k in ("CONFIG_DIR", "DATA_DIR", "BIN_DIR", "RUNTIME_DIR", "STATE_FILE", "LOCAL_CONF")
+    }
+    saved_common = {
+        k: getattr(vd_common, k)
+        for k in ("CONFIG_DIR", "DATA_DIR", "BIN_DIR", "RUNTIME_DIR")
+    }
+    saved_bili_account = app.ENV.bili_account
+    saved_bg_result = app.ENV._bg_result
+    saved_bg_done = app.ENV._bg_done.is_set()
     try:
-        if _ISOLATED_APP is None:
-            _ISOLATED_ROOT = Path(tempfile.mkdtemp(prefix="vd-p1-iso-")).resolve()
-            atexit.register(lambda p=_ISOLATED_ROOT: shutil.rmtree(p, ignore_errors=True))
-            linux_rules.isolate(str(_ISOLATED_ROOT))
-            _ISOLATED_APP = linux_rules.app
-        app = _ISOLATED_APP
-        app.CONFIG_DIR = home / "cfg"
-        app.DATA_DIR = home / "data"
-        app.BIN_DIR = app.DATA_DIR / "bin"
-        app.RUNTIME_DIR = home / "run"
-        app.STATE_FILE = app.CONFIG_DIR / "launcher.json"
-        app.LOCAL_CONF = app.CONFIG_DIR / "yt-dlp.conf"
-        for d in (app.CONFIG_DIR, app.DATA_DIR, app.BIN_DIR, app.RUNTIME_DIR):
+        cfg = home / "cfg"
+        data = home / "data"
+        bin_dir = data / "bin"
+        run = home / "run"
+        app.CONFIG_DIR = vd_common.CONFIG_DIR = cfg
+        app.DATA_DIR = vd_common.DATA_DIR = data
+        app.BIN_DIR = vd_common.BIN_DIR = bin_dir
+        app.RUNTIME_DIR = vd_common.RUNTIME_DIR = run
+        app.STATE_FILE = cfg / "launcher.json"
+        app.LOCAL_CONF = cfg / "yt-dlp.conf"
+        for d in (cfg, data, bin_dir, run):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
         yield app
     finally:
+        for k, v in saved_app.items():
+            setattr(app, k, v)
+        for k, v in saved_common.items():
+            setattr(vd_common, k, v)
+        app.ENV.bili_account = saved_bili_account
+        app.ENV._bg_result = saved_bg_result
+        if saved_bg_done:
+            app.ENV._bg_done.set()
+        else:
+            app.ENV._bg_done.clear()
         tempfile.tempdir = saved_tempdir
         for k, v in saved_env.items():
             if v is None:
