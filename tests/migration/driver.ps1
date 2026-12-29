@@ -1,0 +1,47 @@
+#Requires -Version 5.1
+param([Parameter(Mandatory=$true)][string]$Sandbox)
+$ErrorActionPreference = 'Stop'
+$errors = $null
+$root = (Get-Item $PSScriptRoot).Parent.Parent.FullName
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root downloader.ps1),[ref]$null,[ref]$errors)
+if ($errors.Count) { throw "$errors" }
+foreach ($fn in $ast.EndBlock.Statements) {
+    if ($fn -is [Management.Automation.Language.FunctionDefinitionAst]) {
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+}
+function Read-Host { return $answers.Dequeue() }
+function Invoke-Fixture($row) {
+    $BaseDir = Join-Path $Sandbox $row.name
+    $StateFile = Join-Path $BaseDir 'launcher.json'
+    $DefaultDownloadDir = Join-Path $BaseDir 'old'
+    $state = Load-LauncherState
+    $newDir = Join-Path $BaseDir $row.target
+    $answers = [Collections.Generic.Queue[string]]::new()
+    if ($row.action -eq 'plan') {
+        $plan = New-DownloadMigrationPlan $state.DownloadDir $newDir
+        [IO.File]::WriteAllText((Join-Path $DefaultDownloadDir 'late.bin'),'late')
+        $pairs = foreach ($family in $plan.Families) {
+            foreach ($item in $family.Files) {
+                [PSCustomObject]@{source=$item.Source; target=$item.Target; bytes=$item.Bytes}
+            }
+        }
+        return @{pairs=@($pairs); families=$plan.Families.Count}
+    }
+    if ($row.action -eq 'reject') {
+        try { $null = New-DownloadMigrationPlan $state.DownloadDir $newDir }
+        catch { return @{rejected=$true} }
+        return @{rejected=$false}
+    }
+    if ($row.action -eq 'preview') { $answers.Enqueue('2'); $answers.Enqueue('') }
+    elseif ($row.action -ne 'silent') { $answers.Enqueue([string]$row.answer) }
+    $changed = Set-DownloadDirectoryWithMigration $state $newDir ($row.action -ne 'silent') 6>$null
+    return @{changed=$changed; path=$state.DownloadDir}
+}
+$rows = Get-Content (Join-Path $Sandbox cases.json) -Encoding UTF8 -Raw | ConvertFrom-Json
+$result = @{}
+foreach ($row in $rows) {
+    try { $result[$row.name] = Invoke-Fixture $row }
+    catch { $result[$row.name] = @{error="$($_.Exception.Message) at $($_.ScriptStackTrace)"} }
+}
+[IO.File]::WriteAllText((Join-Path $Sandbox result.json),($result | ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
