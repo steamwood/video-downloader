@@ -6374,10 +6374,14 @@ function Get-MigrationDirectoryChain([string]$path, $pins, [switch]$Anchor) {
     return ($ids -join '/')
 }
 
-function Assert-MigrationTargetsFree($family, [string]$PublishedLeaf) {
+function Assert-MigrationTargetsFree($family, [string[]]$PublishedLeaves) {
+    $exempt = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($PublishedLeaves) {
+        foreach ($l in $PublishedLeaves) { if ($l) { [void]$exempt.Add($l) } }
+    }
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in ([IO.DirectoryInfo]::new($family.Directory)).GetFileSystemInfos()) {
-        if ($PublishedLeaf -and $entry.Name.Equals($PublishedLeaf,[StringComparison]::Ordinal)) { continue }
+        if ($exempt.Contains($entry.Name)) { continue }
         [void]$names.Add($entry.Name.Normalize())
     }
     foreach ($file in $family.Files) {
@@ -6385,7 +6389,7 @@ function Assert-MigrationTargetsFree($family, [string]$PublishedLeaf) {
     }
 }
 
-function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMissing, [string]$PublishedLeaf) {
+function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMissing, [string[]]$PublishedLeaves) {
     $rel = [IO.Path]::GetDirectoryName($family.Files[0].Source)
     foreach ($item in $family.Files) {
         foreach ($path in @($item.Source,$item.Target)) {
@@ -6418,7 +6422,7 @@ function Open-MigrationFamily($plan, $family, $pins, $sources, [switch]$AllowMis
     }
     $opened = [PSCustomObject]@{SourceChain=$srcChain; TargetChain=$dstChain; Directory=$dst
         Missing=$missing.ToArray(); Files=@($files)}
-    if (!$missing.Count) { Assert-MigrationTargetsFree $opened $PublishedLeaf }
+    if (!$missing.Count) { Assert-MigrationTargetsFree $opened $PublishedLeaves }
     return $opened
 }
 
@@ -6600,11 +6604,66 @@ function New-MigrationFinalLink([string]$from, [string]$to) {
     [VdMigrationIO]::Link($from,$to)
 }
 
+function Get-AuthenticatedSiblingTargets([string]$folder, [string]$task, [byte[]]$key, [string]$beginTag,
+        $family, [int]$group, [int]$excludeIndex, $entries, $pins) {
+    $exempt = [Collections.Generic.List[string]]::new()
+    $destEntries = [IO.Directory]::GetFileSystemEntries($family.Directory)
+    for ($sib = 0; $sib -lt $family.Files.Count; $sib++) {
+        if ($sib -eq $excludeIndex) { continue }
+        $sStem = "$task.$group.$sib"
+        $cPath = [IO.Path]::Combine($folder,"$sStem.commit")
+        $dPath = [IO.Path]::Combine($folder,"$sStem.committed")
+        $hasC = ($entries -contains $cPath)
+        $hasD = ($entries -contains $dPath)
+        if ($hasD -and !$hasC) { throw '兄弟成员提交记录异常。' }
+        if (!$hasC) { continue }
+        $iHdr = "VDJ2|$sStem|intent|$beginTag" + [char]10
+        $iBody = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$sStem.intent")) $key 1024
+        if (!$iBody.StartsWith($iHdr,[StringComparison]::Ordinal)) { throw '兄弟成员意图不匹配。' }
+        $sLeaf = $iBody.Substring($iHdr.Length)
+        if ($sLeaf -cnotmatch '\A\.vd-[0-9a-f]{32}\.part\z') { throw '兄弟成员暂存名无效。' }
+        $sPfx = "VDJ2|$sStem|stage|" + (Get-MigrationJournalTag $key $iBody) + [char]10
+        $sBody = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$sStem.stage")) $key 1024
+        if (!$sBody.StartsWith($sPfx + "$sLeaf|",[StringComparison]::Ordinal)) { throw '兄弟成员暂存回执不匹配。' }
+        $cExp = "VDJ2|$sStem|commit|" + (Get-MigrationJournalTag $key $sBody)
+        if (!$cExp.Equals((Read-MigrationJournalRecord $cPath $key 1024))) { throw '兄弟成员提交意图不匹配。' }
+        $parts = $sBody.Substring($sPfx.Length).Split('|')
+        if ($parts.Count -ne 4) { throw '兄弟成员暂存回执格式无效。' }
+        $expId = $parts[1]; $expBytes = [long]$parts[2]; $expDigest = $parts[3]
+        $tLeaf = [IO.Path]::GetFileName($family.Files[$sib].Target)
+        $tPath = [IO.Path]::Combine($family.Directory,$tLeaf)
+        if ($destEntries -cnotcontains $tPath) {
+            if ($hasD) { throw '已提交的兄弟成员目标缺失。' }
+            continue
+        }
+        $sPath = [IO.Path]::Combine($family.Directory,$sLeaf)
+        $sh = [VdMigrationIO]::Open($sPath,$false); $pins.Add($sh)
+        $th = [VdMigrationIO]::Open($tPath,$false); $pins.Add($th)
+        if ([VdMigrationIO]::Id($sh,$false,$expBytes,0,2) -cne $expId -or
+            [VdMigrationIO]::Id($th,$false,$expBytes,0,2) -cne $expId) {
+            throw '兄弟成员目标身份不匹配。'
+        }
+        $sStream = [IO.FileStream]::new($sh,[IO.FileAccess]::Read); $pins.Add($sStream)
+        $sHash = [Security.Cryptography.SHA256]::Create()
+        try { $sDigest = [BitConverter]::ToString($sHash.ComputeHash($sStream)).Replace('-','').ToLowerInvariant() }
+        finally { $sHash.Dispose() }
+        if ($sDigest -cne $expDigest) { throw '兄弟成员内容不匹配。' }
+        if ($hasD) {
+            $dExp = "VDJ2|$sStem|committed|" + (Get-MigrationJournalTag $key $cExp) +
+                [char]10 + $sBody.Substring($sPfx.Length)
+            if (!$dExp.Equals((Read-MigrationJournalRecord $dPath $key 1024))) { throw '兄弟成员提交回执不匹配。' }
+        }
+        $exempt.Add($tLeaf)
+    }
+    return [string[]]$exempt.ToArray()
+}
+
 function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key, $ticket,
         [string]$action, [int]$group, [int]$index) {
     $ErrorActionPreference = 'Stop'
     if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved -or $key.Length -ne 32 -or
-        $task -cnotmatch '\A[0-9a-f]{32}\z' -or $action -cnotin 'begin','stage','check','inspect','commit' -or
+        $task -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $action -cnotin 'begin','stage','check','inspect','commit','commit-family','inspect-family' -or
         $group -lt 0 -or $index -lt 0) { throw '迁移日志参数无效。' }
     $folder = Get-CheckedDownloadPath $directory
     $plan = $ticket.Json | ConvertFrom-Json
@@ -6628,13 +6687,88 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
         $start = [IO.Path]::Combine($folder,"$task.begin")
         if ($action -ceq 'begin') { Write-MigrationJournalRecord $start $key $begin; return }
         if (!$begin.Equals((Read-MigrationJournalRecord $start $key 8MB))) { throw '迁移快照不匹配。' }
-        if ($group -ge $plan.Families.Count -or $index -ge $plan.Families[$group].Files.Count) {
+        if ($group -ge $plan.Families.Count) { throw '不在确认范围。' }
+        $beginTag = Get-MigrationJournalTag $key $begin
+        $family = $plan.Families[$group]
+        if ($action -ceq 'commit-family') {
+            $famPath = [IO.Path]::Combine($folder,"$task.$group.family")
+            $entriesNow = [IO.Directory]::GetFileSystemEntries($folder)
+            if ($entriesNow -contains $famPath) { throw '整组已提交，请先核对。' }
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $iPath = [IO.Path]::Combine($folder,"$task.$group.$i.intent")
+                $sPath = [IO.Path]::Combine($folder,"$task.$group.$i.stage")
+                if ($entriesNow -notcontains $iPath -and $entriesNow -notcontains $sPath) {
+                    [void](Invoke-MigrationJournal $directory $task $key $ticket 'stage' $group $i)
+                } else {
+                    $st = Invoke-MigrationJournal $directory $task $key $ticket 'inspect' $group $i
+                    if ($st.Status -cne 'verified') {
+                        throw "成员 $i 状态为 $($st.Status)，停止整组提交并保留原文件。"
+                    }
+                }
+            }
+            $cTags = [Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $res = Invoke-MigrationJournal $directory $task $key $ticket 'commit' $group $i
+                if ($res.Status -cne 'committed') { throw '成员提交未完成。' }
+                $rec = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$task.$group.$i.committed")) $key 1024
+                $cTags.Add((Get-MigrationJournalTag $key $rec))
+            }
+            $famBody = "VDJ2|$task.$group|family|" + ($cTags -join '|')
+            Write-MigrationJournalRecord $famPath $key $famBody
+            $mRows = for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                [PSCustomObject]@{Index=$i; Path=[IO.Path]::Combine($plan.TargetRoot,$family.Files[$i].Target); Status='committed'}
+            }
+            return [PSCustomObject]@{Status='committed'; Group=$group; Members=@($mRows)}
+        }
+        if ($action -ceq 'inspect-family') {
+            $entriesNow = [IO.Directory]::GetFileSystemEntries($folder)
+            $famPath = [IO.Path]::Combine($folder,"$task.$group.family")
+            $mRows = [Collections.Generic.List[object]]::new()
+            $cTags = [Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $family.Files.Count; $i++) {
+                $m = $family.Files[$i]
+                $iPath = [IO.Path]::Combine($folder,"$task.$group.$i.intent")
+                if ($entriesNow -notcontains $iPath) {
+                    foreach ($ext in '.stage','.commit','.committed') {
+                        if ($entriesNow -contains [IO.Path]::Combine($folder,"$task.$group.$i$ext")) { throw '成员日志残缺。' }
+                    }
+                    $mRows.Add([PSCustomObject]@{Index=$i; Source=$m.Source; Target=$m.Target
+                        Status='unstarted'; Path=[IO.Path]::Combine($plan.TargetRoot,$m.Target)})
+                    continue
+                }
+                $res = Invoke-MigrationJournal $directory $task $key $ticket 'inspect' $group $i
+                $row = [PSCustomObject]@{Index=$i; Source=$m.Source; Target=$m.Target
+                    Status=$res.Status; Path=$res.Path; Message=$res.Message}
+                $mRows.Add($row)
+                if ($res.Status -ceq 'committed') {
+                    $rec = Read-MigrationJournalRecord ([IO.Path]::Combine($folder,"$task.$group.$i.committed")) $key 1024
+                    $cTags.Add((Get-MigrationJournalTag $key $rec))
+                }
+            }
+            $statuses = @($mRows | ForEach-Object { $_.Status })
+            $allComm = (@($statuses | Where-Object { $_ -cne 'committed' }).Count -eq 0)
+            $famStatus = if ($entriesNow -contains $famPath) {
+                if (!$allComm) { throw '整组回执与成员状态不匹配。' }
+                $expFam = "VDJ2|$task.$group|family|" + ($cTags -join '|')
+                if (!$expFam.Equals((Read-MigrationJournalRecord $famPath $key 4096))) { throw '整组提交回执不匹配。' }
+                'committed'
+            } elseif ($allComm -or (@($statuses | Where-Object { $_ -cin 'committed','linked','pending' }).Count -gt 0)) {
+                'partial'
+            } elseif (@($statuses | Where-Object { $_ -cne 'verified' }).Count -eq 0) {
+                'staged'
+            } elseif (@($statuses | Where-Object { $_ -cne 'unstarted' }).Count -eq 0) {
+                'unstarted'
+            } else {
+                'manual'
+            }
+            return [PSCustomObject]@{Status=$famStatus; Group=$group; Members=@($mRows)}
+        }
+        if ($index -ge $family.Files.Count) {
             throw '不在确认范围。'
         }
-        $family = $plan.Families[$group]
         $item = $family.Files[$index]
         $stem = "$task.$group.$index"
-        $header = "VDJ2|$stem|intent|" + (Get-MigrationJournalTag $key $begin) + [char]10
+        $header = "VDJ2|$stem|intent|$beginTag" + [char]10
         $stageHeader = "VDJ2|$stem|stage|"
         $pending = [IO.Path]::Combine($folder,"$stem.intent")
         $record = [IO.Path]::Combine($folder,"$stem.stage")
@@ -6667,9 +6801,12 @@ function Invoke-MigrationJournal([string]$directory, [string]$task, [byte[]]$key
             throw '已有提交记录，请先核对。'
         }
         $targetLeaf = [IO.Path]::GetFileName($item.Target)
-        $allowed = if ($publishing) { $targetLeaf } else { '' }
+        $allowed = [Collections.Generic.List[string]]::new()
+        if ($publishing) { $allowed.Add($targetLeaf) }
+        $sibLeaves = Get-AuthenticatedSiblingTargets $folder $task $key $beginTag $family $group $index $entries $pins
+        foreach ($sl in $sibLeaves) { $allowed.Add($sl) }
         $sources = [Collections.Generic.List[object]]::new()
-        $current = Open-MigrationFamily $plan $family $pins $sources -PublishedLeaf $allowed
+        $current = Open-MigrationFamily $plan $family $pins $sources -PublishedLeaves $allowed.ToArray()
         if ($current.SourceChain -cne $family.SourceChain -or $current.TargetChain -cne $family.TargetChain) {
             throw '目录已变化。'
         }
@@ -6750,12 +6887,12 @@ function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$actio
     $ErrorActionPreference = 'Stop'
     Initialize-MigrationHandles
     Add-Type -AssemblyName System.Security
-    if ($action -cnotin 'begin','stage','inspect','commit') { throw '不支持此迁移操作。' }
+    if ($action -cnotin 'begin','stage','inspect','commit','commit-family','inspect-family') { throw '不支持此迁移操作。' }
     $logs = Get-CheckedDownloadPath $directory
     $store = Get-CheckedDownloadPath $vault
     if ($logs.StartsWith("$store\",[StringComparison]::OrdinalIgnoreCase) -or
         $store.StartsWith("$logs\",[StringComparison]::OrdinalIgnoreCase)) { throw '恢复目录必须与日志目录分开。' }
-    if ($action -cne 'inspect') {
+    if ($action -cnotin 'inspect','inspect-family') {
         if ($ticket -isnot [VdMigrationSnapshot] -or !$ticket.Approved) { throw '未确认迁移。' }
         $plan = $ticket.Json | ConvertFrom-Json
         foreach ($root in @($plan.SourceRoot,$plan.TargetRoot)) {
@@ -6803,7 +6940,7 @@ function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$actio
             }
             return $task
         }
-        if ($action -ceq 'inspect') {
+        if ($action -cin 'inspect','inspect-family') {
             $begin = Read-MigrationJournalRecord ([IO.Path]::Combine($logs,"$task.begin")) $saved 8MB
             $header = "VDJ2|$task|begin|$chain" + [char]10
             if (!$begin.StartsWith($header,[StringComparison]::Ordinal)) { throw '任务或日志目录不匹配。' }
@@ -6811,7 +6948,7 @@ function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$actio
         }
         return Invoke-MigrationJournal $logs $task $saved $ticket $action $group $index
     } catch {
-        if ($action -cne 'inspect') { throw }
+        if ($action -cnotin 'inspect','inspect-family') { throw }
         throw [IO.InvalidDataException]::new('无法核实暂存记录。保留原文件和所有副本，人工核对后重新确认并新建任务。',$_.Exception)
     } finally {
         foreach ($secret in @($key,$saved)) {

@@ -16,6 +16,7 @@ Feature parity with Windows v1.5.0:
 import argparse
 import datetime
 import fcntl
+import io
 import json
 import os
 import queue
@@ -914,8 +915,50 @@ def _copy_migration_bytes(source, stage, size):
     return digest.hexdigest()
 
 
+def _expected_desktop_bytes(raw: bytes, item: MigrationFile) -> Optional[bytes]:
+    """Derive deterministic rewritten .desktop bytes when conflict-renamed; preserve URL strictly."""
+    if item.target.suffix.lower() != ".desktop" or item.source.name == item.target.name:
+        return None
+    if len(raw) > 16384:
+        raise ValueError("改名的原链内容过大。")
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError("改名的原链内容无效。") from exc
+    if (len(lines) != 6 or lines[:4] != ["[Desktop Entry]", "Encoding=UTF-8", "Type=Link", "Name=" + item.source.stem]
+            or not lines[4].startswith("URL=") or lines[5] != "Icon=text-html"):
+        raise ValueError("改名的原链内容无效。")
+    url = lines[4][4:]
+    if not web_host(url) or any(ch in url for ch in ("\r", "\n")):
+        raise ValueError("改名的原链地址无效。")
+    safe_name = item.target.stem.replace("\n", " ").replace("\r", " ")
+    if safe_name != item.target.stem:
+        raise ValueError("改名的原链名称无效。")
+    return (
+        "[Desktop Entry]\n"
+        "Encoding=UTF-8\n"
+        "Type=Link\n"
+        f"Name={safe_name}\n"
+        f"URL={url}\n"
+        "Icon=text-html\n"
+    ).encode("utf-8")
+
+
+def _stage_expected_for_source(source, item: MigrationFile):
+    """Return (expected_size, expected_digest) for item from an open verified source stream."""
+    if item.target.suffix.lower() == ".desktop" and item.source.name != item.target.name:
+        raw = source.read(16385)
+        if len(raw) != item.size or source.read(1):
+            raise ValueError("源文件内容已变化。")
+        rewritten = _expected_desktop_bytes(raw, item)
+        assert rewritten is not None
+        return len(rewritten), hashlib.sha256(rewritten).hexdigest()
+    return item.size, _migration_digest(source)
+
+
 def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_index: int,
-                         *, stage_leaf: Optional[str] = None) -> MigrationStage:
+                         *, stage_leaf: Optional[str] = None,
+                         allowed_targets: Tuple[str, ...] = ()) -> MigrationStage:
     """Return a verified temporary copy only. S4b must journal, revalidate and publish without replacement."""
     if not isinstance(ticket, _ConfirmedMigration) or family_index < 0 or file_index < 0:
         raise ValueError("没有确认此文件。")
@@ -927,11 +970,13 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
     item = family.files[file_index]
     old, new = plan.source_root, plan.target_root
     src, dst = (old / item.source).parent, (new / item.target).parent
+    allowed_set = set(allowed_targets)
 
     def check_family():
         if _migration_dirs(old, new) != snap.roots or _migration_dirs(src, dst) != ids:
             raise ValueError("目录已变化。")
-        occupied = {_migration_key(name) for name in os.listdir(dst if dest_fd is None else dest_fd)}
+        occupied = {_migration_key(name) for name in os.listdir(dst if dest_fd is None else dest_fd)
+                    if name not in allowed_set}
         for member in family.files:
             _check_migration_file((old / member.source).lstat(), member)
             if _migration_key(member.target.name) in occupied:
@@ -939,7 +984,8 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
 
     with _migration_directory(src, ids.source) as src_fd, _migration_directory(dst, ids.target) as dest_fd:
         check_family()
-        if shutil.disk_usage(dst).free < item.size:
+        renamed_desktop = (item.target.suffix.lower() == ".desktop" and item.source.name != item.target.name)
+        if shutil.disk_usage(dst).free < max(item.size, 16384 if renamed_desktop else item.size):
             raise OSError("暂存空间不足。")
         flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         read_flags = flags | os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
@@ -955,7 +1001,17 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
             fd = os.open(path if dest_fd is None else name, create_flags, 0o600, dir_fd=dest_fd)
             # Never clean by path on failure, another writer may already own that name.
             with os.fdopen(fd, "w+b") as stage:
-                digest = _copy_migration_bytes(source, stage, item.size)
+                if renamed_desktop:
+                    raw = source.read(16385)
+                    if len(raw) != item.size or source.read(1):
+                        raise ValueError("复制时源文件已变化。")
+                    rewritten = _expected_desktop_bytes(raw, item)
+                    assert rewritten is not None
+                    expected_size = len(rewritten)
+                    digest = _copy_migration_bytes(io.BytesIO(rewritten), stage, expected_size)
+                else:
+                    expected_size = item.size
+                    digest = _copy_migration_bytes(source, stage, expected_size)
                 check_family()
                 after = os.fstat(source.fileno())
                 _check_migration_file(after, item)
@@ -965,7 +1021,7 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
                 entry = os.stat(path if dest_fd is None else name, dir_fd=dest_fd, follow_symlinks=False)
                 if dest_fd is not None:
                     os.fsync(dest_fd)
-                if (not info.st_ino or info.st_nlink != 1 or info.st_size != item.size
+                if (not info.st_ino or info.st_nlink != 1 or info.st_size != expected_size
                         or _is_download_link(entry) or not os.path.samestat(info, entry)):
                     raise ValueError("暂存文件已变化。")
                 return MigrationStage(path, info.st_size, digest, info.st_dev, info.st_ino)
@@ -1067,19 +1123,19 @@ def migration_task(directory, vault, action, *, task=None, ticket=None, group=0,
     try:
         return _migration_task(directory, vault, action, task, ticket, group, index)
     except (OSError, ValueError, TypeError, IndexError) as exc:
-        if action != "inspect":
+        if action not in ("inspect", "inspect-family"):
             raise
         raise ValueError("无法核实暂存记录。保留原文件和所有副本，人工核对后重新确认并新建任务。") from exc
 
 
 def _migration_task(directory, vault, action, task, ticket, group, index):
-    if action not in ("begin", "stage", "inspect", "commit"):
+    if action not in ("begin", "stage", "inspect", "commit", "commit-family", "inspect-family"):
         raise ValueError("不支持此迁移操作。")
     logs, store = _checked_download_path(directory), _checked_download_path(vault)
     store_id = _migration_dir_id(store.lstat())
     if (store_id == _migration_dir_id(logs.lstat()) or store in logs.parents or logs in store.parents):
         raise ValueError("恢复目录必须与日志目录分开。")
-    if action != "inspect":
+    if action not in ("inspect", "inspect-family"):
         if not isinstance(ticket, _ConfirmedMigration):
             raise ValueError("未确认迁移。")
         plan = ticket.snapshot.plan
@@ -1100,7 +1156,7 @@ def _migration_task(directory, vault, action, task, ticket, group, index):
             raise ValueError("恢复凭据异常。请保留文件并人工核对。")
         if action == "begin":
             return task
-        if action == "inspect":
+        if action in ("inspect", "inspect-family"):
             ticket = _inspection_ticket(logs, task, saved)
         return migration_journal(logs, task, saved, ticket, action, group, index)
 
@@ -1132,11 +1188,67 @@ def _migration_digest(stream):
     return digest.hexdigest()
 
 
-def migration_journal(directory, task, key, ticket, action, group, index):
-    """Read or append one authenticated member record. All source files remain intact."""
+def _verified_sibling_targets(folder, fd, dst, dest_fd, task, key, begin_tag, family, group, exclude_index, logs_set):
+    """Return target leaf names of sibling members proven published (linked/committed) by this task."""
     import hmac
+    exempt = []
+    dest_entries = set(os.listdir(dst if dest_fd is None else dest_fd))
+    for sib in range(len(family.files)):
+        if sib == exclude_index:
+            continue
+        stem = f"{task}.{group}.{sib}"
+        c_leaf = stem + ".commit"
+        d_leaf = stem + ".committed"
+        if d_leaf in logs_set and c_leaf not in logs_set:
+            raise ValueError("兄弟成员提交记录异常。")
+        if c_leaf not in logs_set:
+            continue
+        i_hdr = f"VDJ2|{stem}|intent|".encode() + begin_tag + b"\n"
+        intent = _read_journal_record(folder, fd, stem + ".intent", key, 1024)
+        if not intent.startswith(i_hdr):
+            raise ValueError("兄弟成员意图不匹配。")
+        s_leaf = intent[len(i_hdr):].decode("ascii")
+        if not re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", s_leaf):
+            raise ValueError("兄弟成员暂存名无效。")
+        i_tag = hmac.new(key, intent, hashlib.sha256).hexdigest().encode("ascii")
+        s_pfx = f"VDJ2|{stem}|stage|".encode() + i_tag + b"\n"
+        stage_rec = _read_journal_record(folder, fd, stem + ".stage", key, 1024)
+        if not stage_rec.startswith(s_pfx + s_leaf.encode("ascii") + b"|"):
+            raise ValueError("兄弟成员暂存回执不匹配。")
+        s_tag = hmac.new(key, stage_rec, hashlib.sha256).hexdigest().encode("ascii")
+        commit_exp = f"VDJ2|{stem}|commit|".encode() + s_tag
+        if _read_journal_record(folder, fd, c_leaf, key, 1024) != commit_exp:
+            raise ValueError("兄弟成员提交意图不匹配。")
+        parts = stage_rec[len(s_pfx):].decode("ascii").split("|")
+        if len(parts) != 4:
+            raise ValueError("兄弟成员暂存回执格式无效。")
+        dev_ino, size_s, digest_s = parts[1], parts[2], parts[3]
+        exp_size = int(size_s)
+        t_leaf = family.files[sib].target.name
+        if t_leaf not in dest_entries:
+            if d_leaf in logs_set:
+                raise ValueError("已提交的兄弟成员目标缺失。")
+            continue
+        with _journal_reader(dst, dest_fd, s_leaf, exp_size, links=2) as (s_stream, s_info):
+            with _journal_reader(dst, dest_fd, t_leaf, exp_size, links=2) as (_, t_info):
+                if (f"{s_info.st_dev}:{s_info.st_ino}" != dev_ino or s_info.st_size != exp_size
+                        or not os.path.samestat(s_info, t_info) or _migration_digest(s_stream) != digest_s):
+                    raise ValueError("兄弟成员目标身份不匹配。")
+        if d_leaf in logs_set:
+            c_tag = hmac.new(key, commit_exp, hashlib.sha256).hexdigest().encode("ascii")
+            rec_exp = f"VDJ2|{stem}|committed|".encode() + c_tag + b"\n" + stage_rec[len(s_pfx):]
+            if _read_journal_record(folder, fd, d_leaf, key, 1024) != rec_exp:
+                raise ValueError("兄弟成员提交回执不匹配。")
+        exempt.append(t_leaf)
+    return tuple(exempt)
+
+
+def migration_journal(directory, task, key, ticket, action, group, index):
+    """Read or append authenticated member/family records. All source files remain intact."""
+    import hmac
+    valid_actions = ("begin", "stage", "check", "inspect", "commit", "commit-family", "inspect-family")
     if (not isinstance(ticket, _ConfirmedMigration) or not isinstance(key, bytes) or len(key) != 32
-            or not re.fullmatch("[0-9a-f]{32}", task) or action not in ("begin", "stage", "check", "inspect", "commit")
+            or not re.fullmatch("[0-9a-f]{32}", task) or action not in valid_actions
             or type(group) is not int or type(index) is not int or min(group, index) < 0):
         raise ValueError("迁移日志参数无效。")
     snap = ticket.snapshot
@@ -1170,10 +1282,80 @@ def migration_journal(directory, task, key, ticket, action, group, index):
             return publish(task + ".begin", begin)
         if read(task + ".begin", len(begin) + 65) != begin:
             raise ValueError("迁移快照不匹配。")
+        begin_tag = sign(begin)
         family = plan.families[group]
+        if action == "commit-family":
+            fam_leaf = f"{task}.{group}.family"
+            logs_now = set(os.listdir(folder if fd is None else fd))
+            if fam_leaf in logs_now:
+                raise ValueError("整组已提交，请先核对。")
+            for i in range(len(family.files)):
+                stem_i = f"{task}.{group}.{i}"
+                if (stem_i + ".intent") not in logs_now and (stem_i + ".stage") not in logs_now:
+                    migration_journal(directory, task, key, ticket, "stage", group, i)
+                else:
+                    st = migration_journal(directory, task, key, ticket, "inspect", group, i)
+                    if st["status"] != "verified":
+                        raise ValueError(f"成员 {i} 状态为 {st['status']}，停止整组提交并保留原文件。")
+            committed_tags = []
+            for i in range(len(family.files)):
+                res = migration_journal(directory, task, key, ticket, "commit", group, i)
+                if res["status"] != "committed":
+                    raise ValueError("成员提交未完成。")
+                rec_bytes = read(f"{task}.{group}.{i}.committed", 1024)
+                committed_tags.append(sign(rec_bytes).decode("ascii"))
+            fam_body = (f"VDJ2|{task}.{group}|family|" + "|".join(committed_tags)).encode("ascii")
+            publish(fam_leaf, fam_body)
+            return {
+                "status": "committed",
+                "group": group,
+                "members": [{"index": i, "path": plan.target_root / family.files[i].target, "status": "committed"}
+                            for i in range(len(family.files))],
+            }
+        if action == "inspect-family":
+            logs_now = set(os.listdir(folder if fd is None else fd))
+            fam_leaf = f"{task}.{group}.family"
+            member_rows = []
+            committed_tags = []
+            for i, member in enumerate(family.files):
+                stem_i = f"{task}.{group}.{i}"
+                if (stem_i + ".intent") not in logs_now:
+                    if (stem_i + ".stage") in logs_now or (stem_i + ".commit") in logs_now or (stem_i + ".committed") in logs_now:
+                        raise ValueError("成员日志残缺。")
+                    member_rows.append({"index": i, "source": member.source, "target": member.target,
+                                        "status": "unstarted", "path": plan.target_root / member.target})
+                    continue
+                res = migration_journal(directory, task, key, ticket, "inspect", group, i)
+                row = {"index": i, "source": member.source, "target": member.target,
+                       "status": res["status"], "path": res["path"]}
+                if "message" in res:
+                    row["message"] = res["message"]
+                member_rows.append(row)
+                if res["status"] == "committed":
+                    committed_tags.append(sign(read(stem_i + ".committed", 1024)).decode("ascii"))
+            statuses = [r["status"] for r in member_rows]
+            all_committed = all(s == "committed" for s in statuses)
+            if fam_leaf in logs_now:
+                if not all_committed:
+                    raise ValueError("整组回执与成员状态不匹配。")
+                exp_fam = (f"VDJ2|{task}.{group}|family|" + "|".join(committed_tags)).encode("ascii")
+                if read(fam_leaf, 4096) != exp_fam:
+                    raise ValueError("整组提交回执不匹配。")
+                fam_status = "committed"
+            elif all_committed:
+                fam_status = "partial"  # All members linked & receipted, but family barrier not yet persisted.
+            elif any(s in ("committed", "linked", "pending") for s in statuses):
+                fam_status = "partial"
+            elif all(s == "verified" for s in statuses):
+                fam_status = "staged"
+            elif all(s == "unstarted" for s in statuses):
+                fam_status = "unstarted"
+            else:
+                fam_status = "manual"
+            return {"status": fam_status, "group": group, "members": member_rows}
         item = family.files[index]
         stem = f"{task}.{group}.{index}"
-        header = f"VDJ2|{stem}|intent|".encode() + sign(begin) + b"\n"
+        header = f"VDJ2|{stem}|intent|".encode() + begin_tag + b"\n"
         stage_header = f"VDJ2|{stem}|stage|".encode()
         if action == "stage":
             # Reserve this exact member before copying. A missing receipt is not permission to retry.
@@ -1210,16 +1392,19 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         check_members()
         with _migration_directory(dst, ids.target) as dest_fd:
             pending, done = stem + ".commit", stem + ".committed"
-            logs = os.listdir(folder if fd is None else fd)
+            logs = set(os.listdir(folder if fd is None else fd))
             publishing = pending in logs
             if (done in logs and not publishing) or (publishing and action != "inspect"):
                 raise ValueError("已有提交记录，请先核对。")
+            exempt_siblings = set(_verified_sibling_targets(
+                folder, fd, dst, dest_fd, task, key, begin_tag, family, group, index, logs))
             target = dst / item.target.name
             occupied = os.listdir(dst if dest_fd is None else dest_fd)
             linked = publishing and target.name in occupied
+            allowed_names = set(exempt_siblings)
             if linked:
-                occupied.remove(target.name)  # Only this exact name can be justified by the receipt below.
-            keys = {_migration_key(n) for n in occupied}
+                allowed_names.add(target.name)  # Only this exact name can be justified by the receipt below.
+            keys = {_migration_key(n) for n in occupied if n not in allowed_names}
             if any(_migration_key(f.target.name) in keys for f in family.files):
                 raise FileExistsError("目标已被占用。")
             try:
@@ -1233,14 +1418,23 @@ def migration_journal(directory, task, key, ticket, action, group, index):
             commit = f"VDJ2|{stem}|commit|".encode() + sign(record)
             if publishing and read(pending, 1024) != commit:
                 raise ValueError("提交意图不匹配。")
-            with _journal_reader(dst, dest_fd, leaf, item.size, links=2 if linked else 1) as (stream, info):
-                identity = f"{leaf}|{info.st_dev}:{info.st_ino}|{item.size}|".encode("ascii")
-                if info.st_size != item.size or not record.startswith(prefix + identity):
+            renamed_desktop = (target.suffix.lower() == ".desktop" and item.source.name != target.name)
+            max_stage_len = 16384 if renamed_desktop else item.size
+            with _journal_reader(dst, dest_fd, leaf, max_stage_len, links=2 if linked else 1) as (stream, info):
+                identity = f"{leaf}|{info.st_dev}:{info.st_ino}|{info.st_size}|".encode("ascii")
+                if (not renamed_desktop and info.st_size != item.size) or not record.startswith(prefix + identity):
                     raise ValueError("暂存身份不匹配。")
                 digest = _migration_digest(stream)
                 if record != prefix + identity + digest.encode("ascii"):
                     raise ValueError("暂存身份或内容不匹配。")
             if action == "check":
+                if renamed_desktop:
+                    with _migration_directory(src, ids.source) as src_fd:
+                        with _journal_reader(src, src_fd, item.source.name, item.size) as (source, original):
+                            _check_migration_file(original, item)
+                            exp_size, exp_digest = _stage_expected_for_source(source, item)
+                            if info.st_size != exp_size or digest != exp_digest:
+                                raise ValueError("暂存内容与源文件不匹配。")
                 return MigrationStage(dst / leaf, info.st_size, digest, info.st_dev, info.st_ino)
 
             receipt = f"VDJ2|{stem}|committed|".encode() + sign(commit) + b"\n" + identity + digest.encode("ascii")
@@ -1249,20 +1443,19 @@ def migration_journal(directory, task, key, ticket, action, group, index):
             with _migration_directory(src, ids.source) as src_fd:
                 with _journal_reader(src, src_fd, item.source.name, item.size) as (source, original):
                     _check_migration_file(original, item)
-                    if _migration_digest(source) != digest:
+                    exp_size, exp_digest = _stage_expected_for_source(source, item)
+                    if info.st_size != exp_size or exp_digest != digest:
                         raise ValueError("源文件内容已变化。")
                     if action == "inspect" and not publishing:
                         return {"status": "verified", "path": dst / leaf}
                     if action == "commit":
-                        if target.suffix.lower() == ".desktop" and item.source.name != target.name:
-                            raise ValueError("改名的原链需先核对内部名称。")
                         publish(pending, commit)
                         check_members()
                         _link_migration_member(dst, dest_fd, leaf, target.name, info)
                         linked = True
                     if not linked:
                         return {"status": "pending", "path": target}
-                    with _journal_reader(dst, dest_fd, target.name, item.size, links=2) as (final, landed):
+                    with _journal_reader(dst, dest_fd, target.name, info.st_size, links=2) as (final, landed):
                         if not os.path.samestat(info, landed) or _migration_digest(final) != digest:
                             raise ValueError("最终文件身份或内容不匹配。")
                     other = os.stat(leaf if dest_fd is not None else dst / leaf, dir_fd=dest_fd, follow_symlinks=False)
