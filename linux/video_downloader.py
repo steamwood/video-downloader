@@ -70,6 +70,7 @@ from vd_media import (
     format_duration,
     format_size,
     get_site_folder_name,
+    inspect_cookie_auth,
     is_remote_newer,
     is_youtube_radio_mix_url,
     parse_apt_simulate_remove,
@@ -827,33 +828,6 @@ def resolve_cookie_file(site: str) -> Optional[Path]:
             return p
     common = CONFIG_DIR / "cookies.txt"
     return common if common.exists() else None
-
-
-def inspect_cookie_auth(path: Path, keys: List[str]) -> Tuple[bool, bool, str]:
-    now = int(time.time())
-    has_auth = False
-    valid_auth = False
-    min_exp = 10 ** 18
-    try:
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            clean = line[10:] if line.startswith("#HttpOnly_") else line
-            if not clean.strip() or clean.startswith("#"):
-                continue
-            cols = clean.split("\t")
-            if len(cols) >= 7 and cols[5] in keys:
-                has_auth = True
-                try:
-                    exp = int(cols[4])
-                except ValueError:
-                    exp = 0
-                if exp == 0 or exp > now:
-                    valid_auth = True
-                    if 0 < exp < min_exp:
-                        min_exp = exp
-    except OSError:
-        pass
-    exp_str = datetime.datetime.fromtimestamp(min_exp).strftime("%Y-%m-%d") if min_exp < 10 ** 18 else ""
-    return has_auth, valid_auth, exp_str
 
 
 def fast_local_bili_status(state: Dict[str, Any]) -> Dict[str, Any]:
