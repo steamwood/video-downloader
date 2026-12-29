@@ -21,7 +21,16 @@ function Invoke-StageCase([string]$case) {
     $idx = [Array]::IndexOf([object[]]$plan.Families[0].Files.Source,$spec.media)
     if ($idx -lt 0) { throw 'no media in plan' }
     $snap = New-MigrationSnapshot $plan
+    if ($null -ne (Confirm-MigrationSnapshot $snap)) { throw 'approved by default' }
     $ticket = Confirm-MigrationSnapshot $snap -Approve:($case -ne 'cancel')
+    if ($case -eq 'natural') {
+        $receipt = New-MigrationStage $ticket 0 $idx
+        $h = [VdMigrationIO]::Open($receipt.Path,$false)
+        try {
+            if ([VdMigrationIO]::Id($h,$false,$receipt.Size,0) -cne $receipt.Id) { throw 'wrong stage identity' }
+        } finally { $h.Dispose() }
+        return @{status='ok';path=$receipt.Path;size=$receipt.Size;sha256=$receipt.Sha256}
+    }
     if ($case -eq 'cancel') {
         if ($null -ne $ticket) { throw 'approved cancel' }
         return @{status='cancel'}

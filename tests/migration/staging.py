@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ os.environ["VD_SOURCE"] = str(ROOT)
 sys.path.insert(0, str(ROOT / "tests/phase0"))
 import linux_rules
 
-CASES = ("copy", "cancel", "unconfirmed", "outside", "replace-source", "changed-sibling",
+CASES = ("natural", "copy", "cancel", "unconfirmed", "outside", "replace-source", "changed-sibling",
          "replace-parent", "occupied", "stage-race", "late-final", "corrupt", "flush-error")
 STEM = "合成 [ExAmple1234]"
 MEDIA = STEM + ".mp4"
@@ -49,7 +50,12 @@ def python_case(app, base):
     plan = app.plan_download_migration(old, new)
     i = next(i for i, f in enumerate(plan.families[0].files) if f.source.name == MEDIA)
     snap = app.migration_snapshot(plan)
+    assert app.confirm_migration_snapshot(snap) is None
     ticket = app.confirm_migration_snapshot(snap, approve=case != "cancel")
+    if case == "natural":
+        result = app.stage_migration_file(ticket, 0, i)
+        assert result.inode and (result.device, result.inode) == (result.path.stat().st_dev, result.path.stat().st_ino)
+        return {"status": "ok", "path": str(result.path), "sha256": result.sha256, "size": result.size}
     if case == "cancel":
         return {"status": "cancel" if ticket is None else "unexpected"}
     if case == "unconfirmed":
@@ -107,6 +113,10 @@ def verify(base, before, result):
         before[SUB] = b"changed"
     assert {p.name: p.read_bytes() for p in old.iterdir()} == before, "source changed"
     expected = {}
+    if case == "natural":
+        leaf = Path(result["path"]).name
+        assert re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", leaf)
+        expected[leaf] = DATA
     if case == "occupied":
         expected[SUB] = RIVAL
     if case == "stage-race":
@@ -118,15 +128,18 @@ def verify(base, before, result):
     if case == "replace-parent":
         assert not list((base / "saved-dir").iterdir())
     assert {p.name: p.read_bytes() for p in new.iterdir()} == expected, "unexpected destination"
-    if case == "copy":
-        assert result["status"] == "ok" and Path(result["path"]) == new / STAGE, result
+    if case in ("copy", "natural"):
+        assert result["status"] == "ok" and Path(result["path"]) == new / next(iter(expected)), result
         assert result["sha256"].lower() == hashlib.sha256(DATA).hexdigest() and result["size"] == len(DATA)
     elif case == "cancel":
         assert result["status"] == "cancel", result
     else:
         assert result["status"] == "refused" and result["reason"], result
-        if case == "flush-error":
-            assert "simulated fsync" in result["reason"], result
+        reason = {"flush-error": "simulated fsync", "corrupt": "暂存文件校验失败", "occupied": "目标已被占用",
+                  "late-final": "目标已被占用", "replace-parent": "目录已变化", "replace-source": "源文件已变化",
+                  "unconfirmed": "没有确认此文件", "outside": "没有确认此文件"}.get(case)
+        if reason:
+            assert reason in result["reason"], result
 
 
 def run(engine):
@@ -138,8 +151,10 @@ def run(engine):
             results = {c: python_case(linux_rules.app, home / c) for c in CASES}
         else:
             (home / "cases.json").write_text(json.dumps(dict(cases=CASES, media=MEDIA, sub=SUB, stage=STAGE)))
+            env = dict(os.environ, TEMP=tmp, TMP=tmp, USERPROFILE=tmp, HOME=tmp)
             subprocess.run([shutil.which(engine), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                            HERE / "staging.ps1", "-Sandbox", home], check=True, stdin=subprocess.DEVNULL, timeout=45)
+                            HERE / "staging.ps1", "-Sandbox", home], check=True, stdin=subprocess.DEVNULL,
+                           env=env, timeout=45)
             results = json.loads((home / "result.json").read_text(encoding="utf8"))
         failures = 0
         for name in CASES:
