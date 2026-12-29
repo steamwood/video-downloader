@@ -1358,7 +1358,11 @@ def execute_confirmed_migration(approved: _ConfirmedMigration) -> Dict[str, Any]
                     copied += 1
                     retained_sources.extend(cln.get("retained_sources", ()))
                 else:
-                    incomplete += 1
+                    if cln.get("retained_parts"):
+                        failed += 1
+                        errors.append(f"第 {g + 1} 组暂存文件未清理完，目标文件未完成复核。请保留原件和暂存文件，核对新目录。")
+                    else:
+                        incomplete += 1
                     retained_parts.extend(cln.get("retained_parts", ()))
                     retained_sources.extend(cln.get("retained_sources", ()))
             except (OSError, ValueError, RuntimeError) as exc:

@@ -1298,7 +1298,12 @@ function Invoke-ConfirmedDownloadMigration($approvedSnapshot) {
                 if ($cln.Status -ceq 'cleaned') {
                     $cleaned++
                 } else {
-                    $incomplete++
+                    if ($cln.RetainedParts.Count -gt 0) {
+                        $failed++
+                        $errors.Add("第 $($g + 1) 组暂存文件未清理完，目标文件未完成复核。请保留原件和暂存文件，核对新目录。")
+                    } else {
+                        $incomplete++
+                    }
                     foreach ($p in $cln.RetainedParts) { $retainedParts.Add($p) }
                     foreach ($s in $cln.RetainedSources) { $retainedSources.Add($s) }
                 }
