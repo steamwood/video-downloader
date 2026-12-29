@@ -801,6 +801,136 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
                 return MigrationStage(path, info.st_size, digest, info.st_dev, info.st_ino)
 
 
+# Append-only records in a caller-provided private directory. Never trust a path from disk.
+def _sync_migration_journal(stream):
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
+def _journal_publish(folder, fd, leaf, data):
+    temp = ".vd-" + os.urandom(16).hex() + ".tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    handle = os.open(folder / temp if fd is None else temp, flags, 0o600, dir_fd=fd)
+    with os.fdopen(handle, "wb") as stream:
+        if stream.write(data) != len(data):
+            raise OSError("迁移日志写入不完整。")
+        _sync_migration_journal(stream)
+    # A failed publication deliberately leaves the temp alone. Never replace another record.
+    if fd is None:  # Windows test adapter: os.rename refuses an existing destination.
+        os.rename(folder / temp, folder / leaf)
+    else:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            raise OSError("系统不支持独占日志提交。")
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        if rename(fd, os.fsencode(temp), fd, os.fsencode(leaf), 1) != 0:  # RENAME_NOREPLACE
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        os.fsync(fd)
+
+
+@contextmanager
+def _journal_reader(folder, fd, leaf, limit):
+    name = folder / leaf if fd is None else leaf
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if (_is_download_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not 0 < info.st_size <= limit):
+        raise ValueError("迁移记录或暂存文件无效。")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or opened.st_nlink != 1 or opened.st_size != info.st_size:
+            raise ValueError("文件已被替换。")
+        yield stream, opened
+        after = os.fstat(stream.fileno())
+        if ((opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_nlink) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink)
+                or not os.path.samestat(info, (folder / leaf).lstat())):
+            raise ValueError("读取时文件已变化。")
+
+
+def migration_journal(directory, task, key, ticket, action, group, index):
+    """S4b-1 only. Require the trusted confirmed snapshot and an external 32-byte task key."""
+    import hmac
+    if (not isinstance(ticket, _ConfirmedMigration) or not isinstance(key, bytes) or len(key) != 32
+            or not re.fullmatch("[0-9a-f]{32}", task) or action not in ("begin", "stage", "check")
+            or type(group) is not int or type(index) is not int or min(group, index) < 0):
+        raise ValueError("迁移日志参数无效。")
+    snap = ticket.snapshot
+    plan = snap.plan
+    folder = _checked_download_path(directory)
+    if any(root == folder or root in folder.parents for root in (plan.source_root, plan.target_root)):
+        raise ValueError("请使用独立日志目录。")
+    folder_id = _migration_dir_id(folder.lstat())
+    if folder_id in snap.roots or any(folder_id in pair for pair in snap.parents):
+        raise ValueError("日志目录与迁移目录重合。")
+
+    def sign(body):
+        return hmac.new(key, body, hashlib.sha256).hexdigest().encode("ascii")
+
+    def publish(leaf, body):
+        _journal_publish(folder, fd, leaf, sign(body) + b"\n" + body)
+
+    def read(leaf, limit):
+        with _journal_reader(folder, fd, leaf, limit) as (stream, _):
+            raw = stream.read(limit + 1)
+        tag, _, body = raw.partition(b"\n")
+        if len(raw) > limit or not hmac.compare_digest(tag, sign(body)):
+            raise ValueError("迁移日志认证失败。")
+        return body
+
+    with _migration_directory(folder, folder_id) as fd:
+        begin = ("VDJ1|" + task + "|begin\n" + json.dumps(snap, default=os.fspath,
+                 separators=(",", ":"))).encode("utf-8")
+        if len(begin) + 65 > 8 * 1024 * 1024:
+            raise ValueError("迁移快照过大。")
+        if action == "begin":
+            return publish(task + ".begin", begin)
+        if read(task + ".begin", len(begin) + 65) != begin:
+            raise ValueError("迁移快照不匹配。")
+        family = plan.families[group]
+        item = family.files[index]
+        stem = f"{task}.{group}.{index}"
+        intent = f"VDJ1|{stem}|intent|".encode() + sign(begin)
+        prefix = f"VDJ1|{stem}|stage|".encode() + sign(intent) + b"\n"
+        if action == "stage":
+            # Reserve this exact member before copying. A missing receipt is not permission to retry.
+            if stem + ".stage" in os.listdir(folder if fd is None else fd):
+                raise FileExistsError("已有暂存记录。")
+            publish(stem + ".intent", intent)
+            result = stage_migration_file(ticket, group, index)
+            payload = f"{result.path.name}|{result.device}:{result.inode}|{result.size}|{result.sha256}"
+            publish(stem + ".stage", prefix + payload.encode("ascii"))
+            return result
+        if read(stem + ".intent", 1024) != intent:
+            raise ValueError("迁移意图不匹配。")
+        record = read(stem + ".stage", 1024)
+        if not record.startswith(prefix):
+            raise ValueError("暂存记录不匹配。")
+        leaf = record[len(prefix):].split(b"|", 1)[0].decode("ascii")
+        if not re.fullmatch(r"\.vd-[0-9a-f]{32}\.part", leaf):
+            raise ValueError("无效的暂存名。")
+        src = (plan.source_root / item.source).parent
+        dst = (plan.target_root / item.target).parent
+        ids = snap.parents[group]
+        if _migration_dirs(plan.source_root, plan.target_root) != snap.roots or _migration_dirs(src, dst) != ids:
+            raise ValueError("迁移目录已变化。")
+        for member in family.files:
+            _check_migration_file((plan.source_root / member.source).lstat(), member)
+        with _migration_directory(dst, ids.target) as dest_fd:
+            with _journal_reader(dst, dest_fd, leaf, item.size) as (stream, info):
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                result = MigrationStage(dst / leaf, info.st_size, digest.hexdigest(), info.st_dev, info.st_ino)
+                payload = f"{leaf}|{result.device}:{result.inode}|{result.size}|{result.sha256}"
+                if info.st_size != item.size or record != prefix + payload.encode("ascii"):
+                    raise ValueError("暂存身份或内容不匹配。")
+                return result
+
+
 def _preview_download_migration(plan: MigrationPlan) -> None:
     print(f"{plan.source_root} → {plan.target_root}")
     total = sum(f.size for family in plan.families for f in family.files)
