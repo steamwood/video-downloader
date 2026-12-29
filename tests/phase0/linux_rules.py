@@ -148,7 +148,7 @@ def isolate(folder):
 def load_tests(loader, tests, pattern):
     if os.name != "nt":
         return tests  # Native Linux replay runs the entire existing suite separately.
-    sys.path.insert(0, str(HERE.parent))
+    sys.path.insert(0, str(ROOT / "tests"))
     names = ["test_boundaries.Boundaries.test_" + case for case in (
         "sites", "folder", "external_file_survives", "noninteractive_cleanup", "guest_preserves_login",
         "stale_subtitle", "ranges", "configuration", "record_with_separator", "disabled_updates",

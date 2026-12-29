@@ -60,7 +60,7 @@ def replay(args, work, evidence):
         windows(args, work, src, env, evidence, run)
     elif sys.platform == "linux":
         # Separate interpreter to keep source constants and PATH hermetic.
-        run(python + ["-m", "unittest", "discover", "-s", ROOT / "tests", "-p", "test_*.py", "-v"], 600)
+        run(python + ["-m", "unittest", "discover", "-s", src / "tests", "-p", "test_*.py", "-v"], 600)
     else:
         raise RuntimeError("Windows or Linux required")
     print("PASS selected checks, not release approval")

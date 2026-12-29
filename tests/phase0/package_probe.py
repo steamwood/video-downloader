@@ -33,7 +33,11 @@ def check(condition, reason):
 
 def snapshot(ref, dest):
     commit = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
-    names = WIN + EXT + LINUX
+    # Keep historical migration expectations paired with their product revision.
+    # These tests are outside the ZIP and deb payload lists.
+    names = WIN + EXT + LINUX + ["tests/" + name for name in (
+        "test_linux_titles_proxy_migrate.py", "test_linux_ytdlp.py", "test_media.py",
+        "test_package.py", "test_hosts.py", "test_boundaries.py")]
     data = git("archive", "--format=zip", commit, "--", *names)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         check({n for n in archive.namelist() if not n.endswith("/")} == set(names), "update payload list")

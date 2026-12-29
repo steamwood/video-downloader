@@ -87,36 +87,21 @@ class LinuxTitleProxyMigrateTests(unittest.TestCase):
         self.assertFalse(app.is_youtube_radio_mix_url("https://www.youtube.com/watch?v=-zHVW7Zy_vg&list=PLabcdef12345"))
         self.assertFalse(app.is_youtube_radio_mix_url("https://www.bilibili.com/video/BV1khCRzQE3E/"))
 
-    def test_change_download_dir_migrates_cjk_files_handles_conflict_and_nested_target(self):
+    def test_change_download_dir_does_not_migrate_without_consent(self):
         bili = self.dl_old / "Bilibili"
-        bili.mkdir(parents=True)
-        vid = bili / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4"
-        vid.write_bytes(b"video-data-1")
-        lnk = bili / "挑战和夜师傅深情对视 [BV1khCRzQE3E].desktop"
-        lnk.write_text("[Desktop Entry]\nURL=https://www.bilibili.com/video/BV1khCRzQE3E/\n", encoding="utf-8")
-
-        # Pre-create a conflicting file in destination to verify zero-overwrite!
-        dst_bili = self.dl_new / "Bilibili"
-        dst_bili.mkdir(parents=True)
-        existing = dst_bili / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4"
-        existing.write_bytes(b"existing-keep")
-
-        ok = app.change_download_dir(self.state, str(self.dl_new), interactive=False)
-        self.assertTrue(ok)
-        self.assertEqual(Path(self.state["DownloadDir"]).resolve(), self.dl_new.resolve())
-        self.assertEqual(existing.read_bytes(), b"existing-keep")
-        migrated_renamed = dst_bili / "挑战和夜师傅深情对视 [BV1khCRzQE3E] (migrated_1).mp4"
-        self.assertTrue(migrated_renamed.is_file())
-        self.assertEqual(migrated_renamed.read_bytes(), b"video-data-1")
-        self.assertTrue((dst_bili / "挑战和夜师傅深情对视 [BV1khCRzQE3E].desktop").is_file())
-        self.assertFalse(bili.exists())
-
-        # Nested move: move dl_new -> dl_new/sub without recursion or data loss!
-        nested = self.dl_new / "nested_sub"
-        ok2 = app.change_download_dir(self.state, str(nested), interactive=False)
-        self.assertTrue(ok2)
-        self.assertTrue((nested / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4").is_file())
-        self.assertTrue((nested / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E] (migrated_1).mp4").is_file())
+        bili.mkdir()
+        media = bili / "中文标题 [BV1khCRzQE3E].mp4"
+        media.write_bytes(b"source")
+        app.write_url_shortcut_for_media(str(media), "https://www.bilibili.com/video/BV1khCRzQE3E/", self.state)
+        existing = self.dl_new / "Bilibili" / media.name
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"existing")
+        self.assertTrue(app.change_download_dir(self.state, str(self.dl_new), interactive=False))
+        self.assertEqual(Path(self.state["DownloadDir"]), self.dl_new)
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertEqual(media.read_bytes(), b"source")
+        self.assertTrue(media.with_suffix(".desktop").is_file())
+        self.assertEqual(list(existing.parent.iterdir()), [existing])
 
     def test_protected_dir_does_not_bulk_move(self):
         self.state["DownloadDir"] = str(self.cfg_dir)

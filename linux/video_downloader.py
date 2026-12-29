@@ -15,7 +15,6 @@ Feature parity with Windows v1.5.0:
 
 import argparse
 import datetime
-import errno
 import fcntl
 import json
 import os
@@ -452,189 +451,61 @@ def is_youtube_radio_mix_url(url: str) -> bool:
     return bool(re.search(r"youtube\.com/watch\?(?:[^#]*&)?v=[A-Za-z0-9_-]+", url, re.I) and re.search(r"[?&]list=RD", url, re.I))
 
 
+def _is_download_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _checked_download_path(path: Path) -> Path:
+    if ".." in path.parts or str(path).startswith(("//", "\\\\")) or any(ord(c) < 32 for c in str(path)):
+        raise ValueError("请使用完整目录名。")
+    path = path.expanduser().absolute()
+    if path == path.parent:
+        raise ValueError("请选择根目录中的子文件夹。")
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            break
+        if _is_download_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("请选择实际文件夹，不能使用文件或链接。")
+    return path
+
+
 def _is_protected_migrate_dir(path: Path) -> bool:
-    try:
-        resolved = path.resolve()
-    except OSError:
+    if path in (Path.home(), Path("/tmp"), Path("/home"), Path("/root"), Path("/opt"), Path(__file__).parent):
         return True
-    protected = {
-        Path("/"),
-        Path.home().resolve(),
-        CONFIG_DIR.resolve(),
-        DATA_DIR.resolve(),
-        BIN_DIR.resolve(),
-        Path("/usr"),
-        Path("/etc"),
-        Path("/tmp"),
-        Path("/var"),
-    }
-    return resolved in protected
-
-
-def _unique_dest_path(dest: Path) -> Tuple[Path, bool]:
-    if not dest.exists():
-        return dest, False
-    stem = dest.stem
-    suffix = dest.suffix
-    parent = dest.parent
-    for idx in range(1, 10000):
-        cand = parent / f"{stem} (migrated_{idx}){suffix}"
-        if not cand.exists():
-            return cand, True
-    raise OSError(f"无法为冲突文件生成新名称: {dest}")
-
-
-def _move_file_safe(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.replace(src, dst)
-        return
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-    # Cross-filesystem safe move: copy to same-dir temp -> verify size -> atomic replace -> unlink source
-    expected_size = src.stat().st_size
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".vd_mig_", delete=False) as tf:
-            tmp_path = Path(tf.name)
-        shutil.copy2(src, tmp_path)
-        if tmp_path.stat().st_size != expected_size:
-            raise OSError("跨分区复制后文件大小不一致")
-        os.replace(tmp_path, dst)
-        tmp_path = None
-        src.unlink()
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
-
-def scan_migratable_files(old_dir: Path, new_dir: Path) -> Tuple[List[Tuple[Path, Path]], int]:
-    """Collect (src_file, relative_path) pairs under old_dir, safely skipping new_dir if nested."""
-    old_res = old_dir.resolve()
-    new_res = new_dir.resolve()
-    items: List[Tuple[Path, Path]] = []
-    total_bytes = 0
-    for root, dirs, files in os.walk(old_res, topdown=True, followlinks=False):
-        root_p = Path(root)
-        # Never walk into new_dir when new_dir is nested inside old_dir
-        kept_dirs = []
-        for d in dirs:
-            dp = root_p / d
-            if dp.is_symlink():
-                continue
-            try:
-                if dp.resolve() == new_res:
-                    continue
-            except OSError:
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
-        for fn in files:
-            fp = root_p / fn
-            if fp.is_symlink():
-                continue
-            try:
-                st = fp.stat()
-            except OSError:
-                continue
-            items.append((fp, fp.relative_to(old_res)))
-            total_bytes += st.st_size
-    return items, total_bytes
-
-
-def migrate_downloaded_files(old_dir: Path, new_dir: Path) -> Dict[str, int]:
-    """Recursively move files from old_dir to new_dir without overwriting existing targets."""
-    new_dir.mkdir(parents=True, exist_ok=True)
-    old_res = old_dir.resolve()
-    new_res = new_dir.resolve()
-    items, _ = scan_migratable_files(old_res, new_res)
-    moved = 0
-    renamed = 0
-    failed = 0
-    for src, rel in items:
-        try:
-            dst, was_renamed = _unique_dest_path(new_res / rel)
-            _move_file_safe(src, dst)
-            moved += 1
-            if was_renamed:
-                renamed += 1
-        except OSError as exc:
-            failed += 1
-            cprint(f"  [跳过] 无法移动 {rel}: {exc}", C.YELLOW)
-    # Remove only newly emptied subdirectories under old_dir (never remove new_dir or non-empty dirs)
-    for root, dirs, files in os.walk(old_res, topdown=False, followlinks=False):
-        rp = Path(root)
-        if rp == old_res or rp == new_res:
-            continue
-        try:
-            if new_res.is_relative_to(rp):
-                continue
-        except AttributeError:
-            if str(new_res).startswith(str(rp) + os.sep):
-                continue
-        try:
-            if not any(rp.iterdir()):
-                rp.rmdir()
-        except OSError:
-            pass
-    return {"moved": moved, "renamed": renamed, "failed": failed}
+    for protected in (CONFIG_DIR, DATA_DIR, BIN_DIR, RUNTIME_DIR, Path("/usr"), Path("/etc"),
+                      Path("/var"), Path("/dev"), Path("/proc"), Path("/sys"), Path("/boot"), Path("/run")):
+        if protected == path or protected in path.parents:
+            return True
+    return False
 
 
 def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bool = True) -> bool:
-    nd = (new_dir_raw or "").strip().strip("'\"")
+    nd = new_dir_raw.strip().strip('"').strip("'")
     if not nd:
         return False
-    old_dir = Path(state.get("DownloadDir") or default_download_dir()).expanduser()
-    new_dir = Path(nd).expanduser()
     try:
-        old_res = old_dir.resolve()
-        new_res = new_dir.resolve()
-    except OSError as exc:
-        cprint(f"[失败] 下载目录路径无效: {exc}", C.RED)
-        return False
-    if old_res == new_res:
-        cprint("[提示] 新目录与当前下载目录相同，无需更改。", C.YELLOW)
-        return False
-
-    try:
+        new_dir = _checked_download_path(Path(nd))
+        old_dir = Path(state.get("DownloadDir") or default_download_dir()).expanduser().absolute()
+        if (new_dir == old_dir or _is_protected_migrate_dir(new_dir)
+                or (new_dir.exists() and old_dir.is_dir() and new_dir.samefile(old_dir))):
+            cprint("请选择其他下载文件夹。", C.YELLOW)
+            return False
+        if interactive:
+            answer = input("[1] 只改保存位置（默认）  [0] 取消：").strip()
+            if answer not in ("", "1"):
+                return False
         new_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        cprint(f"[失败] 无法创建目标目录 {new_dir}: {exc}", C.RED)
+        save_state(dict(state, DownloadDir=str(new_dir)))
+        state["DownloadDir"] = str(new_dir)
+        cprint(f"已改为 {new_dir}，原文件留在原处。", C.GREEN)
+        return True
+    except (EOFError, KeyboardInterrupt):
         return False
-
-    state["DownloadDir"] = str(new_dir)
-    save_state(state)
-    cprint(f"[完成] 已更新下载目录为: {new_dir}", C.GREEN)
-
-    if not old_dir.is_dir():
-        return True
-    if _is_protected_migrate_dir(old_dir):
-        cprint(f"[安全提示] 原目录 {old_dir} 属于系统/主目录/配置目录，已跳过自动批量迁移文件。", C.YELLOW)
-        return True
-
-    items, total_bytes = scan_migratable_files(old_dir, new_dir)
-    if not items:
-        return True
-
-    do_move = True
-    if interactive:
-        do_move = read_yes_no(
-            f"检测到原目录 ({old_dir}) 中已有 {len(items)} 个文件（共 {format_size(total_bytes)}），是否同步移动到新目录？",
-            default_yes=True,
-        )
-    if not do_move:
-        cprint("已保留原目录文件不移动。", C.GRAY)
-        return True
-
-    cprint(f"正在同步移动 {len(items)} 个文件到 {new_dir}（自动合并平台子目录、绝不覆盖同名文件）...", C.CYAN)
-    res = migrate_downloaded_files(old_dir, new_dir)
-    note = f"（其中 {res['renamed']} 个重名已自动加后缀防覆盖）" if res["renamed"] else ""
-    if res["failed"] == 0:
-        cprint(f"[迁移完成] 已成功移动 {res['moved']} 个文件{note}！", C.GREEN)
-    else:
-        cprint(f"[部分完成] 已移动 {res['moved']} 个文件{note}，{res['failed']} 个失败（未移动文件仍安全保留在原目录）。", C.YELLOW)
-    return True
+    except (OSError, ValueError, RuntimeError) as exc:
+        cprint(f"未更改下载目录：{exc}", C.YELLOW)
+        return False
 
 
 def get_clipboard_text() -> str:

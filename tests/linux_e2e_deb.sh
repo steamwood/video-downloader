@@ -85,7 +85,7 @@ sim = vd.inspect_apt_ytdlp_removal()
 print("apt-get -s remove (no rdeps):", sim["reason"], sim["removed"])
 assert sim["can_remove"] is True and sim["removed"] == ["yt-dlp"]
 
-# 4g) Verify legacy --restrict-filenames auto-migration + download dir migration with CJK files!
+# 4g) Legacy config upgrade and non-interactive path-only change with a CJK file.
 vd.LOCAL_CONF.write_text("-o \"%(title)s [%(id)s].%(ext)s\"\n--restrict-filenames\n", encoding="utf-8")
 vd.load_state()
 migrated_conf = vd.LOCAL_CONF.read_text(encoding="utf-8")
@@ -97,8 +97,9 @@ new_dl = vd.Path.home() / "new_vd_dl"
 (old_dl / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4").write_bytes(b"cjk-video")
 state["DownloadDir"] = str(old_dl)
 assert vd.change_download_dir(state, str(new_dl), interactive=False) is True
-assert (new_dl / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4").read_bytes() == b"cjk-video"
-assert not (old_dl / "Bilibili").exists()
+assert vd.Path(state["DownloadDir"]) == new_dl and new_dl.is_dir()
+assert (old_dl / "Bilibili" / "挑战和夜师傅深情对视 [BV1khCRzQE3E].mp4").read_bytes() == b"cjk-video"
+assert not (new_dl / "Bilibili").exists()
 PY
 
 # Verify CLI entrypoints actually report and invoke the NEW managed binary!
