@@ -19,7 +19,9 @@ function Invoke-Fixture($row) {
     $newDir = Join-Path $BaseDir $row.target
     $answers = [Collections.Generic.Queue[string]]::new()
     if ($row.action -eq 'plan') {
-        $plan = New-DownloadMigrationPlan $state.DownloadDir $newDir
+        if ($null -ne $row.selected) {
+            $plan = New-DownloadMigrationPlan $state.DownloadDir $newDir -SelectedMedia $row.selected
+        } else { $plan = New-DownloadMigrationPlan $state.DownloadDir $newDir }
         [IO.File]::WriteAllText((Join-Path $DefaultDownloadDir 'late.bin'),'late')
         $pairs = foreach ($family in $plan.Families) {
             foreach ($item in $family.Files) {

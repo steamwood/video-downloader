@@ -26,6 +26,17 @@ def smoke(work, tools):
     url = "https://youtu.be/ExAmple1234"
     media = old / "标题 [ExAmple1234].mp4"
     media.write_bytes(b"synthetic")
+    series = old / "Bilibili" / "合集2025~2026"
+    series.mkdir(parents=True)
+    episode = series / "P02 [BV1khCRzQE3E_p2] [双语字幕].mp4"
+    episode_url = "https://www.bilibili.com/video/BV1khCRzQE3E?p=2"
+    episode.write_bytes(b"episode")
+    episode.with_suffix(".jpn.srt").write_bytes(b"sub")
+    episode.with_suffix(".danmaku.xml").write_bytes(b"danmaku")
+    legacy = series / "旧片 [av123].mp4"
+    legacy.write_bytes(b"legacy")
+    legacy.with_suffix(".eng.vtt").write_bytes(b"en")
+    (series / "unselected.mp4").write_bytes(b"other")
     if tools:
         from windows_entry import call
         env = isolated_env(work, src)
@@ -40,17 +51,22 @@ def smoke(work, tools):
             shutil.copyfile(tools / name, src / name)
         (src / "yt-dlp.conf").write_bytes(b"--ignore-config\n--no-cache-dir\n")
         media.with_suffix(".url").write_bytes(f"[InternetShortcut]\r\nURL={url}\r\n".encode())
+        episode.with_suffix(".url").write_bytes(f"[InternetShortcut]\r\nURL={episode_url}\r\n".encode())
         config = src / "launcher.json"
     else:
         linux_rules.isolate(work)
         app = linux_rules.app
         app.CONFIG_DIR.mkdir(parents=True)
         app.write_url_shortcut_for_media(str(media), url, cfg)
+        app.write_url_shortcut_for_media(str(episode), episode_url, cfg)
         config = app.STATE_FILE
     config.write_text(json.dumps(cfg), encoding="utf8")
-    before = {f.name: f.read_bytes() for f in old.iterdir()}
+    def inventory():
+        return {f.relative_to(old): f.read_bytes() if f.is_file() else None for f in old.rglob("*")}
+    before = inventory()
     # Preview, cancel, then accept the path-only default. No installer or network.
-    inputs = ["s", "4", str(work / "preview"), "2", "", "0", "d", str(work / "cancel"),
+    inputs = ["s", "4", str(work / "preview"), "2", "", "0",
+              "d", str(work / "manual"), "3", str(legacy), "", "d", str(work / "cancel"),
               "0", "d", str(work / "selected"), "", "q"]
     if tools:
         out = call([system / "cmd.exe", "/d", "/c", "启动下载器.bat"], src, env,
@@ -68,17 +84,34 @@ def smoke(work, tools):
             if app.main() != 0:
                 raise AssertionError("main failed")
         output = text.getvalue()
-    if "可迁移 1 组" not in output or media.name not in output or output.count("已改为 ") != 1:
+    if "可迁移 2 组" not in output or "可迁移 1 组" not in output or output.count("已改为 ") != 1:
         raise AssertionError("missing preview or unexpected changes")
-    if (work / "preview").exists() or (work / "cancel").exists():
+    def members(count):
+        # BAT echoes redirected input. Only the mapping lines belong to this preview.
+        pairs = []
+        for line in output.split(f"可迁移 {count} 组", 1)[1].splitlines()[1:]:
+            if not line.startswith("  ") or " → " not in line:
+                break
+            source, target = line.strip().split(" → ")
+            if source != target:
+                raise AssertionError("unexpected rename")
+            pairs.append(old / source)
+        return sorted(pairs)
+    ext = ".url" if tools else ".desktop"
+    if members(2) != sorted([media, media.with_suffix(ext), episode, episode.with_suffix(ext),
+                             episode.with_suffix(".jpn.srt"), episode.with_suffix(".danmaku.xml")]):
+        raise AssertionError(f"unexpected automatic preview: {members(2)}")
+    if members(1) != sorted([legacy, legacy.with_suffix(".eng.vtt")]):
+        raise AssertionError(f"unexpected manual preview: {members(1)}")
+    if any((work / name).exists() for name in ("preview", "manual", "cancel")):
         raise AssertionError("unexpected destination")
     after = json.loads(config.read_text(encoding="utf-8-sig"))
     if Path(after["DownloadDir"]) != work / "selected" or any((work / "selected").iterdir()):
         raise AssertionError("default path or destination contents changed")
-    if {f.name: f.read_bytes() for f in old.iterdir()} != before:
+    if inventory() != before:
         raise AssertionError("source changed")
     print("PASS", "Windows BAT" if tools else "Python main (mocked dependencies/input)",
-          "S/4 preview, D cancel, D path-only default, original pair intact")
+          "S/4 preview, D manual preview, cancel, path-only default, source intact")
 
 
 if __name__ == "__main__":

@@ -94,6 +94,28 @@ def run(engine):
             for file in (sibling / "old" / "season~10").iterdir():
                 check.write(sibling / "old" / bad / file.name, file.read_text(encoding="utf8"))
         check.write(sibling / "new" / blocked, "a file, not a directory")
+        for pick in ("take", "absolute", "forged", "partial", "two-media", "outside", "wildcard", "empty"):
+            name = str(len(rows))
+            base = home / name
+            old = base / "old"
+            src = old / "folder" / "custom.mp4"
+            check.write(src)
+            check.write(src.with_suffix(".eng.srt"))
+            check.write(src.with_name("not-selected.mp4"))
+            check.write(base / "launcher.json", json.dumps(dict(DownloadDir=str(old), AutoUpdate=False)))
+            if pick == "forged":
+                check.write(src.with_suffix(ext), "URL=file:///bad")
+            if pick == "partial":
+                check.write(src.with_suffix(".mp4.part"))
+            if pick == "two-media":
+                check.write(src.with_suffix(".mkv"))
+            if pick == "outside":
+                check.write(base / "custom.mp4")
+            selected = {"absolute": str(src), "outside": "../custom.mp4", "wildcard": "folder/*.mp4",
+                        "empty": ""}.get(pick, str(src.relative_to(old)))
+            rows.append(dict(name=name, action="plan", target="new", selected=selected))
+            expected[name] = ({str(p.relative_to(old)): str(p.relative_to(old)) for p in (src, src.with_suffix(".eng.srt"))}
+                              if pick in ("take", "absolute") else {})
         before = {r["name"]: check.snapshot(home / r["name"]) for r in rows}
         if windows:
             check.write(home / "cases.json", json.dumps(rows))

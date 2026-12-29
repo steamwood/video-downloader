@@ -605,26 +605,38 @@ def _migration_xml(path: Path) -> bool:
         return False
 
 
-def _migration_candidates(folder: Path, names: List[str]):
+def _migration_candidates(folder: Path, names: List[str], selected: Optional[str] = None):
+    if selected is not None:
+        if selected not in names or not _MEDIA_PART.fullmatch(Path(selected).suffix):
+            return
+        chosen = Path(selected).stem
     groups: Dict[str, list] = {}
     for name in names:
-        m = _MIGRATION_NAME.fullmatch(name)
-        if not m:
-            continue
-        suffix = m[2]
-        if suffix.lower().endswith(".xml") and not re.search(r" \[(?:BV[A-Za-z0-9]+|(?:av|ss|ep)[0-9]+)(?:_p[0-9]+)?(?:-|\])", m[1]):
+        if selected is None:
+            m = _MIGRATION_NAME.fullmatch(name)
+            if not m:
+                continue
+            base, suffix = m.groups()
+        else:
+            # Compare enumerated names only. Never open an arbitrary user-supplied path.
+            if not name.casefold().startswith(chosen.casefold() + "."):
+                continue
+            suffix = name[len(chosen):]
+            base = re.sub(r" \(migrated_[1-9][0-9]*\)$", "", chosen)
+        if suffix.lower().endswith(".xml") and not re.search(r" \[(?:BV[A-Za-z0-9]+|(?:av|ss|ep)[0-9]+)(?:_p[0-9]+)?(?:-|\])", base):
             continue
         if not (_MEDIA_PART.fullmatch(suffix) or _SUB_PART.fullmatch(suffix)
                 or suffix.lower() in (".desktop", ".url") or suffix.lower().endswith((".part", ".aria2", ".ytdl"))):
             continue
         stem = name[:-len(suffix)]
-        groups.setdefault(_migration_key(stem), []).append((stem, m[1], suffix))
+        groups.setdefault(_migration_key(stem), []).append((stem, base, suffix))
     for key in sorted(groups):
         members = groups[key]
         stem, base, _ = members[0]
         suffixes = [m[2] for m in members]
         if (len({m[0] for m in members}) != 1 or len(set(map(_migration_key, suffixes))) != len(members)
-                or sum(bool(_MEDIA_PART.fullmatch(s)) for s in suffixes) != 1 or ".desktop" not in suffixes
+                or sum(bool(_MEDIA_PART.fullmatch(s)) for s in suffixes) != 1
+                or (".desktop" in suffixes) != (selected is None)
                 or any(s != ".desktop" and not _MEDIA_PART.fullmatch(s) and not _SUB_PART.fullmatch(s) for s in suffixes)):
             continue
         files = []
@@ -638,16 +650,23 @@ def _migration_candidates(folder: Path, names: List[str]):
                 break
             files.append((path, suffix, info))
         else:
-            if _migration_link_matches(folder / (stem + ".desktop"), stem, base):
+            if selected is not None or _migration_link_matches(folder / (stem + ".desktop"), stem, base):
                 yield stem, base, [f for f in files if f[1].lower() != ".xml" or _migration_xml(f[0])]
 
 
-def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
+def plan_download_migration(old_dir: Path, new_dir: Path, *, selected_media: Optional[str] = None) -> MigrationPlan:
     '''S3: one read-only inventory. S4 must consume this exact plan, never scan to extend it.'''
     old, new = _checked_download_path(old_dir), _checked_download_path(new_dir)
     if (not old.is_dir() or old == new or new in old.parents or (new.exists() and old.samefile(new))
             or _is_protected_migrate_dir(old) or _is_protected_migrate_dir(new)):
         raise ValueError("无法预览，请检查原目录和目标目录。")
+    selected = None
+    if selected_media is not None:
+        path = Path(selected_media)
+        selected = old / path
+        if (not path.name or path.name.startswith(".") or ".." in path.parts or old not in selected.parents
+                or any(c in path.name for c in "*?") or not _MEDIA_PART.fullmatch(path.suffix)):
+            return MigrationPlan(old, new, (), 0)
     families: List[MigrationFamily] = []
     pending = [old]
     skipped = 0
@@ -673,6 +692,8 @@ def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
             continue
         names = []
         for entry in entries:
+            if selected is not None and folder != selected.parent and entry not in selected.parents:
+                continue
             try:
                 info = entry.lstat()
             except OSError:
@@ -688,11 +709,14 @@ def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
                         or entry.is_mount() or any(ord(c) < 32 for c in entry.name)):
                     skipped += 1
                     continue
-                pending.append(entry)
+                if selected is None or entry in selected.parents:
+                    pending.append(entry)
             else:
                 names.append(entry.name)
         skipped += len(names)
-        for stem, base, members in _migration_candidates(folder, names):
+        if selected is not None and folder != selected.parent:
+            continue
+        for stem, base, members in _migration_candidates(folder, names, selected.name if selected else None):
             if any(ord(c) < 32 for c in stem):
                 continue
             for idx in range(10000):
@@ -1102,9 +1126,14 @@ def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bo
             cprint("请选择其他下载文件夹。", C.YELLOW)
             return False
         if interactive:
-            answer = input("[1] 只改保存位置（默认）  [2] 预览迁移清单  [0] 取消：").strip()
-            if answer == "2":
-                _preview_download_migration(plan_download_migration(old_dir, new_dir))
+            answer = input("[1] 只改保存位置（默认）  [2] 预览迁移清单  [3] 预览无原链文件  [0] 取消：").strip()
+            if answer in ("2", "3"):
+                selected = None
+                if answer == "3":
+                    selected = input("粘贴原目录里的视频或音频路径（回车取消）：").strip().strip('"')
+                    if not selected:
+                        return False
+                _preview_download_migration(plan_download_migration(old_dir, new_dir, selected_media=selected))
                 return False
             if answer not in ("", "1"):
                 return False

@@ -6111,13 +6111,24 @@ function Test-MigrationShortcut([IO.FileInfo]$link, [string]$outputBase) {
     return $false
 }
 
-function Get-MigrationCandidates([IO.FileInfo[]]$files) {
+function Get-MigrationCandidates([IO.FileInfo[]]$files, [string]$selected) {
     $media = '^\.(mp4|mkv|webm|mov|flv|m4v|mp3|m4a|aac|flac|opus|ogg|wav)$'
     $sub = '^(?:(?:\.[a-z]{2,3}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)|\.(?:danmaku\.)?xml)$'
     $groups = @{}
+    if ($selected) {
+        if ([IO.Path]::GetExtension($selected) -notmatch $media -or
+            !($files | Where-Object { $_.Name.Equals($selected,[StringComparison]::OrdinalIgnoreCase) })) { return }
+        $chosen = [IO.Path]::GetFileNameWithoutExtension($selected)
+    }
     foreach ($file in $files) {
-        if ($file.Name -cnotmatch '^(.+ \[[A-Za-z0-9_+.-]+\](?: \[(?:字幕|双语字幕)\])?)(?: \(migrated_[1-9][0-9]*\))?(\..+)$') { continue }
-        $base = $Matches[1]; $suffix = $Matches[2]
+        if ($selected) {
+            if (!$file.Name.StartsWith("$chosen.",[StringComparison]::OrdinalIgnoreCase)) { continue }
+            $suffix = $file.Name.Substring($chosen.Length)
+            $base = $file.Name.Substring(0,$chosen.Length) -creplace ' \(migrated_[1-9][0-9]*\)$',''
+        } else {
+            if ($file.Name -cnotmatch '^(.+ \[[A-Za-z0-9_+.-]+\](?: \[(?:字幕|双语字幕)\])?)(?: \(migrated_[1-9][0-9]*\))?(\..+)$') { continue }
+            $base = $Matches[1]; $suffix = $Matches[2]
+        }
         if ($suffix -match '\.xml$' -and $base -cnotmatch ' \[(?:BV[A-Za-z0-9]+|(?:av|ss|ep)[0-9]+)(?:_p[0-9]+)?(?:-|\])') { continue }
         if ($suffix -notmatch $media -and $suffix -notmatch $sub -and
             $suffix -notmatch '^(\.desktop|\.url)$|\.(part|aria2|ytdl)$') { continue }
@@ -6144,7 +6155,10 @@ function Get-MigrationCandidates([IO.FileInfo[]]$files) {
     [Array]::Sort($keys,[StringComparer]::Ordinal)
     foreach ($key in $keys) {
         $group = $groups[$key]
-        if (!$group.Valid -or $group.MediaCount -ne 1 -or !$group.Members.ContainsKey('.url') -or
+        if (!$group.Valid -or $group.MediaCount -ne 1) { continue }
+        if ($selected) {
+            if ($group.Members.ContainsKey('.url')) { continue }
+        } elseif (!$group.Members.ContainsKey('.url') -or
             !(Test-MigrationShortcut $group.Members['.url'] $group.Base)) { continue }
         if ($group.Members.ContainsKey('.xml')) {
             # Plain XML can be a personal document. Never parse external entities.
@@ -6164,7 +6178,7 @@ function Get-MigrationCandidates([IO.FileInfo[]]$files) {
     }
 }
 
-function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir) {
+function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir, [string]$SelectedMedia) {
     $ErrorActionPreference = 'Stop'
     $oldRoot = Get-CheckedDownloadPath $oldDir
     $newRoot = Get-CheckedDownloadPath $newDir
@@ -6173,7 +6187,21 @@ function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir) {
         (Test-IsProtectedMigrateDir $oldRoot) -or (Test-IsProtectedMigrateDir $newRoot)) {
         throw '无法预览，请检查原目录和目标目录。'
     }
+    $manual = $PSBoundParameters.ContainsKey('SelectedMedia')
+    $selected = ''
     $families = [Collections.Generic.List[object]]::new()
+    if ($manual) {
+        # Only compare against names found by the usual safe walk. Never open the input directly.
+        $pick = $SelectedMedia.Replace('/','\')
+        if ($pick.StartsWith("$oldRoot\",[StringComparison]::OrdinalIgnoreCase)) {
+            $pick = $pick.Substring($oldRoot.Length+1)
+        }
+        if (!$pick -or $pick -match '^\\|[:*?"<>|\x00-\x1F]|(^|\\)\.|\\$') {
+            return [PSCustomObject]@{SourceRoot=$oldRoot; TargetRoot=$newRoot; Families=$families.AsReadOnly(); Skipped=0}
+        }
+        $selected = [IO.Path]::GetFileName($pick)
+        $chosenParent = [IO.Path]::GetDirectoryName($pick)
+    }
     $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
     $pending.Push([IO.DirectoryInfo]::new($oldRoot))
     $skipped = 0
@@ -6203,13 +6231,18 @@ function New-DownloadMigrationPlan([string]$oldDir, [string]$newDir) {
             $skipped++; continue
         }
         foreach ($subdir in $subdirs) {
+            if ($manual) {
+                $child = [IO.Path]::Combine($rel,$subdir.Name)
+                if (!("$chosenParent\").StartsWith("$child\",[StringComparison]::OrdinalIgnoreCase)) { continue }
+            }
             if (($subdir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 $subdir.FullName -ieq $newRoot -or $subdir.Name.StartsWith('.') -or
                 (Test-IsProtectedMigrateDir $subdir.FullName)) { $skipped++; continue }
             $pending.Push($subdir)
         }
+        if ($manual -and !$rel.Equals($chosenParent,[StringComparison]::OrdinalIgnoreCase)) { continue }
         $skipped += $files.Count
-        foreach ($group in (Get-MigrationCandidates $files)) {
+        foreach ($group in (Get-MigrationCandidates $files $selected)) {
             $suffixes = [string[]]@($group.Members.Keys)
             [Array]::Sort($suffixes,[StringComparer]::Ordinal)
             for ($idx = 0; $idx -lt 10000; $idx++) {
@@ -6650,9 +6683,13 @@ function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$I
             return $false
         }
         if ($Interactive) {
-            $answer = Read-Host '[1] 只改保存位置（默认）  [2] 预览迁移清单  [0] 取消'
-            if ($null -ne $answer -and $answer.Trim() -eq '2') {
-                $plan = New-DownloadMigrationPlan $state.DownloadDir $newFull
+            $answer = Read-Host '[1] 只改保存位置（默认）  [2] 预览迁移清单  [3] 预览无原链文件  [0] 取消'
+            if ($null -ne $answer -and $answer.Trim() -in @('2','3')) {
+                if ($answer.Trim() -eq '3') {
+                    $pick = Read-Host '粘贴原目录里的视频或音频路径（回车取消）'
+                    if ([string]::IsNullOrWhiteSpace($pick)) { return $false }
+                    $plan = New-DownloadMigrationPlan $state.DownloadDir $newFull -SelectedMedia $pick.Trim().Trim('"')
+                } else { $plan = New-DownloadMigrationPlan $state.DownloadDir $newFull }
                 Show-DownloadMigrationPreview $plan
                 return $false
             }

@@ -150,7 +150,7 @@ def python_case(app, base, row):
     state = dict(app.default_state(), DownloadDir=str(base / "old"), AutoUpdate=False)
     old, new = base / "old", base / row["target"]
     if row["action"] == "plan":
-        plan = app.plan_download_migration(old, new)
+        plan = app.plan_download_migration(old, new, selected_media=row.get("selected"))
         write(old / "late.bin", "late")
         return {"families": len(plan.families),
                 "pairs": [dict(source=str(f.source), target=str(f.target), bytes=f.size)
