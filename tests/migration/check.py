@@ -1,5 +1,7 @@
 """One synthetic filesystem matrix for PS5/7 and Python. No network, downloads or real profiles."""
 import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -30,7 +32,7 @@ def snapshot(root):
             for p in root.rglob("*") if not p.is_symlink()}
 
 
-def fixtures(home, windows):
+def fixtures(home, windows, links):
     ext = ".url" if windows else ".desktop"
     parts = [".mp4", ext, ".zh-Hans.srt", ".en.vtt", ".ass"]
     rows = []
@@ -96,6 +98,44 @@ def fixtures(home, windows):
     old, new = add("multi", expected=2)
     family(old / "nested")
     family(old / "other")
+    add("protected-source", "reject")
+    add("protected-dest", "reject")
+    for name, url in (("youtube", "https://www.youtube.com/watch?list=PL1&v=ExAmple1234"),
+                      ("shorts", "https://youtube.com/shorts/ExAmple1234"),
+                      ("shortlink", "https://youtu.be/ExAmple1234"),
+                      ("spoof", "https://youtube.com.invalid/watch?v=ExAmple1234"),
+                      ("duplicate-v", "https://youtube.com/watch?v=ExAmple1234&v=other")):
+        old, new = add(name, expected=int(name in ("youtube", "shorts", "shortlink")))
+        family(old, "YouTube [ExAmple1234]", url)
+    old, new = add("too-long", expected=0)
+    long_stem = "x" * 220 + " [BV1khCRzQE3E]"
+    family(old, long_stem)
+    write(new / (long_stem + ".mp4"))
+    old, new = add("no-link", expected=0)
+    family(old)
+    (old / (STEM + ext)).unlink()
+    if links:
+        def redirect(path, target):
+            target.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(path))
+            else:
+                path.symlink_to(target, target_is_directory=True)
+        old, new = add("source-link", expected=0)
+        redirect(old / "alias", old.parent / "outside")
+        family(old.parent / "outside")
+        old, new = add("target-link", "reject")
+        redirect(new, old)
+        old, new = add("target-child-link", "reject")
+        family(old / "Bilibili")
+        redirect(new / "Bilibili", old.parent / "outside")
+        old, new = add("ancestor-link", "reject", "alias/new")
+        redirect(old.parent / "alias", old)
+        old, new = add("hardlink", expected=0)
+        family(old)
+        os.link(old / (STEM + ext), old.parent / "outside.link")
     return rows, parts
 
 
@@ -110,14 +150,18 @@ def python_case(app, base, row):
                 "pairs": [dict(source=str(f.source), target=str(f.target), bytes=f.size)
                           for family in plan.families for f in family.files]}
     if row["action"] == "reject":
+        if row["name"] == "protected-source":
+            old = base
         try:
-            app.plan_download_migration(old, new)
-        except (OSError, ValueError):
-            return {"rejected": True}
+            with patch.object(app, "CONFIG_DIR", new if row["name"] == "protected-dest" else base):
+                app.plan_download_migration(old, new)
+        except (OSError, ValueError) as exc:
+            return {"rejected": bool(str(exc))}
         return {"rejected": False}
-    with patch("builtins.input", side_effect=[row["answer"], ""]), patch.object(app, "cprint"):
+    output = io.StringIO()
+    with patch("builtins.input", side_effect=[row["answer"], ""]), patch.object(app, "cprint"), contextlib.redirect_stdout(output):
         changed = app.change_download_dir(state, str(new), interactive=row["action"] != "silent")
-    return {"changed": changed, "path": state["DownloadDir"]}
+    return {"changed": changed, "path": state["DownloadDir"], "output": output.getvalue()}
 
 
 def verify(base, row, parts, before, result):
@@ -131,6 +175,9 @@ def verify(base, row, parts, before, result):
     elif row["action"] != "plan":
         assert result["changed"] is changes, result
         assert Path(result["path"]) == (new if changes else old)
+        if name == "preview":
+            assert all(STEM + part in result["output"] for part in parts), "missing preview"
+            assert "personal.doc" not in result["output"]
     if changes:
         cfg = json.loads((base / "launcher.json").read_text(encoding="utf-8-sig"))
         assert Path(cfg["DownloadDir"]) == new and cfg["AutoUpdate"] is False
@@ -158,16 +205,18 @@ def verify(base, row, parts, before, result):
         if name == "reserve":
             expected = {stem + part: STEM + f" (migrated_{i})" + part
                         for stem, i in [(STEM, 1), (STEM + " (migrated_1)", 2)] for part in parts}
+        if name in ("youtube", "shorts", "shortlink"):
+            expected = {"YouTube [ExAmple1234]" + p: "YouTube [ExAmple1234]" + p for p in parts}
     actual = {str(Path(f["source"])): str(Path(f["target"])) for f in result["pairs"]}
     assert len(actual) == len(result["pairs"]) and actual == expected, actual
     for f in result["pairs"]:
         assert f["bytes"] == (old / f["source"]).stat().st_size
 
 
-def run(engine, scope):
+def run(engine, scope, links):
     with tempfile.TemporaryDirectory(prefix="vd-safety-") as tmp:
         home = Path(tmp).resolve()
-        rows, parts = fixtures(home, engine != "python")
+        rows, parts = fixtures(home, engine != "python", links)
         if scope == "settings":
             rows = [r for r in rows if r["action"] not in ("plan", "reject")]
         before = {r["name"]: (snapshot(home / r["name"] / "old"), snapshot(home / r["name"] / r["target"]),
@@ -202,5 +251,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("engine", choices=["powershell", "pwsh", "python"])
     parser.add_argument("--settings", action="store_true")
+    parser.add_argument("--links", action="store_true", help="include synthetic junction/symlink and hardlink cases")
     args = parser.parse_args()
-    sys.exit(run(args.engine, "settings" if args.settings else "all"))
+    sys.exit(run(args.engine, "settings" if args.settings else "all", args.links))

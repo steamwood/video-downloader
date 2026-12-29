@@ -29,14 +29,16 @@ function Invoke-Fixture($row) {
         return @{pairs=@($pairs); families=$plan.Families.Count}
     }
     if ($row.action -eq 'reject') {
+        if ($row.name -eq 'protected-source') { $state.DownloadDir = $BaseDir }
+        if ($row.name -eq 'protected-dest') { $BaseDir = $newDir }
         try { $null = New-DownloadMigrationPlan $state.DownloadDir $newDir }
         catch { return @{rejected=$true} }
         return @{rejected=$false}
     }
     if ($row.action -eq 'preview') { $answers.Enqueue('2'); $answers.Enqueue('') }
     elseif ($row.action -ne 'silent') { $answers.Enqueue([string]$row.answer) }
-    $changed = Set-DownloadDirectoryWithMigration $state $newDir ($row.action -ne 'silent') 6>$null
-    return @{changed=$changed; path=$state.DownloadDir}
+    $messages = @(Set-DownloadDirectoryWithMigration $state $newDir ($row.action -ne 'silent') 6>&1)
+    return @{changed=$messages[-1]; path=$state.DownloadDir; output=($messages -join ' ')}
 }
 $rows = Get-Content (Join-Path $Sandbox cases.json) -Encoding UTF8 -Raw | ConvertFrom-Json
 $result = @{}

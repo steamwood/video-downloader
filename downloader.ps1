@@ -6086,7 +6086,8 @@ function Get-MigrationCandidates([IO.FileInfo[]]$files) {
         }
         $group = $groups[$key]
         if ($group.Stem -cne $stem -or $group.Members.ContainsKey($suffix) -or
-            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$file.Length) {
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$file.Length -or
+            (Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop).LinkType) {
             $group.Valid = $false
         }
         if ($suffix -match $media) { $group.MediaCount++ }
