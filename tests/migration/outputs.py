@@ -17,7 +17,7 @@ YT = "https://youtu.be/ExAmple1234"
 # An exact host and item ID must be recoverable from the original link.
 VALID = [
     (f"[{BV}] [双语字幕]", BILI), ("[ExAmple1234] [字幕]", YT),
-    (f"[{BV}_p2]", BILI + "?p=2"), ("[av123_p3]", "https://www.bilibili.com/video/av123?p=3"),
+    (f"[{BV}]", BILI + "?p=2"), (f"[{BV}_p2]", BILI + "?p=2"), ("[av123_p3]", "https://www.bilibili.com/video/av123?p=3"),
     (f"[{BV}] [30080+30280]", BILI), (f"[{BV}-30080+30280] [字幕]", BILI),
     ("[VideoOnly] [ExAmple1234-137]", YT), ("[ExAmple1234] [VideoOnly]", YT),
     ("[ab-c_de-137+140]", "https://youtube.com/watch?v=ab-c_de"),
@@ -83,6 +83,7 @@ def run(engine):
             ignored=(".notes.xml", ".srt.bak"), conflict=True)
         add(f"[{BV}]", BILI, True, companions=(".xml",), conflict=True)
         add(f"[{BV}]", BILI, True, ignored=(".xml",))
+        add("[ExAmple1234]", YT, True, ignored=(".xml", ".danmaku.xml"))
         add(f"[{BV}] [字幕]", BILI, True, companions=(".ass",), conflict=True)
         add(f"[{BV}_p2]", BILI + "?p=2", False, ignored=(".mp4.part",))
         add(f"[{BV}]", BILI, True, folder="合集2025~2026")

@@ -504,16 +504,69 @@ class MigrationPlan(NamedTuple):
     skipped: int
 
 
-_MIGRATION_NAME = re.compile(r"^(.+ \[([A-Za-z0-9_-]+)\])(?: \(migrated_([1-9][0-9]*)\))?(\..+)$")
+_MIGRATION_NAME = re.compile(r"^(.+ \[[A-Za-z0-9_+.-]+\](?: \[(?:字幕|双语字幕)\])?)(?: \(migrated_[1-9][0-9]*\))?(\..+)$")
 _MEDIA_PART = re.compile(r"\.(mp4|mkv|webm|mov|flv|m4v|mp3|m4a|aac|flac|opus|ogg|wav)", re.I)
-_SUB_PART = re.compile(r"(?:\.[a-z]{2}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)", re.I)
+_SUB_PART = re.compile(r"(?:\.[a-z]{2,3}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)|\.(?:danmaku\.)?xml", re.I | re.ASCII)
 
 
 def _migration_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def _migration_link_matches(link: Path, stem: str, media_id: str) -> bool:
+# Only item routes that identify one media ID. Redirectors and arbitrary hosts need separate evidence.
+_MIGRATION_ROUTES = tuple(re.compile(r"(?:[a-z0-9-]+\.)*" + route) for route in (
+    r"(?:douyin\.com|iesdouyin\.com)/(?:share/)?(?:video|note)/([0-9]+)",
+    r"(?:x\.com|twitter\.com)/(?:[A-Za-z0-9_]+|i/web)/status/([0-9]+)(?:/video/[1-9][0-9]*)?",
+    r"tiktok\.com/@[A-Za-z0-9_.-]+/video/([0-9]+)",
+    r"vimeo\.com/(?:video/)?([0-9]+)",
+    r"nicovideo\.jp/watch/((?:sm|so|nm)?[0-9]+)",
+    r"twitch\.tv/videos/([0-9]+)",
+    r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)",
+    r"weibo\.com/[0-9]+/([A-Za-z0-9]+)",
+    r"xiaohongshu\.com/(?:explore|discovery/item)/([A-Za-z0-9]+)",
+    r"facebook\.com/[A-Za-z0-9_.-]+/videos/([0-9]+)",
+    r"acfun\.cn/v/(ac[0-9]+)",
+    r"iqiyi\.com/(v_[A-Za-z0-9]+)\.html",
+    r"v\.qq\.com/x/(?:cover/[A-Za-z0-9]+|page)/([A-Za-z0-9]+)\.html",
+))
+
+
+def _migration_link_id(url: str) -> str:
+    host = web_host(url)
+    if not host:
+        return ""
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if "%" in path or any(part in (".", "..") for part in path.split("/")):
+        return ""
+    params = parts.query.split("&")
+    if any("%" in p.partition("=")[0] for p in params) or ";" in parts.query:
+        return ""
+    if re.fullmatch(r"(?:[a-z0-9-]+\.)*bilibili\.com", host):
+        episode = re.fullmatch(r"/bangumi/play/((?:ep|ss)[0-9]+)", path)
+        if episode:
+            return episode[1]
+        video = re.fullmatch(r"/video/(BV[A-Za-z0-9]+|av[0-9]+)", path)
+        pages = [p for p in params if p.partition("=")[0] == "p"]
+        if not video or (pages and (len(pages) != 1 or not re.fullmatch(r"p=[1-9][0-9]*", pages[0]))):
+            return ""
+        return video[1] + ("_p" + pages[0][2:] if pages else "")
+    if detect_site(url) == "YouTube":
+        if host == "youtu.be" or host.endswith(".youtu.be"):
+            return path[1:] if path.startswith("/") else ""
+        if parts.path == "/watch":
+            ids = [p for p in params if p.partition("=")[0] == "v"]
+            return ids[0][2:] if len(ids) == 1 and ids[0].startswith("v=") else ""
+        short = re.fullmatch(r"/(?:shorts|live)/([A-Za-z0-9_-]+)", path)
+        return short[1] if short else ""
+    for route in _MIGRATION_ROUTES:
+        match = route.fullmatch(host + path)
+        if match:
+            return match[1]
+    return ""
+
+
+def _migration_link_matches(link: Path, stem: str, base: str) -> bool:
     # Only the bounded, non-executable Link form produced by write_url_shortcut_for_media.
     try:
         with link.open("rb") as handle:
@@ -524,24 +577,29 @@ def _migration_link_matches(link: Path, stem: str, media_id: str) -> bool:
         if lines[:4] != ["[Desktop Entry]", "Encoding=UTF-8", "Type=Link", "Name=" + stem] or lines[5] != "Icon=text-html":
             return False
         url = lines[4][4:]
-        host = web_host(url)
-        if not host:
+        media_id = _migration_link_id(url)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", media_id):
             return False
-        parts = urlsplit(url)
-        site = detect_site(url)
-        if site == "Bilibili":
-            return parts.path.rstrip("/") == "/video/" + media_id and bool(re.fullmatch(r"BV[A-Za-z0-9]+|av[0-9]+", media_id))
-        if site == "YouTube":
-            if host == "youtu.be" or host.endswith(".youtu.be"):
-                return parts.path.rstrip("/") == "/" + media_id
-            if parts.path == "/watch":
-                params = parts.query.split("&")
-                if any("%" in param.partition("=")[0] for param in params):
-                    return False
-                return [s for s in params if s.partition("=")[0] == "v"] == ["v=" + media_id]
-            return parts.path.rstrip("/") in ("/shorts/" + media_id, "/live/" + media_id)
-        return False  # Custom templates and unverified sites require a future ownership record.
+        # The Windows workbench joins id-format_id. Older names can use two brackets.
+        fmt = r"[0-9][A-Za-z0-9_-]*(?:\+[0-9][A-Za-z0-9_-]*)*"
+        identity = re.escape(media_id)
+        if "_p" in media_id and detect_site(url) == "Bilibili":
+            # Some downloads keep the plain BV/av ID even with an explicit page query.
+            video, page = media_id.split("_p")
+            identity = re.escape(video) + r"(?:_p" + page + r")?"
+        tail = r" \[" + identity + r"(?:(?:-|\] \[)" + fmt + r")?\](?: \[(?:字幕|双语字幕|VideoOnly)\])?\Z"
+        return re.search(tail, base) is not None
     except (OSError, ValueError):
+        return False
+
+
+def _migration_xml(path: Path) -> bool:
+    # A generic .xml may be personal. Check a bounded Bilibili header, never parse entities.
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(4096).decode("utf-8-sig", errors="replace")
+        return bool(re.match(r'\s*(?:<\?xml[^>]*>\s*)?<i>\s*(?:<chatserver>chat\.bilibili\.com</chatserver>|<d p=")', header))
+    except OSError:
         return False
 
 
@@ -551,16 +609,18 @@ def _migration_candidates(folder: Path, names: List[str]):
         m = _MIGRATION_NAME.fullmatch(name)
         if not m:
             continue
-        suffix = m[4]
+        suffix = m[2]
+        if suffix.lower().endswith(".xml") and not re.search(r" \[(?:BV[A-Za-z0-9]+|(?:av|ss|ep)[0-9]+)(?:_p[0-9]+)?(?:-|\])", m[1]):
+            continue
         if not (_MEDIA_PART.fullmatch(suffix) or _SUB_PART.fullmatch(suffix)
                 or suffix.lower() in (".desktop", ".url") or suffix.lower().endswith((".part", ".aria2", ".ytdl"))):
             continue
         stem = name[:-len(suffix)]
-        groups.setdefault(_migration_key(stem), []).append((stem, m[1], m[2], suffix))
+        groups.setdefault(_migration_key(stem), []).append((stem, m[1], suffix))
     for key in sorted(groups):
         members = groups[key]
-        stem, base, media_id, _ = members[0]
-        suffixes = [m[3] for m in members]
+        stem, base, _ = members[0]
+        suffixes = [m[2] for m in members]
         if (len({m[0] for m in members}) != 1 or len(set(map(_migration_key, suffixes))) != len(members)
                 or sum(bool(_MEDIA_PART.fullmatch(s)) for s in suffixes) != 1 or ".desktop" not in suffixes
                 or any(s != ".desktop" and not _MEDIA_PART.fullmatch(s) and not _SUB_PART.fullmatch(s) for s in suffixes)):
@@ -573,8 +633,8 @@ def _migration_candidates(folder: Path, names: List[str]):
                 break
             files.append((path, suffix, info))
         else:
-            if _migration_link_matches(folder / (stem + ".desktop"), stem, media_id):
-                yield stem, base, files
+            if _migration_link_matches(folder / (stem + ".desktop"), stem, base):
+                yield stem, base, [f for f in files if f[1].lower() != ".xml" or _migration_xml(f[0])]
 
 
 def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:

@@ -6035,7 +6035,7 @@ function Test-IsProtectedMigrateDir([string]$dirPath) {
     return $false
 }
 
-function Test-MigrationShortcut([IO.FileInfo]$link, [string]$mediaId) {
+function Test-MigrationShortcut([IO.FileInfo]$link, [string]$outputBase) {
     # Read only the small two-line .url written by this launcher. Never execute it.
     if ($link.Length -gt 16384) { return $false }
     try {
@@ -6051,39 +6051,76 @@ function Test-MigrationShortcut([IO.FileInfo]$link, [string]$mediaId) {
         if (!(Test-WebUrl $url)) { return $false }
         $uri = [Uri]$url
         $path = $uri.AbsolutePath.TrimEnd('/')
-        switch (Detect-Site $url) {
-            'Bilibili' {
-                return ($mediaId -cmatch '^(BV[A-Za-z0-9]+|av[0-9]+)$' -and $path -ceq "/video/$mediaId")
-            }
-            'YouTube' {
-                if ($uri.Host.TrimEnd('.') -match '(^|\.)youtu\.be$') { return $path -ceq "/$mediaId" }
-                if ($path -ceq '/watch') {
-                    $params = $uri.Query.TrimStart('?').Split('&')
-                    if (@($params | Where-Object { $_.Split('=')[0].Contains('%') }).Count) { return $false }
-                    $keys = @($params | Where-Object { $_ -cmatch '^v(=|$)' })
-                    return ($keys.Count -eq 1 -and $keys[0] -ceq "v=$mediaId")
+        $domain = $uri.Host.TrimEnd('.').ToLowerInvariant()
+        # Do not let Uri canonicalize a different path into a supported item route.
+        if ($url.Split([char[]]'?#')[0] -match '%|/\.\.?(/|$)' -or $uri.Query.Contains(';')) { return $false }
+        $params = ($uri.Query -replace '^\?','').Split('&')
+        if (@($params | Where-Object { $_.Split('=')[0].Contains('%') }).Count) { return $false }
+        $itemId = ''
+        $pagePattern = ''
+        if ($domain -cmatch '^(?:[a-z0-9-]+\.)*bilibili\.com$') {
+            if ($path -cmatch '^/bangumi/play/((?:ep|ss)[0-9]+)$') { $itemId = $Matches[1] }
+            elseif ($path -cmatch '^/video/(BV[A-Za-z0-9]+|av[0-9]+)$') {
+                $itemId = $Matches[1]
+                $pages = @($params | Where-Object { $_ -cmatch '^p(=|$)' })
+                if ($pages.Count) {
+                    if ($pages.Count -ne 1 -or $pages[0] -cnotmatch '^p=([1-9][0-9]*)$') { return $false }
+                    $pagePattern = '(?:_p' + $Matches[1] + ')?'
                 }
-                return ($path -ceq "/shorts/$mediaId" -or $path -ceq "/live/$mediaId")
+            }
+        } elseif ((Detect-Site $url) -eq 'YouTube') {
+            if ($domain -match '(^|\.)youtu\.be$') {
+                if ($path -cmatch '^/([A-Za-z0-9_-]+)$') { $itemId = $Matches[1] }
+            } elseif ($uri.AbsolutePath -ceq '/watch') {
+                $keys = @($params | Where-Object { $_ -cmatch '^v(=|$)' })
+                if ($keys.Count -eq 1 -and $keys[0] -cmatch '^v=([A-Za-z0-9_-]+)$') { $itemId = $Matches[1] }
+            } elseif ($path -cmatch '^/(?:shorts|live)/([A-Za-z0-9_-]+)$') { $itemId = $Matches[1] }
+        } else {
+            $routes = @(
+                '(?:douyin\.com|iesdouyin\.com)/(?:share/)?(?:video|note)/([0-9]+)'
+                '(?:x\.com|twitter\.com)/(?:[A-Za-z0-9_]+|i/web)/status/([0-9]+)(?:/video/[1-9][0-9]*)?'
+                'tiktok\.com/@[A-Za-z0-9_.-]+/video/([0-9]+)'
+                'vimeo\.com/(?:video/)?([0-9]+)'
+                'nicovideo\.jp/watch/((?:sm|so|nm)?[0-9]+)'
+                'twitch\.tv/videos/([0-9]+)'
+                'instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)'
+                'weibo\.com/[0-9]+/([A-Za-z0-9]+)'
+                'xiaohongshu\.com/(?:explore|discovery/item)/([A-Za-z0-9]+)'
+                'facebook\.com/[A-Za-z0-9_.-]+/videos/([0-9]+)'
+                'acfun\.cn/v/(ac[0-9]+)'
+                'iqiyi\.com/(v_[A-Za-z0-9]+)\.html'
+                'v\.qq\.com/x/(?:cover/[A-Za-z0-9]+|page)/([A-Za-z0-9]+)\.html'
+            )
+            foreach ($route in $routes) {
+                if ("$domain$path" -cmatch ('^(?:[a-z0-9-]+\.)*' + $route + '$')) {
+                    $itemId = $Matches[1]
+                    break
+                }
             }
         }
+        if (!$itemId) { return $false }
+        $fmt = '[0-9][A-Za-z0-9_-]*(?:\+[0-9][A-Za-z0-9_-]*)*'
+        $tail = ' \[' + [regex]::Escape($itemId) + $pagePattern + '(?:(?:-|\] \[)' + $fmt + ')?\](?: \[(?:字幕|双语字幕|VideoOnly)\])?\z'
+        return $outputBase -cmatch $tail
     } catch { return $false }
     return $false
 }
 
 function Get-MigrationCandidates([IO.FileInfo[]]$files) {
     $media = '^\.(mp4|mkv|webm|mov|flv|m4v|mp3|m4a|aac|flac|opus|ogg|wav)$'
-    $sub = '^(?:\.[a-z]{2}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)$'
+    $sub = '^(?:(?:\.[a-z]{2,3}(?:-[a-z0-9]{2,8})*)?\.(srt|ass|vtt)|\.(?:danmaku\.)?xml)$'
     $groups = @{}
     foreach ($file in $files) {
-        if ($file.Name -cnotmatch '^(.+ \[([A-Za-z0-9_-]+)\])(?: \(migrated_([1-9][0-9]*)\))?(\..+)$') { continue }
-        $base = $Matches[1]; $mediaId = $Matches[2]; $suffix = $Matches[4]
+        if ($file.Name -cnotmatch '^(.+ \[[A-Za-z0-9_+.-]+\](?: \[(?:字幕|双语字幕)\])?)(?: \(migrated_[1-9][0-9]*\))?(\..+)$') { continue }
+        $base = $Matches[1]; $suffix = $Matches[2]
+        if ($suffix -match '\.xml$' -and $base -cnotmatch ' \[(?:BV[A-Za-z0-9]+|(?:av|ss|ep)[0-9]+)(?:_p[0-9]+)?(?:-|\])') { continue }
         if ($suffix -notmatch $media -and $suffix -notmatch $sub -and
             $suffix -notmatch '^(\.desktop|\.url)$|\.(part|aria2|ytdl)$') { continue }
         $stem = $file.Name.Substring(0,$file.Name.Length - $suffix.Length)
         $key = $stem.Normalize().ToUpperInvariant()
         if (!$groups.ContainsKey($key)) {
             $groups[$key] = [PSCustomObject]@{
-                Stem=$stem; Base=$base; Id=$mediaId; MediaCount=0; Valid=$true; Members=@{}
+                Stem=$stem; Base=$base; MediaCount=0; Valid=$true; Members=@{}
             }
         }
         $group = $groups[$key]
@@ -6100,8 +6137,23 @@ function Get-MigrationCandidates([IO.FileInfo[]]$files) {
     [Array]::Sort($keys,[StringComparer]::Ordinal)
     foreach ($key in $keys) {
         $group = $groups[$key]
-        if ($group.Valid -and $group.MediaCount -eq 1 -and $group.Members.ContainsKey('.url') -and
-            (Test-MigrationShortcut $group.Members['.url'] $group.Id)) { $group }
+        if (!$group.Valid -or $group.MediaCount -ne 1 -or !$group.Members.ContainsKey('.url') -or
+            !(Test-MigrationShortcut $group.Members['.url'] $group.Base)) { continue }
+        if ($group.Members.ContainsKey('.xml')) {
+            # Plain XML can be a personal document. Never parse external entities.
+            try {
+                $stream = $group.Members['.xml'].OpenRead()
+                try {
+                    $buffer = [byte[]]::new(4096)
+                    $n = $stream.Read($buffer,0,$buffer.Length)
+                    $header = [Text.Encoding]::UTF8.GetString($buffer,0,$n).TrimStart([char]0xfeff)
+                } finally { $stream.Dispose() }
+                if ($header -cnotmatch '^\s*(?:<\?xml[^>]*>\s*)?<i>\s*(?:<chatserver>chat\.bilibili\.com</chatserver>|<d p=")') {
+                    $group.Members.Remove('.xml')
+                }
+            } catch { continue }
+        }
+        $group
     }
 }
 
