@@ -106,6 +106,20 @@ class Rules(unittest.TestCase):
         if sys.platform == "linux":
             self.assertEqual(link.stat().st_mode & 0o777, 0o600)
 
+    def test_tui_choices(self):
+        videos, audios = app.parse_media_formats({"formats": CASES["formats"]})
+        with patch.dict(os.environ, DISPLAY="", WAYLAND_DISPLAY=""), patch.object(app, "cprint"), \
+                patch.object(app, "get_available_encoders", return_value=["fixture"]), \
+                patch("builtins.input", side_effect=["1", "0", "3-1,5", "0", "1", "0", "0"]):
+            video = app.studio_gui_or_tui("fixture", videos, audios, [], 6)
+            self.assertEqual(video["eps"], [1, 2, 3, 5])
+            self.assertEqual(video["video"]["id"], "v")
+            self.assertIsNone(video["audio"])
+            audio = app.studio_gui_or_tui("fixture", videos, audios, [], 1)
+            self.assertTrue(audio["audio_mp3"])
+            self.assertEqual(audio["audio"]["id"], "a")
+            self.assertIsNone(app.studio_gui_or_tui("fixture", videos, audios, [], 1))
+
 
 def isolate(folder):
     global app, host, home

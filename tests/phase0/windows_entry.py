@@ -25,7 +25,7 @@ def call(cmd, src, env, stdin=b"", timeout=45, prompt_samples=None):
         if prompt_samples is None:
             out, err = p.communicate(stdin, timeout=timeout)
         else:
-            # Timestamp the first prompt before providing input. Bound the wait even on a broken build.
+            # PS5's redirected Read-Host prompt may stay buffered until input arrives.
             output = bytearray()
             ready = threading.Event()
 
@@ -35,7 +35,7 @@ def call(cmd, src, env, stdin=b"", timeout=45, prompt_samples=None):
                     if not chunk:
                         return
                     output.extend(chunk)
-                    if not ready.is_set() and "请粘贴视频链接".encode() in output:
+                    if not ready.is_set() and b"[Q]" in output:
                         prompt_samples.append(round(1000 * (time.perf_counter() - start)))
                         ready.set()
 
@@ -91,10 +91,10 @@ def bat_check(src, env, runs):
     bat = [Path(env["SystemRoot"]) / "System32/cmd.exe", "/d", "/c", "启动下载器.bat"]
     durations = []
     for _ in range(runs):
-        menu = call(bat, src, env, b"q\r\n", prompt_samples=durations).decode("utf8", "replace")
+        menu = call(bat, src, env, b"q\r\n", timeout=15, prompt_samples=durations).decode("utf8", "replace")
         check(all("[" + k + "]" in menu for k in "HBKSODLPUACQ"), "menu keys")
         check("首次运行自动部署" not in menu and "剪贴板链接" not in menu, "unexpected bootstrap or clipboard")
-    print("BAT to prompt ms", durations, "median", statistics.median(durations),
+    print("BAT to menu [Q] ms", durations, "median", statistics.median(durations),
           "p95 nearest rank", sorted(durations)[math.ceil(0.95 * runs) - 1])
     media = src / "fixture.mp4"
     call([src / "ffmpeg.exe", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
