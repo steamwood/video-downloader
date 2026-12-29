@@ -15,6 +15,8 @@ apt-get install -y /debs/video-downloader_1.6.3_all.deb
 dpkg-query -W -f='${Status}\t${Version}\n' video-downloader
 apt-get install -y /debs/video-downloader_1.7.0_all.deb
 dpkg-query -W -f='${Status}\t${Version}\n' video-downloader | grep -q "1.7.0"
+python3 --version
+python3 -m py_compile /usr/share/video-downloader/*.py
 grep -q -- "--windows-filenames" /usr/share/video-downloader/yt-dlp.conf
 ! grep -q -- "--restrict-filenames" /usr/share/video-downloader/yt-dlp.conf
 

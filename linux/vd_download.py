@@ -80,7 +80,7 @@ def write_url_shortcut_for_media(media_path: str, source_url: str, state: Dict[s
 
 def show_failure_hint(site: str, state: Dict[str, Any]) -> None:
     if _h("is_ytdlp_version_outdated", is_ytdlp_version_outdated)(_h("ENV", ENV).ytdlp_ver, 90):
-        _h("cprint", cprint)(f"提示：当前 yt-dlp 版本过旧 ({_h("ENV", ENV).ytdlp_ver})，极易导致 B站/YouTube 报 unable to extract play info！请返回主界面按 [U] -> [1] 升级最新版。", C.YELLOW)
+        _h("cprint", cprint)(f"提示：当前 yt-dlp 版本过旧 ({_h('ENV', ENV).ytdlp_ver})，极易导致 B站/YouTube 报 unable to extract play info！请返回主界面按 [U] -> [1] 升级最新版。", C.YELLOW)
     elif site == "Bilibili":
         _h("cprint", cprint)("提示：B站若报 unable to extract play info / 412，常见原因：", C.YELLOW)
         _h("cprint", cprint)("  1) 未登录 Cookie 或 Cookie 已失效 -> 按 [K] 导入最新 bilibili_cookies.txt 或开启浏览器直读；", C.GRAY)

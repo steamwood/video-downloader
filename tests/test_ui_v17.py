@@ -28,6 +28,8 @@ Covers:
 Strictly isolated in disposable temp directories. Zero network, zero GPU encoding, zero real user profiles/cookies.
 """
 
+import ast
+import io
 import json
 import os
 import re
@@ -35,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 
@@ -62,6 +65,50 @@ class VersionSyncTests(unittest.TestCase):
         for ext_dir in ("chrome-extension", "firefox-extension"):
             mf = json.loads((ROOT / ext_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(mf["version"], EXPECTED_VER, ext_dir)
+
+    @staticmethod
+    def _find_py311_syntax_issues(src: str, filename: str = "<string>") -> list[str]:
+        issues: list[str] = []
+        try:
+            tree = ast.parse(src, filename=filename, feature_version=(3, 11))
+        except SyntaxError as exc:
+            return [f"{filename}:{exc.lineno}: {exc.msg}"]
+        if hasattr(tokenize, "FSTRING_START"):
+            stack: list[str] = []
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type == tokenize.FSTRING_START:
+                    qmark = tok.string.lstrip("fFrRuUbB")
+                    if stack and len(stack[-1]) == 1 and stack[-1] in tok.string:
+                        issues.append(f"{filename}:{tok.start[0]}: PEP 701 nested f-string reuses quote {stack[-1]!r}")
+                    stack.append(qmark)
+                elif tok.type == tokenize.FSTRING_END:
+                    if stack:
+                        stack.pop()
+                elif stack and tok.type == tokenize.STRING:
+                    outer_q = stack[-1]
+                    if len(outer_q) == 1 and outer_q in tok.string:
+                        issues.append(f"{filename}:{tok.start[0]}: PEP 701 f-string expression reuses quote {outer_q!r}")
+                elif stack and tok.type == tokenize.COMMENT:
+                    issues.append(f"{filename}:{tok.start[0]}: PEP 701 comment inside f-string expression")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FormattedValue):
+                seg = ast.get_source_segment(src, node.value)
+                if seg and "\\" in seg:
+                    issues.append(f"{filename}:{node.lineno}: backslash inside f-string expression (Py<=3.11 SyntaxError)")
+        return issues
+
+    def test_linux_python311_syntax_compatibility(self):
+        # Self-check: guard MUST reject PEP 701 same-quote f-string and backslash-in-f-string (Debian 12 Py3.11)
+        bad_quote = 'x = f"v ({_h("ENV", ENV).ytdlp_ver})"\n'
+        self.assertTrue(self._find_py311_syntax_issues(bad_quote, "<selftest-quote>"))
+        bad_bs = 'x = f"{\\"\\\\n\\".join([])}"\n'
+        self.assertTrue(self._find_py311_syntax_issues(bad_bs, "<selftest-bs>"))
+
+        all_issues: list[str] = []
+        for folder in ("linux", "scripts"):
+            for py_file in sorted((ROOT / folder).glob("*.py")):
+                all_issues.extend(self._find_py311_syntax_issues(py_file.read_text(encoding="utf-8"), str(py_file.relative_to(ROOT))))
+        self.assertEqual(all_issues, [], "\n".join(all_issues))
 
 
 class ExtensionPopupUiTests(unittest.TestCase):
