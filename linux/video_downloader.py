@@ -716,7 +716,8 @@ def plan_download_migration(old_dir: Path, new_dir: Path) -> MigrationPlan:
 # S4a primitives only. No menu dispatch, final rename, unlink or configuration changes.
 class _MigrationDirs(NamedTuple):
     source: Tuple[int, int]
-    target: Tuple[int, int]
+    target: Tuple[int, int]  # Nearest existing ancestor until the approved directories are ready.
+    missing: Tuple[str, ...] = ()
 
 
 class _MigrationSnapshot(NamedTuple):
@@ -743,11 +744,24 @@ def _migration_dir_id(info):
     return info.st_dev, info.st_ino
 
 
-def _migration_dirs(source, target):
-    ids = _MigrationDirs(*(_migration_dir_id(_checked_download_path(p).lstat()) for p in (source, target)))
-    if ids.source == ids.target or any(_is_protected_migrate_dir(p) for p in (source, target)):
+def _migration_dirs(source, target, *, allow_missing=False):
+    if any(_is_protected_migrate_dir(p) for p in (source, target)):
         raise ValueError("迁移目录不可用。")
-    return ids
+    src = _migration_dir_id(_checked_download_path(source).lstat())
+    anchor = _checked_download_path(target)
+    missing = []
+    while True:
+        try:
+            dst = _migration_dir_id(anchor.lstat())
+            break
+        except FileNotFoundError:
+            if not allow_missing or anchor == anchor.parent:
+                raise
+            missing.append(anchor.name)
+            anchor = anchor.parent
+    if src == dst and not missing:
+        raise ValueError("迁移目录相同。")
+    return _MigrationDirs(src, dst, tuple(reversed(missing)))
 
 
 def _check_migration_file(info, item):
@@ -758,11 +772,11 @@ def _check_migration_file(info, item):
 
 
 def migration_snapshot(plan: MigrationPlan) -> _MigrationSnapshot:
-    """Freeze the exact S3 tuples before showing them for approval. Require existing parents."""
+    """Freeze S3 entries, nearest existing target identities and missing relative components."""
     old, new = plan.source_root, plan.target_root
     if not old.is_absolute() or not new.is_absolute() or new in old.parents:
         raise ValueError("迁移根目录无效。")
-    roots = _migration_dirs(old, new)
+    roots = _migration_dirs(old, new, allow_missing=True)
     parents = []
     for family in plan.families:
         rel = family.files[0].source.parent
@@ -770,7 +784,7 @@ def migration_snapshot(plan: MigrationPlan) -> _MigrationSnapshot:
             for path in (item.source, item.target):
                 if path.anchor or not path.name or ".." in path.parts or path.parent != rel:
                     raise ValueError("计划路径无效。")
-        parents.append(_migration_dirs(old / rel, new / rel))
+        parents.append(_migration_dirs(old / rel, new / rel, allow_missing=True))
         for item in family.files:
             _check_migration_file((old / item.source).lstat(), item)
     return _MigrationSnapshot(plan, roots, tuple(parents))
@@ -786,7 +800,8 @@ def confirm_migration_snapshot(snapshot: _MigrationSnapshot, *, approve=False) -
 def _migration_directory(path, expected):
     # Linux: pin each component without following links. Windows is a portable test adapter only.
     if os.name == "nt":
-        if _migration_dir_id(_checked_download_path(path).lstat()) != expected:
+        checked = path if path == path.parent else _checked_download_path(path)
+        if _migration_dir_id(checked.lstat()) != expected:
             raise ValueError("目录已变化。")
         yield None
         return
@@ -802,6 +817,47 @@ def _migration_directory(path, expected):
         yield fd
     finally:
         os.close(fd)
+
+
+def prepare_migration_directories(ticket: _ConfirmedMigration) -> _ConfirmedMigration:
+    """After approval, before journal begin. Bind only the missing levels in the frozen plan."""
+    if not isinstance(ticket, _ConfirmedMigration):
+        raise ValueError("未确认迁移。")
+    snap = ticket.snapshot
+    plan = snap.plan
+    # Re-stat listed members only. Never rediscover files or adopt a raced-in directory.
+    if not plan.families or migration_snapshot(plan) != snap:
+        raise ValueError("确认后目录或文件已变化。")
+    created = {}
+
+    def prepare(target, binding):
+        if not binding.missing:
+            return binding
+        parent = target.parents[len(binding.missing) - 1]
+        identity = binding.target
+        for leaf in binding.missing:
+            child = parent / leaf
+            with _migration_directory(parent, identity) as fd:
+                name = child if fd is None else leaf
+                if child not in created:
+                    os.mkdir(name, 0o700, dir_fd=fd)  # EEXIST must fail, including links.
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if fd is not None and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                        raise PermissionError("新目录归属或权限异常。")
+                    created[child] = _migration_dir_id(info)
+                identity = created[child]
+                if _migration_dir_id(child.lstat()) != identity:
+                    raise ValueError("新目录已变化。")
+            parent = child
+        return _MigrationDirs(binding.source, identity)
+
+    roots = prepare(plan.target_root, snap.roots)
+    parents = tuple(prepare((plan.target_root / family.files[0].target).parent, ids)
+                    for family, ids in zip(plan.families, snap.parents))
+    ready = _MigrationSnapshot(plan, roots, parents)
+    if migration_snapshot(plan) != ready:
+        raise ValueError("创建目录时文件或路径已变化。")
+    return _ConfirmedMigration(ready)
 
 
 def _migration_stage_name():
@@ -840,6 +896,8 @@ def stage_migration_file(ticket: _ConfirmedMigration, family_index: int, file_in
         raise ValueError("没有确认此文件。")
     snap = ticket.snapshot
     plan, ids = snap.plan, snap.parents[family_index]
+    if ids.missing or snap.roots.missing:
+        raise ValueError("尚未准备确认的目标目录。")
     family = plan.families[family_index]
     item = family.files[file_index]
     old, new = plan.source_root, plan.target_root
@@ -943,6 +1001,8 @@ def migration_journal(directory, task, key, ticket, action, group, index):
         raise ValueError("迁移日志参数无效。")
     snap = ticket.snapshot
     plan = snap.plan
+    if snap.roots.missing or any(ids.missing for ids in snap.parents):
+        raise ValueError("请在开始日志前准备确认的目标目录。")
     folder = _checked_download_path(directory)
     if any(root == folder or root in folder.parents for root in (plan.source_root, plan.target_root)):
         raise ValueError("请使用独立日志目录。")
