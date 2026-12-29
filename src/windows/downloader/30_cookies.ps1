@@ -1,19 +1,6 @@
 ﻿# ============================================================================
 # 5. Account & Cookie Verification / Browser Direct-Read / Quick Import
 # ============================================================================
-function Resolve-CookieFile([string]$site) {
-    if ($site -eq 'Bilibili') {
-        $p = Join-Path $BaseDir 'bilibili_cookies.txt'
-        if (Test-Path -LiteralPath $p) { return $p }
-    } elseif ($site -eq 'YouTube') {
-        $p = Join-Path $BaseDir 'youtube_cookies.txt'
-        if (Test-Path -LiteralPath $p) { return $p }
-    }
-    $common = Join-Path $BaseDir 'cookies.txt'
-    if (Test-Path -LiteralPath $common) { return $common }
-    return $null
-}
-
 function Inspect-CookieFileAuth([string]$filePath, [string[]]$keyNames) {
     if (-not $filePath -or -not (Test-Path -LiteralPath $filePath)) {
         return [PSCustomObject]@{ Exists = $false; HasAuth = $false; ValidAuth = $false; NearestExpiry = $null }

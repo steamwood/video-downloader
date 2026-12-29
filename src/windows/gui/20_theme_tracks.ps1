@@ -16,16 +16,6 @@ function Invoke-WithInstanceMutex([scriptblock]$action) {
     }
 }
 
-function Test-ValidVideoOutput([string]$path) {
-    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $false }
-    try {
-        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -le 0) { return $false }
-    } catch { return $false }
-    if (-not (Test-Path -LiteralPath $FfprobeExe)) { return $true }
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=codec_type','-of','csv=p=0',$path)
-    return ($r.ExitCode -eq 0 -and $r.FirstLine.Trim().ToLowerInvariant() -eq 'video')
-}
-
 function Update-InstanceRegistryFile {
     if (-not [string]::IsNullOrWhiteSpace($ScreenshotOut)) { return }
     Invoke-WithInstanceMutex {

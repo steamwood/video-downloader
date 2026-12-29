@@ -81,17 +81,6 @@ function Show-DownloadFailureHint([string]$site, $state) {
     }
 }
 
-function Stop-ProcessTree($proc) {
-    if ($null -eq $proc) { return }
-    try {
-        if (-not $proc.HasExited) {
-            & taskkill.exe /F /T /PID $proc.Id 2>$null | Out-Null
-            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
-            try { [void]$proc.WaitForExit(1500) } catch {}
-        }
-    } catch {}
-}
-
 $script:CancelCaptureDepth = 0
 function Enter-CancelCapture {
     if ([Console]::IsInputRedirected) { return }
@@ -708,38 +697,11 @@ function Invoke-FfmpegWithProgress([string[]]$ffArgs, [double]$totalSeconds, [st
     }
 }
 
-function Format-WinArgList([string[]]$argArray) {
-    $quoted = [System.Collections.Generic.List[string]]::new()
-    foreach ($a in $argArray) {
-        if ($null -eq $a -or $a.Length -eq 0) { $quoted.Add('""'); continue }
-        if ($a -notmatch '[\s"]') { $quoted.Add($a); continue }
-        $escaped = [regex]::Replace($a, '(\\*)"', '$1$1\"')
-        $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
-        $quoted.Add('"' + $escaped + '"')
-    }
-    return ($quoted -join ' ')
-}
-
 function Start-ManagedProcess([string]$exePath, [string[]]$argList, [string]$workDir, [string]$stdoutFile, [string]$stderrFile) {
     $proc = Start-Process -FilePath $exePath -ArgumentList (Format-WinArgList $argList) -WorkingDirectory $workDir -NoNewWindow -PassThru -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
     # Cache native OS handle immediately so ExitCode stays reliably readable in PowerShell 5.1
     try { $null = $proc.Handle } catch {}
     return $proc
-}
-
-function Read-SharedTextTail([string]$path, [int]$maxBytes = 8192) {
-    if (-not (Test-Path -LiteralPath $path)) { return '' }
-    $fs = $null; $sr = $null
-    try {
-        $fs = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        if ($fs.Length -gt $maxBytes) { [void]$fs.Seek(-$maxBytes, [System.IO.SeekOrigin]::End) }
-        $sr = [System.IO.StreamReader]::new($fs, [System.Text.UTF8Encoding]::new($false))
-        return $sr.ReadToEnd()
-    } catch { return '' }
-    finally {
-        if ($sr) { $sr.Dispose() }
-        if ($fs) { $fs.Dispose() }
-    }
 }
 
 function Read-FfmpegProgressFile([string]$progPath) {
@@ -1074,16 +1036,6 @@ function Invoke-SplitBurnOnVideo(
         Set-TerminalProgressState 0 0 $origTitle
         if (Test-Path -LiteralPath $splitDir) { Remove-Item -LiteralPath $splitDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
-}
-
-function Test-ValidVideoOutput([string]$path) {
-    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $false }
-    try {
-        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -le 0) { return $false }
-    } catch { return $false }
-    if (-not (Test-Path -LiteralPath $FfprobeExe)) { return $true }
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', $path)
-    return ($r.ExitCode -eq 0 -and $r.FirstLine.Trim().ToLowerInvariant() -eq 'video')
 }
 
 function Invoke-BurnSubtitleOnVideo(

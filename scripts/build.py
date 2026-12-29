@@ -22,12 +22,19 @@ from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+WINDOWS_SHARED_PARTS: List[str] = [
+    "src/windows/shared/10_network_paths.ps1",
+    "src/windows/shared/20_process_media.ps1",
+    "src/windows/shared/30_subtitles_ass.ps1",
+]
+
 WINDOWS_TARGETS: Dict[str, Dict[str, object]] = {
     "downloader.ps1": {
         "encoding": "utf-8-sig",
         "newline": "\r\n",
         "parts": [
             "src/windows/downloader/00_env_state.ps1",
+            *WINDOWS_SHARED_PARTS,
             "src/windows/downloader/10_utils.ps1",
             "src/windows/downloader/20_updater.ps1",
             "src/windows/downloader/30_cookies.ps1",
@@ -44,7 +51,9 @@ WINDOWS_TARGETS: Dict[str, Dict[str, object]] = {
         "encoding": "utf-8-sig",
         "newline": "\r\n",
         "parts": [
-            "src/windows/gui/00_header_helpers.ps1",
+            "src/windows/gui/00_header_env.ps1",
+            *WINDOWS_SHARED_PARTS,
+            "src/windows/gui/05_gui_helpers.ps1",
             "src/windows/gui/10_xaml_ui.ps1",
             "src/windows/gui/20_theme_tracks.ps1",
             "src/windows/gui/30_probe_queue.ps1",
@@ -65,7 +74,10 @@ def render_windows_target(repo_root: Path, spec: Dict[str, object]) -> bytes:
         part_path = repo_root / str(rel)
         if not part_path.is_file():
             raise FileNotFoundError(f"Missing Windows source module: {part_path}")
-        chunks.append(_read_lf_text(part_path))
+        txt = _read_lf_text(part_path)
+        if chunks and not chunks[-1].endswith("\n"):
+            chunks.append("\n")
+        chunks.append(txt)
     combined = "".join(chunks)
     nl = str(spec["newline"])
     if nl != "\n":

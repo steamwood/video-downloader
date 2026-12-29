@@ -49,6 +49,426 @@ $env:PYTHONUNBUFFERED = '1'
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # ============================================================================
+# Shared Windows Helpers: Network, URL Detection, Paths, Cookies & Shortcuts
+# ============================================================================
+function Get-SystemProxyAddress {
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$reg.ProxyServer)) {
+            $srv = ([string]$reg.ProxyServer).Trim()
+            $cand = ''
+            if ($srv -match '(?i)(?:^|;)https?=([^;\s]+)') { $cand = "http://$($Matches[1])" }
+            elseif ($srv -match '(?i)(?:^|;)socks(?:5h?|4a?)?=([^;\s]+)') { $cand = "socks5://$($Matches[1])" }
+            elseif ($srv -notmatch '[;=]' -and $srv -notmatch '^[a-zA-Z]+://') { $cand = "http://$srv" }
+            elseif ($srv -notmatch '[;=]') { $cand = $srv }
+            $uri = $null
+            if ($cand -and $cand -notmatch '[\s\x00-\x1f\x7f"''`]' -and $cand -match '(?i)^(?:https?|socks[45]h?)://' -and
+                [Uri]::TryCreate($cand, [UriKind]::Absolute, [ref]$uri) -and $uri.Host) {
+                return $cand
+            }
+        }
+    } catch {}
+    return ''
+}
+
+function Test-WebUrl([string]$url) {
+    $uri = $null
+    return ($url -match '^https?://' -and $url -notmatch '[\s\x00-\x1f\x7f\\"]' -and
+        [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and $uri.Host -and
+        -not $uri.UserInfo -and $uri.Port -ne 0)
+}
+
+function Detect-Site {
+    param([Alias('u')][string]$url)
+    if (-not (Test-WebUrl $url)) { return '通用站点' }
+    $domain = ([Uri]$url).Host.TrimEnd('.')
+    if ($domain -match '(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$') { return 'Bilibili' }
+    if ($domain -match '(^|\.)(youtube\.com|youtu\.be)$') { return 'YouTube' }
+    if ($domain -match '(^|\.)(douyin\.com|iesdouyin\.com)$') { return 'Douyin' }
+    if ($domain -match '(^|\.)(twitter\.com|x\.com)$') { return 'X/Twitter' }
+    return '通用站点'
+}
+
+function Get-EffectiveDownloadDir {
+    param(
+        [string]$site,
+        [Alias('cfg')]$state,
+        [Alias('u')][string]$url = '',
+        [object]$overrideSiteSubfolder = $null
+    )
+    $useSub = if ($null -ne $overrideSiteSubfolder) { [bool]$overrideSiteSubfolder } elseif ($state -and $null -ne $state.SiteSubfolder) { [bool]$state.SiteSubfolder } else { $true }
+    $baseOut = if ($state -and -not [string]::IsNullOrWhiteSpace($state.DownloadDir)) { $state.DownloadDir } else { $DefaultDownloadDir }
+    $dir = if ($useSub) { Join-Path $baseOut (Get-SiteFolderName $site $url) } else { $baseOut }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return $dir
+}
+
+function Resolve-CookieFile([string]$site) {
+    if ($site -eq 'Bilibili') {
+        $p = Join-Path $BaseDir 'bilibili_cookies.txt'
+        if (Test-Path -LiteralPath $p) { return $p }
+    } elseif ($site -eq 'YouTube') {
+        $p = Join-Path $BaseDir 'youtube_cookies.txt'
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    $common = Join-Path $BaseDir 'cookies.txt'
+    if (Test-Path -LiteralPath $common) { return $common }
+    return $null
+}
+
+function Write-UrlShortcutForMedia {
+    param(
+        [string]$mediaPath,
+        [string]$sourceUrl,
+        [Alias('cfg')]$state
+    )
+    if ($state -and $null -ne $state.SaveUrlShortcut -and -not [bool]$state.SaveUrlShortcut) { return }
+    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-WebUrl $sourceUrl)) { return }
+    if (-not (Test-Path -LiteralPath $mediaPath)) { return }
+    try {
+        $dir = Split-Path -Parent $mediaPath
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($mediaPath)
+        $urlFile = Join-Path $dir "$base.url"
+        # Windows .url INI shortcuts must NOT have a UTF-8 BOM or Explorer fails to parse [InternetShortcut]
+        $content = "[InternetShortcut]`r`nURL=$($sourceUrl.Trim())`r`n"
+        [System.IO.File]::WriteAllText($urlFile, $content, [System.Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') {
+    $list = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($recordFile) -or -not (Test-Path -LiteralPath $recordFile)) { return @() }
+    foreach ($line in (Get-Content -LiteralPath $recordFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $fp = $line.Trim(); $su = $fallbackUrl
+        $sepIdx = $line.IndexOf('@@URL@@')
+        if ($line.StartsWith('[')) {
+            try {
+                $pair = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                if ($pair.Count -ne 2) { continue }
+                $fp = [string]$pair[0]
+                if (Test-WebUrl $pair[1]) { $su = [string]$pair[1] }
+            } catch { continue }
+        } elseif ($sepIdx -ge 0) {
+            $fp = $line.Substring(0, $sepIdx).Trim()
+            $uCand = $line.Substring($sepIdx + 7).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($uCand) -and $uCand -ne 'NA') { $su = $uCand }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($fp) -and (Test-Path -LiteralPath $fp)) {
+            $list.Add([PSCustomObject]@{ FilePath = $fp; SourceUrl = $su })
+        }
+    }
+    return @($list)
+}
+
+# ============================================================================
+# Shared Windows Helpers: Formatting, Process Control & Media Validation
+# ============================================================================
+function Format-Duration($seconds) {
+    if ($null -eq $seconds -or [double]$seconds -le 0) { return '' }
+    $ts = [TimeSpan]::FromSeconds([int][Math]::Round([double]$seconds))
+    if ($ts.TotalHours -ge 1) { return ('{0:D2}:{1:D2}:{2:D2}' -f [int]$ts.TotalHours, $ts.Minutes, $ts.Seconds) }
+    return ('{0:D2}:{1:D2}' -f $ts.Minutes, $ts.Seconds)
+}
+
+function Format-WinArgList([string[]]$argArray) {
+    $quoted = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in $argArray) {
+        if ($null -eq $a -or $a.Length -eq 0) { $quoted.Add('""'); continue }
+        if ($a -notmatch '[\s"]') { $quoted.Add($a); continue }
+        $escaped = [regex]::Replace($a, '(\\*)"', '$1$1\"')
+        $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+        $quoted.Add('"' + $escaped + '"')
+    }
+    return ($quoted -join ' ')
+}
+
+function Stop-ProcessTree($proc) {
+    if ($null -eq $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new('taskkill.exe', "/F /T /PID $($proc.Id)")
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $tk = [System.Diagnostics.Process]::Start($psi)
+            if ($tk) { $tk.WaitForExit(4000) | Out-Null }
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+            try { [void]$proc.WaitForExit(1500) } catch {}
+        }
+    } catch {}
+}
+
+function Read-SharedTextTail([string]$path, [int]$maxBytes = 16384) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return '' }
+    try {
+        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            $len = $fs.Length
+            if ($len -le 0) { return '' }
+            $start = [Math]::Max(0L, $len - [long]$maxBytes)
+            $fs.Position = $start
+            $buf = New-Object byte[] ($len - $start)
+            $read = $fs.Read($buf, 0, $buf.Length)
+            if ($read -le 0) { return '' }
+            return ([System.Text.UTF8Encoding]::new($false)).GetString($buf, 0, $read)
+        } finally { $fs.Dispose() }
+    } catch { return '' }
+}
+
+function Get-AudioCodecName([string]$videoPath) {
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', $videoPath)
+    return $r.FirstLine.ToLowerInvariant()
+}
+
+function Test-ValidVideoOutput([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $false }
+    try {
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -le 0) { return $false }
+    } catch { return $false }
+    if (-not (Test-Path -LiteralPath $FfprobeExe)) { return $true }
+    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', $path)
+    return ($r.ExitCode -eq 0 -and $r.FirstLine.Trim().ToLowerInvariant() -eq 'video')
+}
+
+# ============================================================================
+# Shared Windows Helpers: Unified Sweep-Line Zero-Overlap Bilingual ASS Engine
+# ============================================================================
+function Convert-SrtTimeToMs([string]$t) {
+    if ($t -match '^(\d+):(\d{2}):(\d{2})[,\.](\d{1,3})$') {
+        $ms = $Matches[4].PadRight(3, '0')
+        return ([int]$Matches[1] * 3600000L) + ([int]$Matches[2] * 60000L) + ([int]$Matches[3] * 1000L) + [int]$ms
+    }
+    return 0L
+}
+
+function Format-AssTime([long]$ms) {
+    if ($ms -lt 0) { $ms = 0 }
+    $cs = [int][Math]::Round($ms / 10.0)
+    $h  = [int][Math]::Floor($cs / 360000); $cs = $cs % 360000
+    $m  = [int][Math]::Floor($cs / 6000);   $cs = $cs % 6000
+    $s  = [int][Math]::Floor($cs / 100);    $c  = $cs % 100
+    return ('{0}:{1:D2}:{2:D2}.{3:D2}' -f $h, $m, $s, $c)
+}
+
+function Parse-SrtFile([string]$srtPath) {
+    $raw = [System.IO.File]::ReadAllText($srtPath, [System.Text.UTF8Encoding]::new($false))
+    $raw = $raw.TrimStart([char]0xFEFF) -replace "`r`n", "`n" -replace "`r", "`n"
+    $rawCues = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($blk in ($raw -split "\n\n+")) {
+        $lines = @($blk -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        if ($lines.Count -lt 2) { continue }
+        $timeIdx = -1
+        for ($i = 0; $i -lt [Math]::Min(2, $lines.Count); $i++) {
+            if ($lines[$i] -match '(\d+:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d+:\d{2}:\d{2}[,\.]\d{1,3})') { $timeIdx = $i; break }
+        }
+        if ($timeIdx -lt 0 -or $timeIdx + 1 -ge $lines.Count) { continue }
+        $startMs = Convert-SrtTimeToMs $Matches[1]
+        $endMs   = Convert-SrtTimeToMs $Matches[2]
+        if ($endMs -le $startMs) { continue }
+
+        $textLines = [System.Collections.Generic.List[string]]::new()
+        for ($j = $timeIdx + 1; $j -lt $lines.Count; $j++) {
+            $clean = (($lines[$j] -replace '<[^>]+>', '') -replace '\\h', ' ' -replace '&amp;', '&' -replace '&lt;', '<' -replace '&gt;', '>' -replace '&quot;', '"' -replace '&#39;', "'" -replace '&nbsp;', ' ').Trim()
+            if ($clean -ne '') { $textLines.Add($clean) }
+        }
+        if ($textLines.Count -gt 0) { $rawCues.Add([PSCustomObject]@{ StartMs = $startMs; EndMs = $endMs; Lines = $textLines }) }
+    }
+
+    # Deduplicate YouTube rolling auto-caption overlap lines and micro-glitches
+    $cleaned = [System.Collections.Generic.List[object]]::new()
+    foreach ($cue in $rawCues) {
+        $curLines = [System.Collections.Generic.List[string]]::new($cue.Lines)
+        if ($cleaned.Count -gt 0) {
+            $prev = $cleaned[$cleaned.Count - 1]
+            if (($curLines -join "`n") -eq ($prev.Lines -join "`n") -and ($cue.StartMs - $prev.EndMs) -le 150) {
+                if ($cue.EndMs -gt $prev.EndMs) { $prev.EndMs = $cue.EndMs }
+                continue
+            }
+            if (($cue.EndMs - $cue.StartMs) -lt 45 -and $curLines.Count -eq 1 -and $prev.Lines.Contains($curLines[0])) { continue }
+            if ($curLines.Count -ge 2 -and $prev.Lines.Count -ge 1 -and $curLines[0] -eq $prev.Lines[$prev.Lines.Count - 1] -and ($cue.StartMs - $prev.EndMs) -le 180) {
+                $curLines.RemoveAt(0)
+            }
+        }
+        if ($curLines.Count -gt 0) { $cleaned.Add([PSCustomObject]@{ StartMs = $cue.StartMs; EndMs = $cue.EndMs; Lines = $curLines }) }
+    }
+    return @($cleaned)
+}
+
+function Normalize-SubtitleTrackCues(
+    [object[]]$cues,
+    [bool]$doSlice = $false,
+    [long]$winStartMs = 0L,
+    [long]$winEndMs = [long]::MaxValue,
+    [long]$shiftMs = 0L
+) {
+    $sliced = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $cues) {
+        if ($null -eq $c -or $null -eq $c.Lines -or $c.Lines.Count -eq 0) { continue }
+        $s = [long]$c.StartMs; $e = [long]$c.EndMs
+        if ($doSlice) {
+            $s = [Math]::Max($s, $winStartMs)
+            $e = [Math]::Min($e, $winEndMs)
+            if (($e - $s) -lt 20L) { continue }
+            $s = [Math]::Max(0L, $s + $shiftMs)
+            $e = [Math]::Max($s + 20L, $e + $shiftMs)
+        }
+        if ($e -le $s) { continue }
+        $sliced.Add([PSCustomObject]@{ StartMs = $s; EndMs = $e; Lines = [System.Collections.Generic.List[string]]::new($c.Lines) })
+    }
+    if ($sliced.Count -eq 0) { return @() }
+
+    $ordered = @($sliced | Sort-Object StartMs, EndMs)
+    $norm = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $ordered) {
+        $txtKey = ($c.Lines -join "`n")
+        if ($norm.Count -gt 0) {
+            $prev = $norm[$norm.Count - 1]
+            if ($c.StartMs -lt $prev.EndMs) {
+                if ($txtKey -eq ($prev.Lines -join "`n")) {
+                    if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }
+                    continue
+                }
+                if (($c.StartMs - $prev.StartMs) -ge 40L) {
+                    $prev.EndMs = $c.StartMs
+                    if (($prev.EndMs - $prev.StartMs) -lt 40L) { $norm.RemoveAt($norm.Count - 1) }
+                } else {
+                    foreach ($ln in $c.Lines) {
+                        if (-not $prev.Lines.Contains($ln)) { $prev.Lines.Add($ln) }
+                    }
+                    if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }
+                    continue
+                }
+            }
+        }
+        $norm.Add($c)
+    }
+    return @($norm)
+}
+
+function Build-MergedAssFile(
+    [string]$primarySrt,
+    [string]$secondarySrt,
+    [string]$outAssPath,
+    [int]$videoW,
+    [int]$videoH,
+    [double]$fontScale = 1.0,
+    [double]$clipStartSec = -1.0,
+    [double]$clipEndSec = -1.0,
+    [double]$shiftSec = 0.0
+) {
+    if ($videoH -gt $videoW) {
+        $playX = 1080; $playY = [int][Math]::Round(1080.0 * $videoH / [Math]::Max(1, $videoW))
+        $priSize = [int][Math]::Round(50 * $fontScale); $secSize = [int][Math]::Round(36 * $fontScale)
+        $marginLR = 54; $baseMarginV = 88
+    } else {
+        $playY = 1080; $playX = [int][Math]::Round(1080.0 * $videoW / [Math]::Max(1, $videoH))
+        $priSize = [int][Math]::Round(54 * $fontScale); $secSize = [int][Math]::Round(38 * $fontScale)
+        $marginLR = 48; $baseMarginV = 34
+    }
+
+    $hasDual    = (-not [string]::IsNullOrWhiteSpace($secondarySrt) -and (Test-Path -LiteralPath $secondarySrt))
+    $doSlice    = ($clipStartSec -ge 0.0 -or $clipEndSec -gt 0.0 -or $shiftSec -ne 0.0)
+    $winStartMs = if ($clipStartSec -ge 0.0) { [long][Math]::Round($clipStartSec * 1000.0) } else { 0L }
+    $winEndMs   = if ($clipEndSec -gt 0.0)   { [long][Math]::Round($clipEndSec * 1000.0) }   else { [long]::MaxValue }
+    $shiftMs    = [long][Math]::Round($shiftSec * 1000.0)
+
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.AppendLine('[Script Info]')
+    [void]$sb.AppendLine('ScriptType: v4.00+')
+    [void]$sb.AppendLine("PlayResX: $playX")
+    [void]$sb.AppendLine("PlayResY: $playY")
+    [void]$sb.AppendLine('WrapStyle: 0')
+    [void]$sb.AppendLine('ScaledBorderAndShadow: yes')
+    [void]$sb.AppendLine('Collisions: Normal')
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('[V4+ Styles]')
+    [void]$sb.AppendLine('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
+    [void]$sb.AppendLine("Style: SubPrimary,Microsoft YaHei,$priSize,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,$marginLR,$marginLR,$baseMarginV,1")
+    [void]$sb.AppendLine("Style: SubSecondary,Microsoft YaHei,$secSize,&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1.2,2,$marginLR,$marginLR,$baseMarginV,1")
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('[Events]')
+    [void]$sb.AppendLine('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
+
+    $priRaw  = @(Parse-SrtFile $primarySrt)
+    $priNorm = @(Normalize-SubtitleTrackCues -cues $priRaw -doSlice $doSlice -winStartMs $winStartMs -winEndMs $winEndMs -shiftMs $shiftMs)
+    $secNorm = if ($hasDual) {
+        $secRaw = @(Parse-SrtFile $secondarySrt)
+        @(Normalize-SubtitleTrackCues -cues $secRaw -doSlice $doSlice -winStartMs $winStartMs -winEndMs $winEndMs -shiftMs $shiftMs)
+    } else { @() }
+
+    if ($secNorm.Count -eq 0) {
+        foreach ($c in $priNorm) {
+            $txt = ($c.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $c.StartMs),$(Format-AssTime $c.EndMs),SubPrimary,,0,0,0,,$txt")
+        }
+        [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+        return
+    }
+
+    # O((N+M) log(N+M)) timeline sweep-line: merge both languages into ONE unified non-overlapping Layer-0 layout box
+    # using standard ASS v4+ {\rSubSecondary} tag so multi-line wrapping can NEVER overlap!
+    $events = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $priNorm) {
+        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 1; Cue = $c })
+        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 1; Cue = $c })
+    }
+    foreach ($c in $secNorm) {
+        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 2; Cue = $c })
+        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 2; Cue = $c })
+    }
+    $sortedEv = @($events | Sort-Object Time, Delta)
+
+    $curPri = $null; $curSec = $null
+    $merged = [System.Collections.Generic.List[object]]::new()
+    $idx = 0; $evCnt = $sortedEv.Count
+    while ($idx -lt $evCnt) {
+        $t = $sortedEv[$idx].Time
+        while ($idx -lt $evCnt -and $sortedEv[$idx].Time -eq $t) {
+            $ev = $sortedEv[$idx]
+            if ($ev.Track -eq 1) {
+                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curPri, $ev.Cue)) { $curPri = $null } }
+                else                  { $curPri = $ev.Cue }
+            } else {
+                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curSec, $ev.Cue)) { $curSec = $null } }
+                else                  { $curSec = $ev.Cue }
+            }
+            $idx++
+        }
+        if ($idx -ge $evCnt) { break }
+        $tNext = $sortedEv[$idx].Time
+        if (($tNext - $t) -lt 40L -or ($null -eq $curPri -and $null -eq $curSec)) { continue }
+
+        if ($null -ne $curPri -and $null -ne $curSec) {
+            $pTxt = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            $sTxt = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+            $style = 'SubPrimary'
+            $aText = "$pTxt\N{\rSubSecondary}$sTxt"
+        } elseif ($null -ne $curPri) {
+            $style = 'SubPrimary'
+            $aText = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        } else {
+            $style = 'SubSecondary'
+            $aText = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
+        }
+
+        if ($merged.Count -gt 0) {
+            $prevM = $merged[$merged.Count - 1]
+            if ($prevM.Style -eq $style -and $prevM.Text -eq $aText -and ($t - $prevM.EndMs) -le 60L) {
+                $prevM.EndMs = $tNext
+                continue
+            }
+        }
+        $merged.Add([PSCustomObject]@{ StartMs = $t; EndMs = $tNext; Style = $style; Text = $aText })
+    }
+
+    foreach ($m in $merged) {
+        [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $m.StartMs),$(Format-AssTime $m.EndMs),$($m.Style),,0,0,0,,$($m.Text)")
+    }
+    [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+}
+
+# ============================================================================
 # 1. Shared Engine Helpers
 # ============================================================================
 function Load-LauncherConfig {
@@ -86,43 +506,6 @@ function Test-WindowsDarkTheme {
         if ($null -ne $v -and [int]$v -eq 0) { return $true }
     } catch {}
     return $false
-}
-
-function Get-SystemProxyAddress {
-    try {
-        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
-        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$reg.ProxyServer)) {
-            $srv = ([string]$reg.ProxyServer).Trim()
-            $cand = ''
-            if ($srv -match '(?i)(?:^|;)https?=([^;\s]+)') { $cand = "http://$($Matches[1])" }
-            elseif ($srv -match '(?i)(?:^|;)socks(?:5h?|4a?)?=([^;\s]+)') { $cand = "socks5://$($Matches[1])" }
-            elseif ($srv -notmatch '[;=]' -and $srv -notmatch '^[a-zA-Z]+://') { $cand = "http://$srv" }
-            elseif ($srv -notmatch '[;=]') { $cand = $srv }
-            $uri = $null
-            if ($cand -and $cand -notmatch '[\s\x00-\x1f\x7f"''`]' -and $cand -match '(?i)^(?:https?|socks[45]h?)://' -and
-                [Uri]::TryCreate($cand, [UriKind]::Absolute, [ref]$uri) -and $uri.Host) {
-                return $cand
-            }
-        }
-    } catch {}
-    return ''
-}
-
-function Test-WebUrl([string]$url) {
-    $uri = $null
-    return ($url -match '^https?://' -and $url -notmatch '[\s\x00-\x1f\x7f\\"]' -and
-        [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and $uri.Host -and
-        -not $uri.UserInfo -and $uri.Port -ne 0)
-}
-
-function Detect-Site([string]$u) {
-    if (-not (Test-WebUrl $u)) { return '通用站点' }
-    $domain = ([Uri]$u).Host.TrimEnd('.')
-    if ($domain -match '(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$') { return 'Bilibili' }
-    if ($domain -match '(^|\.)(youtube\.com|youtu\.be)$') { return 'YouTube' }
-    if ($domain -match '(^|\.)(douyin\.com|iesdouyin\.com)$') { return 'Douyin' }
-    if ($domain -match '(^|\.)(twitter\.com|x\.com)$') { return 'X/Twitter' }
-    return '通用站点'
 }
 
 function Get-CanonicalVideoKey([string]$url) {
@@ -169,26 +552,6 @@ function Get-SiteFolderName([string]$site, [string]$u = '') {
     return '其他站点'
 }
 
-function Get-EffectiveDownloadDir([string]$site, $cfg, [string]$u = '') {
-    $baseOut = if ($cfg -and -not [string]::IsNullOrWhiteSpace($cfg.DownloadDir)) { $cfg.DownloadDir } else { $DefaultDownloadDir }
-    $dir = if ($cfg -and $cfg.SiteSubfolder) { Join-Path $baseOut (Get-SiteFolderName $site $u) } else { $baseOut }
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    return $dir
-}
-
-function Resolve-CookieFile([string]$site) {
-    if ($site -eq 'Bilibili') {
-        $p = Join-Path $BaseDir 'bilibili_cookies.txt'
-        if (Test-Path -LiteralPath $p) { return $p }
-    } elseif ($site -eq 'YouTube') {
-        $p = Join-Path $BaseDir 'youtube_cookies.txt'
-        if (Test-Path -LiteralPath $p) { return $p }
-    }
-    $common = Join-Path $BaseDir 'cookies.txt'
-    if (Test-Path -LiteralPath $common) { return $common }
-    return $null
-}
-
 function Format-FileSize($bytes) {
     if ($null -eq $bytes -or $bytes -le 0) { return '未知大小' }
     $b = [double]$bytes
@@ -210,25 +573,6 @@ function Parse-HumanSizeToBytes([string]$s) {
         }
     }
     return 0.0
-}
-
-function Format-Duration($seconds) {
-    if ($null -eq $seconds -or [double]$seconds -le 0) { return '' }
-    $ts = [TimeSpan]::FromSeconds([int][Math]::Round([double]$seconds))
-    if ($ts.TotalHours -ge 1) { return ('{0:D2}:{1:D2}:{2:D2}' -f [int]$ts.TotalHours, $ts.Minutes, $ts.Seconds) }
-    return ('{0:D2}:{1:D2}' -f $ts.Minutes, $ts.Seconds)
-}
-
-function Format-WinArgList([string[]]$argArray) {
-    $parts = [System.Collections.Generic.List[string]]::new()
-    foreach ($a in $argArray) {
-        if ($null -eq $a -or $a -eq '') { $parts.Add('""'); continue }
-        if ($a -notmatch '[\s"]') { $parts.Add($a); continue }
-        $esc = $a -replace '(\\*)"', '$1$1\"'
-        $esc = $esc -replace '(\\+)$', '$1$1'
-        $parts.Add('"' + $esc + '"')
-    }
-    return ($parts -join ' ')
 }
 
 function Invoke-ExeFirstLine([string]$exePath, [string[]]$exeArgs, [int]$timeoutMs = 15000) {
@@ -275,80 +619,6 @@ function Start-HiddenProcess([string]$exePath, [string[]]$argList, [string]$work
     # CRITICAL (PS 5.1): Access .Handle immediately so .NET retains the Win32 handle and populates .ExitCode after exit!
     try { $null = $p.Handle } catch {}
     return $p
-}
-
-function Stop-ProcessTree($proc) {
-    if ($null -eq $proc) { return }
-    try {
-        if (-not $proc.HasExited) {
-            $psi = [System.Diagnostics.ProcessStartInfo]::new('taskkill.exe', "/F /T /PID $($proc.Id)")
-            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-            $tk = [System.Diagnostics.Process]::Start($psi)
-            if ($tk) { $tk.WaitForExit(4000) | Out-Null }
-            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
-        }
-    } catch {}
-}
-
-function Read-SharedTextTail([string]$path, [int]$maxBytes = 16384) {
-    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return '' }
-    try {
-        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-        try {
-            $len = $fs.Length
-            if ($len -le 0) { return '' }
-            $start = [Math]::Max(0L, $len - [long]$maxBytes)
-            $fs.Position = $start
-            $buf = New-Object byte[] ($len - $start)
-            $read = $fs.Read($buf, 0, $buf.Length)
-            if ($read -le 0) { return '' }
-            return $utf8NoBom.GetString($buf, 0, $read)
-        } finally { $fs.Dispose() }
-    } catch { return '' }
-}
-
-function Write-UrlShortcutForMedia([string]$mediaPath, [string]$sourceUrl, $cfg) {
-    if ($cfg -and -not [bool]$cfg.SaveUrlShortcut) { return }
-    if ([string]::IsNullOrWhiteSpace($mediaPath) -or -not (Test-WebUrl $sourceUrl)) { return }
-    if (-not (Test-Path -LiteralPath $mediaPath)) { return }
-    try {
-        $dir = Split-Path -Parent $mediaPath
-        $base = [System.IO.Path]::GetFileNameWithoutExtension($mediaPath)
-        $urlFile = Join-Path $dir "$base.url"
-        $content = "[InternetShortcut]`r`nURL=$($sourceUrl.Trim())`r`n"
-        [System.IO.File]::WriteAllText($urlFile, $content, $utf8NoBom)
-    } catch {}
-}
-
-function Read-DownloadedEntries([string]$recordFile, [string]$fallbackUrl = '') {
-    $list = [System.Collections.Generic.List[object]]::new()
-    if ([string]::IsNullOrWhiteSpace($recordFile) -or -not (Test-Path -LiteralPath $recordFile)) { return @() }
-    foreach ($line in (Get-Content -LiteralPath $recordFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        $fp = $line.Trim(); $su = $fallbackUrl
-        $sepIdx = $line.IndexOf('@@URL@@')
-        if ($line.StartsWith('[')) {
-            try {
-                $pair = ConvertFrom-Json -InputObject $line -ErrorAction Stop
-                if ($pair.Count -ne 2) { continue }
-                $fp = [string]$pair[0]
-                if (Test-WebUrl $pair[1]) { $su = [string]$pair[1] }
-            } catch { continue }
-        } elseif ($sepIdx -ge 0) {
-            $fp = $line.Substring(0, $sepIdx).Trim()
-            $uCand = $line.Substring($sepIdx + 7).Trim()
-            if (-not [string]::IsNullOrWhiteSpace($uCand) -and $uCand -ne 'NA') { $su = $uCand }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($fp) -and (Test-Path -LiteralPath $fp)) {
-            $list.Add([PSCustomObject]@{ FilePath = $fp; SourceUrl = $su })
-        }
-    }
-    return @($list)
-}
-
-function Get-AudioCodecName([string]$videoPath) {
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', $videoPath)
-    return $r.FirstLine.ToLowerInvariant()
 }
 
 function Strip-AudioTrackIfPresent([string]$mediaPath) {
@@ -683,173 +953,6 @@ function Get-AvailableSubtitleTracks($infoJson) {
         }
     }
     return @($tracks | Sort-Object Priority, Code)
-}
-
-# ---- Unified Sweep-Line Zero-Overlap Bilingual ASS Builder ----
-function Convert-SrtTimeToMs([string]$t) {
-    if ($t -match '^(\d+):(\d{2}):(\d{2})[,\.](\d{1,3})$') {
-        $ms = $Matches[4].PadRight(3, '0')
-        return ([int]$Matches[1] * 3600000L) + ([int]$Matches[2] * 60000L) + ([int]$Matches[3] * 1000L) + [int]$ms
-    }
-    return 0L
-}
-
-function Format-AssTime([long]$ms) {
-    if ($ms -lt 0) { $ms = 0 }
-    $cs = [int][Math]::Round($ms / 10.0)
-    $h = [int][Math]::Floor($cs / 360000); $cs = $cs % 360000
-    $m = [int][Math]::Floor($cs / 6000);   $cs = $cs % 6000
-    $s = [int][Math]::Floor($cs / 100);    $c  = $cs % 100
-    return ('{0}:{1:D2}:{2:D2}.{3:D2}' -f $h, $m, $s, $c)
-}
-
-function Parse-SrtFile([string]$srtPath) {
-    $raw = [System.IO.File]::ReadAllText($srtPath, $utf8NoBom)
-    $raw = $raw.TrimStart([char]0xFEFF) -replace "`r`n", "`n" -replace "`r", "`n"
-    $rawCues = [System.Collections.Generic.List[object]]::new()
-    foreach ($blk in ($raw -split "\n\n+")) {
-        $lines = @($blk -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
-        if ($lines.Count -lt 2) { continue }
-        $timeIdx = -1
-        for ($i = 0; $i -lt [Math]::Min(2, $lines.Count); $i++) {
-            if ($lines[$i] -match '(\d+:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d+:\d{2}:\d{2}[,\.]\d{1,3})') { $timeIdx = $i; break }
-        }
-        if ($timeIdx -lt 0 -or $timeIdx + 1 -ge $lines.Count) { continue }
-        $sMs = Convert-SrtTimeToMs $Matches[1]; $eMs = Convert-SrtTimeToMs $Matches[2]
-        if ($eMs -le $sMs) { continue }
-        $tLines = [System.Collections.Generic.List[string]]::new()
-        for ($j = $timeIdx + 1; $j -lt $lines.Count; $j++) {
-            $cl = (($lines[$j] -replace '<[^>]+>', '') -replace '\\h', ' ' -replace '&amp;', '&' -replace '&lt;', '<' -replace '&gt;', '>' -replace '&quot;', '"' -replace '&#39;', "'" -replace '&nbsp;', ' ').Trim()
-            if ($cl -ne '') { $tLines.Add($cl) }
-        }
-        if ($tLines.Count -gt 0) { $rawCues.Add([PSCustomObject]@{ StartMs = $sMs; EndMs = $eMs; Lines = $tLines }) }
-    }
-    $cleaned = [System.Collections.Generic.List[object]]::new()
-    foreach ($cue in $rawCues) {
-        $cur = [System.Collections.Generic.List[string]]::new($cue.Lines)
-        if ($cleaned.Count -gt 0) {
-            $prev = $cleaned[$cleaned.Count - 1]
-            if (($cur -join "`n") -eq ($prev.Lines -join "`n") -and ($cue.StartMs - $prev.EndMs) -le 150) {
-                if ($cue.EndMs -gt $prev.EndMs) { $prev.EndMs = $cue.EndMs }
-                continue
-            }
-            if ($cur.Count -ge 2 -and $prev.Lines.Count -ge 1 -and $cur[0] -eq $prev.Lines[$prev.Lines.Count - 1] -and ($cue.StartMs - $prev.EndMs) -le 180) {
-                $cur.RemoveAt(0)
-            }
-        }
-        if ($cur.Count -gt 0) { $cleaned.Add([PSCustomObject]@{ StartMs = $cue.StartMs; EndMs = $cue.EndMs; Lines = $cur }) }
-    }
-    return @($cleaned)
-}
-
-function Normalize-Cues([object[]]$cues) {
-    $ordered = @($cues | Sort-Object StartMs, EndMs)
-    $norm = [System.Collections.Generic.List[object]]::new()
-    foreach ($c in $ordered) {
-        $k = ($c.Lines -join "`n")
-        if ($norm.Count -gt 0) {
-            $prev = $norm[$norm.Count - 1]
-            if ($c.StartMs -lt $prev.EndMs) {
-                if ($k -eq ($prev.Lines -join "`n")) { if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }; continue }
-                if (($c.StartMs - $prev.StartMs) -ge 40L) {
-                    $prev.EndMs = $c.StartMs
-                    if (($prev.EndMs - $prev.StartMs) -lt 40L) { $norm.RemoveAt($norm.Count - 1) }
-                } else {
-                    foreach ($ln in $c.Lines) { if (-not $prev.Lines.Contains($ln)) { $prev.Lines.Add($ln) } }
-                    if ($c.EndMs -gt $prev.EndMs) { $prev.EndMs = $c.EndMs }
-                    continue
-                }
-            }
-        }
-        $norm.Add([PSCustomObject]@{ StartMs = [long]$c.StartMs; EndMs = [long]$c.EndMs; Lines = [System.Collections.Generic.List[string]]::new($c.Lines) })
-    }
-    return @($norm)
-}
-
-function Build-MergedAssFile([string]$primarySrt, [string]$secondarySrt, [string]$outAssPath, [int]$videoW, [int]$videoH) {
-    if ($videoH -gt $videoW) {
-        $playX = 1080; $playY = [int][Math]::Round(1080.0 * $videoH / [Math]::Max(1, $videoW))
-        $priSize = 50; $secSize = 36; $marginLR = 54; $baseMarginV = 88
-    } else {
-        $playY = 1080; $playX = [int][Math]::Round(1080.0 * $videoW / [Math]::Max(1, $videoH))
-        $priSize = 54; $secSize = 38; $marginLR = 48; $baseMarginV = 34
-    }
-    $sb = [System.Text.StringBuilder]::new()
-    [void]$sb.AppendLine('[Script Info]')
-    [void]$sb.AppendLine('ScriptType: v4.00+')
-    [void]$sb.AppendLine("PlayResX: $playX")
-    [void]$sb.AppendLine("PlayResY: $playY")
-    [void]$sb.AppendLine('WrapStyle: 0')
-    [void]$sb.AppendLine('ScaledBorderAndShadow: yes')
-    [void]$sb.AppendLine('Collisions: Normal')
-    [void]$sb.AppendLine('')
-    [void]$sb.AppendLine('[V4+ Styles]')
-    [void]$sb.AppendLine('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
-    [void]$sb.AppendLine("Style: SubPrimary,Microsoft YaHei,$priSize,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.8,1.4,2,$marginLR,$marginLR,$baseMarginV,1")
-    [void]$sb.AppendLine("Style: SubSecondary,Microsoft YaHei,$secSize,&H007AE8FF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1.2,2,$marginLR,$marginLR,$baseMarginV,1")
-    [void]$sb.AppendLine('')
-    [void]$sb.AppendLine('[Events]')
-    [void]$sb.AppendLine('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
-
-    $priNorm = @(Normalize-Cues @(Parse-SrtFile $primarySrt))
-    $hasDual = (-not [string]::IsNullOrWhiteSpace($secondarySrt) -and (Test-Path -LiteralPath $secondarySrt))
-    $secNorm = if ($hasDual) { @(Normalize-Cues @(Parse-SrtFile $secondarySrt)) } else { @() }
-
-    if ($secNorm.Count -eq 0) {
-        foreach ($c in $priNorm) {
-            $txt = ($c.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
-            [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $c.StartMs),$(Format-AssTime $c.EndMs),SubPrimary,,0,0,0,,$txt")
-        }
-        [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
-        return
-    }
-
-    $events = [System.Collections.Generic.List[object]]::new()
-    foreach ($c in $priNorm) {
-        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 1; Cue = $c })
-        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 1; Cue = $c })
-    }
-    foreach ($c in $secNorm) {
-        $events.Add([PSCustomObject]@{ Time = $c.StartMs; Delta = 1;  Track = 2; Cue = $c })
-        $events.Add([PSCustomObject]@{ Time = $c.EndMs;   Delta = -1; Track = 2; Cue = $c })
-    }
-    $sortedEv = @($events | Sort-Object Time, Delta)
-    $curPri = $null; $curSec = $null
-    $merged = [System.Collections.Generic.List[object]]::new()
-    $idx = 0; $evCnt = $sortedEv.Count
-    while ($idx -lt $evCnt) {
-        $t = $sortedEv[$idx].Time
-        while ($idx -lt $evCnt -and $sortedEv[$idx].Time -eq $t) {
-            $ev = $sortedEv[$idx]
-            if ($ev.Track -eq 1) {
-                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curPri, $ev.Cue)) { $curPri = $null } } else { $curPri = $ev.Cue }
-            } else {
-                if ($ev.Delta -eq -1) { if ([object]::ReferenceEquals($curSec, $ev.Cue)) { $curSec = $null } } else { $curSec = $ev.Cue }
-            }
-            $idx++
-        }
-        if ($idx -ge $evCnt) { break }
-        $tNext = $sortedEv[$idx].Time
-        if (($tNext - $t) -lt 40L -or ($null -eq $curPri -and $null -eq $curSec)) { continue }
-        if ($null -ne $curPri -and $null -ne $curSec) {
-            $pTxt = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
-            $sTxt = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
-            $style = 'SubPrimary'; $aText = "$pTxt\N{\rSubSecondary}$sTxt"
-        } elseif ($null -ne $curPri) {
-            $style = 'SubPrimary'; $aText = ($curPri.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
-        } else {
-            $style = 'SubSecondary'; $aText = ($curSec.Lines -join '\N').Replace('{', '\{').Replace('}', '\}')
-        }
-        if ($merged.Count -gt 0) {
-            $prevM = $merged[$merged.Count - 1]
-            if ($prevM.Style -eq $style -and $prevM.Text -eq $aText -and ($t - $prevM.EndMs) -le 60L) { $prevM.EndMs = $tNext; continue }
-        }
-        $merged.Add([PSCustomObject]@{ StartMs = $t; EndMs = $tNext; Style = $style; Text = $aText })
-    }
-    foreach ($m in $merged) {
-        [void]$sb.AppendLine("Dialogue: 0,$(Format-AssTime $m.StartMs),$(Format-AssTime $m.EndMs),$($m.Style),,0,0,0,,$($m.Text)")
-    }
-    [System.IO.File]::WriteAllText($outAssPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
 }
 
 function Select-BestEncoderArgs($cfg) {
@@ -1873,16 +1976,6 @@ function Invoke-WithInstanceMutex([scriptblock]$action) {
         if ($locked) { try { $mutex.ReleaseMutex() } catch {} }
         $mutex.Dispose()
     }
-}
-
-function Test-ValidVideoOutput([string]$path) {
-    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $false }
-    try {
-        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -le 0) { return $false }
-    } catch { return $false }
-    if (-not (Test-Path -LiteralPath $FfprobeExe)) { return $true }
-    $r = Invoke-ExeFirstLine $FfprobeExe @('-v','error','-select_streams','v:0','-show_entries','stream=codec_type','-of','csv=p=0',$path)
-    return ($r.ExitCode -eq 0 -and $r.FirstLine.Trim().ToLowerInvariant() -eq 'video')
 }
 
 function Update-InstanceRegistryFile {
