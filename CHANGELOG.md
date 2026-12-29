@@ -4,11 +4,27 @@
 
 > **如何升级与回滚到旧版本？**
 > - **仅主启动器快速回滚**：通过 `[U] -> [6]` 在线升级主启动器时，旧版会自动备份为同目录的 `downloader.ps1.bak`，可在 `[U] -> [7]` 还原（**注意**：`U -> 6 / 7` 仅覆盖或还原 `downloader.ps1`，不会同步更新/回滚宿主、WPF 窗口与浏览器扩展）。
-> - **完整升级或回滚（`v1.6.x` 推荐方式）**：
->   - **Windows**：先退出当前任务与 WPF 窗口，从 [Releases 页面](https://github.com/steamwood/video-downloader/releases) 下载对应版本的 `yt-dlp-video-downloader-*.zip` 整包覆盖程序目录（保留你的 `launcher.json`、`yt-dlp.conf`、Cookie 与下载目录），按 **`B -> 1`** 重新编译并注册原生宿主，然后在浏览器中重载扩展。
->   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；降级回旧版只需执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.2_all.deb`（个人配置 `~/.config/video-downloader/`、用户级独立内核与已下载视频均保留不受影响）。
+> - **完整升级或回滚（`v1.6.x → v1.7.0` 推荐且必需方式）**：
+>   - **Windows**：先退出当前任务与 WPF 窗口，从 [Releases 页面](https://github.com/steamwood/video-downloader/releases) 下载对应版本的 `yt-dlp-video-downloader-*.zip` **解压到新目录或整包替换程序文件**（保留你的 `launcher.json`、`yt-dlp.conf`、Cookie 与下载目录），按 **`B -> 1`** 重新编译并注册原生宿主，然后在浏览器中重载扩展。
+>   - **Linux（Debian / Ubuntu）**：所有历史 `.deb` 均保留在 Releases 页面；安装新版执行 `sudo apt install ./video-downloader_1.7.0_all.deb`，降级回旧版执行 `sudo apt install --allow-downgrades ./video-downloader_1.6.3_all.deb`（个人配置 `~/.config/video-downloader/`、用户级独立内核与已下载视频均保留不受影响）。
 
 ---
+
+## [v1.7.0] - 2026-12-29
+- **架构模块化与零新增运行时保持**：
+  - 将 Windows 主启动器、WPF 伴侣窗口、Chrome/Firefox 扩展共享源码与 Linux 核心逻辑拆分为清晰可维护的模块化源码，通过 `scripts/build.py` 确定性生成单文件 `downloader.ps1` / `gui_downloader.ps1` 与双端扩展（保留既有 PowerShell 5.1 兼容性、BAT 入口、单文件自更新边界及零新增运行时依赖）。
+  - 统一 `.gitattributes` 跨平台换行契约，保证 Windows 检出与原生 Linux `git archive` 均严格通过 `scripts/build.py --check`。
+- **更改下载目录安全迁移（VDJ2 核验日志与跨平台安全边界）**：
+  - 修改下载目录（`[D]` 或 `[S] → [4]`）默认 `[1]` 仅更改保存位置（原文件不动）；`[2]` 预览固定快照并经用户显式输入 `y` 后按整组（视频/字幕/弹幕/原链快捷方式）迁移，`[3]` 支持手动选单个无原链旧文件，`[0]` 取消；未知或无关文件始终留在原处，冲突时整组统一 `(migrated_N)` 改名（Linux 同步更新 `.desktop` 的 `Name=`）绝不覆盖。
+  - **Windows**：清源阶段整组目标句柄以 `FILE_SHARE_READ` 锁定（拒绝外部写入与移动/删除），并完成全族身份与完整 SHA-256 核验后才清理已核验原件；目标被改写或存在未清暂存时拒绝切换目录并如实报错。
+  - **Linux**：因 POSIX 无法阻止同 UID 外部写入，采用显式确认的**安全复制保留原件**策略——仅清理已核验 `.part` 别名并复核全部目标完整 SHA-256，保留原目录文件供核对后自行整理，绝不虚报 `cleaned`。
+- **WPF 队列 / 原始流保护与 Linux B 站鉴权回退修复**：
+  - 修复 WPF 直压失败受 `RecoveryFiles` 保护的原始流在队列「重试 → 移出等待」期间被误删或被同名重试覆盖的问题（重试分配独立临时工作目录，清理旧目录仅移除未受保护的临时 cookie 与日志）。
+  - 修复队列启动失败卡死、停止空对象与旧态残留等边界问题；修复 Linux `vd_media.parse_bili_nav_json` 在空响应/HTML/坏 JSON 回退时缺少 `inspect_cookie_auth` 的 `NameError`。
+- **极简 UI 收尾整理（对齐 19 条界面原则）**：
+  - 去除正常状态的彩色小标签（版本号、平台、多 P、待加入、队列摘要改为简明普通文本，仅异常/告警上色）；去除虚假在线绿点与未验活的「已登录」文案（WPF、Chrome/Firefox 扩展弹窗与 Linux Tk 均如实显示 Cookie 检测/同步状态；普通网页有任意 Cookie 不再判定登录，检测中不再提前宣称未登录）。
+  - WinForms 批量工作台「单独选轨」改为**同窗口内嵌视图**，同时移除工作台内嵌 `MessageBox` 弹窗（Linux Tk 同步去嵌套警告弹窗），消除弹窗套弹窗；保留单行可选与明确按钮，不将破坏性动作绑整行。
+  - 统一 WPF（12/13/14）与扩展弹窗（12/13/14）3 级字号，移除扩展主按钮悬停蓝色光晕，WPF 图标改用矢量路径；队列改用按任务 ID 原地复用控件以保持行身份、滚动位置与焦点，进度条严格反映真实 `0–100%`（去除 2% 虚显与无总时长假进度），探测条改用占位隐藏减少窗口跳动。
 
 ## [v1.6.3] - 2026-12-28
 - **修复 Linux 中文视频标题被替换为 `_` 的问题（如 B 站视频变成 `_ [BV...].mp4`）**：

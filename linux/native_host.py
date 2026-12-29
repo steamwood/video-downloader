@@ -21,7 +21,7 @@ from typing import Any, Dict, Optional
 
 from vd_common import BIN_DIR, CONFIG_DIR, RUNTIME_DIR, detect_site, runtime_dir, web_host, write_private, ytdlp_runtime_info
 
-APP_VERSION = "v1.6.3"
+APP_VERSION = "v1.7.0"
 INSTANCE_FILE = RUNTIME_DIR / "vd_gui_instance.json"
 LAUNCHER_BIN = Path("/usr/bin/video-downloader")
 FALLBACK_SCRIPT = Path(__file__).resolve().parent / "video_downloader.py"

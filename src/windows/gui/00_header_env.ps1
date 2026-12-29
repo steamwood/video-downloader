@@ -30,7 +30,7 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 
-$AppVersion         = 'v1.6.3'
+$AppVersion         = 'v1.7.0'
 $BaseDir            = Split-Path -Parent $MyInvocation.MyCommand.Path
 $YtDlpExe           = Join-Path $BaseDir 'yt-dlp.exe'
 $FfmpegExe          = Join-Path $BaseDir 'ffmpeg.exe'
