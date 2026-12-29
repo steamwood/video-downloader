@@ -1706,14 +1706,88 @@ def migration_journal(directory, task, key, ticket, action, group, index):
             return {"status": status, "path": target}
 
 
-def _preview_download_migration(plan: MigrationPlan) -> None:
+def _migration_private_dirs() -> Tuple[Path, Path, Path]:
+    base = DATA_DIR / "migration"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    logs = base / "logs"
+    vault = base / "vault"
+    logs.mkdir(mode=0o700, exist_ok=True)
+    vault.mkdir(mode=0o700, exist_ok=True)
+    return base, logs, vault
+
+
+def _preview_download_migration(plan: MigrationPlan, ask_confirm: bool = False) -> bool:
     print(f"{plan.source_root} → {plan.target_root}")
     total = sum(f.size for family in plan.families for f in family.files)
     print(f"可迁移 {len(plan.families)} 组，共 {format_size(total)}，跳过 {plan.skipped} 项。")
     for family in plan.families:
         for item in family.files:
             print(f"  {item.source} → {item.target}")
-    input("仅预览，未移动文件或更改目录。按回车返回。")
+    if not ask_confirm or not plan.families:
+        prompt = "没有可迁移的文件，按回车返回。" if not plan.families else "仅预览，未移动文件或更改目录。按回车返回。"
+        input(prompt)
+        return False
+    confirm = input("输入 y 确认迁移以上文件并更改保存位置，直接回车取消：").strip()
+    return confirm.lower() == "y"
+
+
+def execute_confirmed_migration(approved: _ConfirmedMigration) -> Dict[str, Any]:
+    base, logs, vault = _migration_private_dirs()
+    lock_file = None
+    try:
+        if os.name == "posix":
+            lock_fd = os.open(base / "migration.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            lock_file = os.fdopen(lock_fd, "r+b")
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("已有另一个迁移任务正在运行，请稍后再试。") from exc
+        ready = prepare_migration_directories(approved)
+        plan = ready.snapshot.plan
+        task_id = migration_task(logs, vault, "begin", ticket=ready)
+        cleaned = 0
+        incomplete = 0
+        failed = 0
+        retained_parts: List[Path] = []
+        retained_sources: List[Path] = []
+        errors: List[str] = []
+        for g in range(len(plan.families)):
+            try:
+                pub = migration_task(logs, vault, "commit-family", task=task_id, ticket=ready, group=g)
+                if pub.get("status") != "committed":
+                    raise RuntimeError("整组提交未完成。")
+            except (OSError, ValueError, RuntimeError) as exc:
+                failed += 1
+                errors.append(f"第 {g + 1} 组提交失败：{exc}")
+                continue
+            try:
+                cln = migration_task(logs, vault, "cleanup-family", task=task_id, ticket=ready, group=g)
+                if cln.get("status") == "cleaned":
+                    cleaned += 1
+                else:
+                    incomplete += 1
+                    retained_parts.extend(cln.get("retained_parts", ()))
+                    retained_sources.extend(cln.get("retained_sources", ()))
+            except (OSError, ValueError, RuntimeError) as exc:
+                incomplete += 1
+                errors.append(f"第 {g + 1} 组目标已写入，但清理失败：{exc}")
+        return {
+            "task_id": task_id,
+            "total": len(plan.families),
+            "cleaned": cleaned,
+            "incomplete": incomplete,
+            "failed": failed,
+            "retained_parts": retained_parts,
+            "retained_sources": retained_sources,
+            "errors": errors,
+        }
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_file.close()
 
 
 def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bool = True) -> bool:
@@ -1728,15 +1802,37 @@ def change_download_dir(state: Dict[str, Any], new_dir_raw: str, interactive: bo
             cprint("请选择其他下载文件夹。", C.YELLOW)
             return False
         if interactive:
-            answer = input("[1] 只改保存位置（默认）  [2] 预览迁移清单  [3] 预览无原链文件  [0] 取消：").strip()
+            answer = input("[1] 只改保存位置（默认）  [2] 预览并迁移历史下载  [3] 选单个无原链文件迁移  [0] 取消：").strip()
             if answer in ("2", "3"):
                 selected = None
                 if answer == "3":
                     selected = input("粘贴原目录里的视频或音频路径（回车取消）：").strip().strip('"')
                     if not selected:
                         return False
-                _preview_download_migration(plan_download_migration(old_dir, new_dir, selected_media=selected))
-                return False
+                plan = plan_download_migration(old_dir, new_dir, selected_media=selected)
+                if not plan.families:
+                    _preview_download_migration(plan, ask_confirm=False)
+                    return False
+                snap = migration_snapshot(plan)
+                if not _preview_download_migration(snap.plan, ask_confirm=True):
+                    return False
+                approved = confirm_migration_snapshot(snap, approve=True)
+                run = execute_confirmed_migration(approved)
+                if run["failed"] > 0:
+                    cprint(f"迁移未全部完成（成功 {run['cleaned'] + run['incomplete']}/{run['total']} 组，失败 {run['failed']} 组）。", C.YELLOW)
+                    cprint(f"任务编号：{run['task_id']}；未完成组的原文件已保留，未更改保存位置，请先人工核对。", C.YELLOW)
+                    for err in run["errors"]:
+                        cprint(f"  - {err}", C.YELLOW)
+                    return False
+                save_state(dict(state, DownloadDir=str(new_dir)))
+                state["DownloadDir"] = str(new_dir)
+                if run["incomplete"] > 0:
+                    cprint(f"已改为 {new_dir}，全部 {run['total']} 组已写入目标，但有 {run['incomplete']} 组原文件或临时文件未自动清理（任务 {run['task_id']}），请人工核对：", C.YELLOW)
+                    for p in list(run["retained_parts"]) + list(run["retained_sources"]):
+                        cprint(f"  - {p}", C.YELLOW)
+                else:
+                    cprint(f"已迁移 {run['cleaned']} 组并改为 {new_dir}，其余无关文件留在原处。", C.GREEN)
+                return True
             if answer not in ("", "1"):
                 return False
         new_dir.mkdir(parents=True, exist_ok=True)

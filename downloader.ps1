@@ -7214,7 +7214,20 @@ function Invoke-MigrationTask([string]$directory, [string]$vault, [string]$actio
     }
 }
 
-function Show-DownloadMigrationPreview($plan) {
+function Get-MigrationPrivateDirs {
+    $root = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        [IO.Path]::Combine($env:LOCALAPPDATA, 'VideoDownloader', 'migration')
+    } else {
+        [IO.Path]::Combine([IO.Path]::GetTempPath(), 'VideoDownloader', 'migration')
+    }
+    $logs = [IO.Path]::Combine($root, 'logs')
+    $vault = [IO.Path]::Combine($root, 'vault')
+    [void][IO.Directory]::CreateDirectory($logs)
+    [void][IO.Directory]::CreateDirectory($vault)
+    return [PSCustomObject]@{ Logs = $logs; Vault = $vault }
+}
+
+function Show-DownloadMigrationPreview($plan, [bool]$AskConfirm = $false) {
     [long]$total = 0
     foreach ($family in $plan.Families) { foreach ($item in $family.Files) { $total += $item.Bytes } }
     Write-Host "$($plan.SourceRoot) → $($plan.TargetRoot)"
@@ -7222,7 +7235,59 @@ function Show-DownloadMigrationPreview($plan) {
     foreach ($family in $plan.Families) {
         foreach ($item in $family.Files) { Write-Host "  $($item.Source) → $($item.Target)" }
     }
-    [void](Read-Host '仅预览，未移动文件或更改目录。按回车返回')
+    if (!$AskConfirm -or !$plan.Families.Count) {
+        [void](Read-Host $(if (!$plan.Families.Count) { '没有可迁移的文件，按回车返回' } else { '仅预览，未移动文件或更改目录。按回车返回' }))
+        return $false
+    }
+    $confirm = Read-Host '输入 y 确认迁移以上文件并更改保存位置，直接回车取消'
+    return ($null -ne $confirm -and $confirm.Trim() -ieq 'y')
+}
+
+function Invoke-ConfirmedDownloadMigration($approvedSnapshot) {
+    $mutex = [Threading.Mutex]::new($false, 'Local\SteamwoodVideoDownloaderMigration')
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { throw '已有另一个迁移任务正在运行，请稍后再试。' }
+        $ready = Initialize-MigrationDirectories $approvedSnapshot
+        $plan = $ready.Json | ConvertFrom-Json
+        $dirs = Get-MigrationPrivateDirs
+        $taskId = Invoke-MigrationTask $dirs.Logs $dirs.Vault 'begin' -Ticket $ready
+        $cleaned = 0; $incomplete = 0; $failed = 0
+        $retainedParts = [Collections.Generic.List[string]]::new()
+        $retainedSources = [Collections.Generic.List[string]]::new()
+        $errors = [Collections.Generic.List[string]]::new()
+        for ($g = 0; $g -lt $plan.Families.Count; $g++) {
+            try {
+                $pub = Invoke-MigrationTask $dirs.Logs $dirs.Vault 'commit-family' -Task $taskId -Ticket $ready -Group $g
+                if ($pub.Status -cne 'committed') { throw '整组提交未完成。' }
+            } catch {
+                $failed++
+                $errors.Add("第 $($g + 1) 组提交失败：$($_.Exception.Message)")
+                continue
+            }
+            try {
+                $cln = Invoke-MigrationTask $dirs.Logs $dirs.Vault 'cleanup-family' -Task $taskId -Ticket $ready -Group $g
+                if ($cln.Status -ceq 'cleaned') {
+                    $cleaned++
+                } else {
+                    $incomplete++
+                    foreach ($p in $cln.RetainedParts) { $retainedParts.Add($p) }
+                    foreach ($s in $cln.RetainedSources) { $retainedSources.Add($s) }
+                }
+            } catch {
+                $incomplete++
+                $errors.Add("第 $($g + 1) 组目标已写入，但清理失败：$($_.Exception.Message)")
+            }
+        }
+        return [PSCustomObject]@{
+            TaskId=$taskId; Total=$plan.Families.Count; Cleaned=$cleaned; Incomplete=$incomplete; Failed=$failed
+            RetainedParts=@($retainedParts); RetainedSources=@($retainedSources); Errors=@($errors)
+        }
+    } finally {
+        if ($locked) { try { $mutex.ReleaseMutex() } catch {} }
+        $mutex.Dispose()
+    }
 }
 
 function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$Interactive = $true) {
@@ -7237,15 +7302,39 @@ function Set-DownloadDirectoryWithMigration($state, [string]$newDirRaw, [bool]$I
             return $false
         }
         if ($Interactive) {
-            $answer = Read-Host '[1] 只改保存位置（默认）  [2] 预览迁移清单  [3] 预览无原链文件  [0] 取消'
+            $answer = Read-Host '[1] 只改保存位置（默认）  [2] 预览并迁移历史下载  [3] 选单个无原链文件迁移  [0] 取消'
             if ($null -ne $answer -and $answer.Trim() -in @('2','3')) {
                 if ($answer.Trim() -eq '3') {
                     $pick = Read-Host '粘贴原目录里的视频或音频路径（回车取消）'
                     if ([string]::IsNullOrWhiteSpace($pick)) { return $false }
                     $plan = New-DownloadMigrationPlan $state.DownloadDir $newFull -SelectedMedia $pick.Trim().Trim('"')
                 } else { $plan = New-DownloadMigrationPlan $state.DownloadDir $newFull }
-                Show-DownloadMigrationPreview $plan
-                return $false
+                if (!$plan.Families.Count) {
+                    [void](Show-DownloadMigrationPreview $plan $false)
+                    return $false
+                }
+                $snap = New-MigrationSnapshot $plan
+                $frozenPlan = $snap.Json | ConvertFrom-Json
+                if (!(Show-DownloadMigrationPreview $frozenPlan $true)) { return $false }
+                $approved = Confirm-MigrationSnapshot $snap -Approve
+                $run = Invoke-ConfirmedDownloadMigration $approved
+                if ($run.Failed -gt 0) {
+                    Write-Host "迁移未全部完成（成功 $($run.Cleaned + $run.Incomplete)/$($run.Total) 组，失败 $($run.Failed) 组）。" -ForegroundColor Yellow
+                    Write-Host "任务编号：$($run.TaskId)；未完成组的原文件已保留，未更改保存位置，请先人工核对。" -ForegroundColor Yellow
+                    foreach ($e in $run.Errors) { Write-Host "  - $e" -ForegroundColor Yellow }
+                    return $false
+                }
+                $saved = $state.PSObject.Copy()
+                $saved.DownloadDir = $newFull
+                Save-LauncherState $saved
+                $state.DownloadDir = $newFull
+                if ($run.Incomplete -gt 0) {
+                    Write-Host "已改为 $newFull，全部 $($run.Total) 组已写入目标，但有 $($run.Incomplete) 组原文件或临时文件未自动清理（任务 $($run.TaskId)），请人工核对：" -ForegroundColor Yellow
+                    foreach ($p in ($run.RetainedParts + $run.RetainedSources)) { Write-Host "  - $p" -ForegroundColor Yellow }
+                } else {
+                    Write-Host "已迁移 $($run.Cleaned) 组并改为 $newFull，其余无关文件留在原处。" -ForegroundColor Green
+                }
+                return $true
             }
             if ($null -eq $answer -or $answer.Trim() -notin @('','1')) { return $false }
         }
